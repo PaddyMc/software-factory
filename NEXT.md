@@ -29,6 +29,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 22 | Agents can't look anything up: no web search or page reading, no planner shell, installed Python packages unreadable. Planned: [web-tools](docs/plans/web-tools.md) | medium | 16, 19 |
 | 23 | Every factory PR waits for a human merge into `main`, so a stack moves one merge and one refresh at a time. Planned: [land](docs/plans/land.md) | medium | — |
 | 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
+| 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
 
 ## 1. Act on human PR review comments
 
@@ -326,3 +327,7 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 - `factory deploy` creates a Hetzner box with Terraform or OpenTofu and the `hcloud` provider, from a module the factory ships. The state lives under `$FACTORY_HOME/deploy/NAME/`. The firewall allows SSH only, and cloud-init sets up a `factory` user without sudo, bubblewrap, uv and gh.
 - It then bootstraps the box over SSH. The provider keys and a fine-grained GitHub token scoped to the repository travel on ssh's standard input, never in `user_data` or the state. It clones the repository, installs the same factory, checks the sandbox, runs `factory sync`, and prints how to start `factory start`.
 - Running it again updates the box. `factory deploy --destroy --yes` deletes it. Starting the worker stays yours.
+
+## 25. Measure live agent-loop performance
+
+A real PR-description task took 17.1 minutes under `default` and 46.5 under `strict` on one replay. Their builders took about the same time. The [agent-loop performance plan](docs/plans/agent-loop-perf.md) runs both flows with their configured role models on three historical workloads. Maintainers can compare two revisions on demand or from a timer. The verdict checks held-out correctness first, then repeated changes in task time. Role-level timings and spend explain the result. This uses the shipped bench and strict flow. No current plan depends on it.
