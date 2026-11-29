@@ -1,6 +1,6 @@
 # Plan for live evaluation of the agent loop
 
-**Planned 2026-11-23.** Roadmap item 22. Each task produces one PR. The live evaluation runs on demand or on a maintainer's schedule.
+**Planned 2026-11-23.** Roadmap item 25. Each task produces one PR. The live evaluation runs on demand or on a maintainer's schedule.
 
 ## Execution Plan
 
