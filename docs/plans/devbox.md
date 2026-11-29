@@ -729,15 +729,17 @@ A live claim keeps a task from starting, in the worker and in plan runs; a stale
 ## Cross-Workstream Coordination
 
 - **Depends on:** none. `devbox-t01` can run once this plan is merged and synced.
-- **Required by:** none.
+- **Required by:** [deploy](deploy.md). `deploy-t01` waits for `devbox-t06`, so `factory deploy` builds a box for the finished worker.
 - **Overlaps, with no ordering:**
   - [steer](steer.md) `steer-t01` changes `factory/cli.py` and `factory/db.py`, and [security-review](security-review.md) `security-review-t06` changes `factory/cli.py`.
   - `security-review-t02` changes `factory/config.py`.
   - [plan-pages](plan-pages.md) `plan-pages-t01`…`t03` and `steer-t04` change `factory/web/views.py`.
   - The claim tasks t07 to t10 change `Pipeline.pr` and the run's failure path in `factory/pipeline.py`. [steer](steer.md), [security-review](security-review.md), [thought-timeline](thought-timeline.md), [web-tools](web-tools.md) and [wiki](wiki.md) change `factory/pipeline.py` too.
+  - [land](land.md) tasks change `factory/stack.py`, and `land-t05` changes the refresh in `factory/cli.py`, `factory/db.py` and a rework kind in `factory/pipeline.py`, all of which t10 changes too.
 
   The factory's conflict resolution handles these as it did for steer and security-review.
 - **Related:**
+  - [land](land.md). Its `factory land --watch` runs beside the worker. The worker starts `changes_requested` tasks, so it reworks the PRs the lander holds, and once `land-t01` has merged, the trunk this plan's checkout updater fast-forwards is `trunk:`. A land pass on each worker poll is deferred in both plans.
   - NEXT.md item 6 ("Runs need this machine"). With claims, several boxes can share one backlog, each with its own board, while you watch any of them with `factory web` over `ssh -L`. A shared board for one live view of every box, and hosted workspaces, stay open there.
   - The architecture's known limitation "Two boards can run the same task at once … Planned: a draft PR as the claim" is what t07 to t11 deliver, and t06 removes it.
 

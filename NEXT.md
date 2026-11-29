@@ -21,12 +21,15 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | A review without a verdict costs a rebuild, a task gets one build per attempt, and nothing picks the default flow from data. Done: [Build candidates](docs/architecture.md#build-candidates) | — | — |
 | 15 | Specify the shipped factory for implementers. Planned in [factory-spec](docs/plans/factory-spec.md) | medium | shipped factory |
 | 16 | Nothing reviews a change for security, and a builder can rewrite its reviewer's guidance. Planned: [security-review](docs/plans/security-review.md) | medium | 9, 14 |
-| 17 | Plans can't be read on the web page, and a task doesn't link to the plan that explains it. Planned: [plan-pages](docs/plans/plan-pages.md) | small | 10 |
+| ✓ | Plans can't be read on the web page, and a task doesn't link to the plan that explains it. Done: [The web page](docs/architecture.md#the-web-page) | — | — |
 | 18 | The backlog moves only while someone is at the terminal. Planned: [devbox](docs/plans/devbox.md) | medium | — |
 | 19 | The bench can't rank flows: every variant solves every shipped case, and comparisons have no error bars. Planned: [evals](docs/plans/evals.md) | medium | 8, 14 |
 | 20 | Follow a task’s agent thoughts across runs and retries in the terminal and web UI. [Thought timeline](docs/plans/thought-timeline.md) | small | 10, 12 (shipped) |
-| 21 | Nothing measures the factory against outside benchmarks or on security work, and the SWE-bench Verified target is retired. Planned: [external-evals](docs/plans/external-evals.md) | large | evals, 16 |
+| 21 | Nothing measures the factory against an outside benchmark, and the SWE-bench Verified target is retired. Planned: [external-evals](docs/plans/external-evals.md) | medium | 19 |
 | 22 | Agents can't look anything up: no web search or page reading, no planner shell, installed Python packages unreadable. Planned: [web-tools](docs/plans/web-tools.md) | medium | 16, 19 |
+| 23 | Every factory PR waits for a human merge into `main`, so a stack moves one merge and one refresh at a time. Planned: [land](docs/plans/land.md) | medium | — |
+| 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
+| 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
 
 ## 1. Act on human PR review comments
 
@@ -276,22 +279,20 @@ The [factory-spec plan](docs/plans/factory-spec.md) covers the behavior shipped 
 
 Today an operator opens a separate transcript for each agent run. The [thought timeline](docs/plans/thought-timeline.md) brings every recorded thought for one task into `factory thoughts TASK` and a **Thoughts** link on the task page. Each entry identifies the agent, attempt and turn, shows the tool names or a short reply excerpt, and points to its full transcript. The CLI can follow and the web page refreshes as replies arrive. No current workstream waits on this one.
 
-## 21. Nothing measures the factory against outside benchmarks
+## 21. Nothing measures the factory against an outside benchmark
 
 **Gap.** Every number the factory has comes from its own cases:
-- The shipped bench suite is saturated (60 of 60 cells solved), and the planned [evals](docs/plans/evals.md) suite mines this repository's own merged tasks. It locked "no external benchmark is imported".
-- The by-hand `experiment/swe-bench` plan targets SWE-bench Verified, which OpenAI stopped reporting in February 2026 as contaminated. SWE-bench Pro is its replacement.
-- Nothing says whether the factory can fix a vulnerability, or whether [security-review](docs/plans/security-review.md)'s `secure` flow helps it.
-- The sandbox is bubblewrap only, so a repository that needs its own image can't run, and Go and JavaScript test runs don't count as tests.
+- The shipped bench suite is saturated (60 of 60 cells solved), and the planned [evals](docs/plans/evals.md) suite mines this repository's own merged tasks.
+- The by-hand `experiment/swe-bench` plan targets SWE-bench Verified, which OpenAI stopped reporting in February 2026 as contaminated.
+- The sandbox is bubblewrap only, so a repository that needs its own image can't run.
 
-**Seen in.** SWE-bench Pro scores agents by re-grading each diff on a pristine image with [Harbor](https://github.com/harbor-framework/harbor). [PatchEval](https://github.com/bytedance/PatchEval) scores CVE patches with each image's PoC validation.
+**Seen in.** [SWE-rebench](https://swe-rebench.com/) collects fresh Python tasks from GitHub every month, ships a prebuilt image per task, and scores models on each month's tasks, so the newest month postdates their training.
 
-**Plan.** [docs/plans/external-evals.md](docs/plans/external-evals.md) (planned 2026-11-22, tasks `external-evals-t01`…`t10`, after evals' code tasks). It supersedes the `experiment/swe-bench` plan:
-- A Docker sandbox runs every agent command and gate in a case's own image, offline, as the host user, with the image's copies of the fix hidden.
-- `go test`, jest, mocha and vitest count as tests.
-- `factory bench prepare swebench-pro` and `factory bench prepare patcheval` turn a seeded, stratified sample (50 Pro instances, 40 CVEs) into bench cases. Each benchmark's official scorer decides `solved`.
-- `factory bench check` proves each case first: the test template runs, no copy of the fix is readable, the gold patch resolves and an empty one doesn't. `report` gives resolved out of every sampled instance with an interval, and `export` writes each benchmark's submission format.
-- By hand: strict on both suites, then secure against strict.
+**Plan.** [docs/plans/external-evals.md](docs/plans/external-evals.md) (planned 2026-11-22, reworked 2026-11-23 to one benchmark, tasks `external-evals-t01`…`t06`, after evals' code tasks). It supersedes the `experiment/swe-bench` plan:
+- A Docker sandbox runs every agent command and gate in a case's own image, offline, as the host user, with the image's git history hidden.
+- `factory bench prepare --month` turns one whole month of SWE-rebench into bench cases, and drops any whose gold patch doesn't resolve in the factory's sandbox.
+- A verified cell is graded as SWE-bench grades it: every fail-to-pass and pass-to-pass test must pass. `report` gives resolved out of every task with an interval, and `export` writes SWE-bench predictions for an official re-grade.
+- By hand: strict on the newest month, once.
 
 ## 22. Agents can't look anything up
 
@@ -307,3 +308,27 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 - Every fetch refuses private addresses and the repository's own remote, honours allow and block lists, caps sizes, frames pages as untrusted and is recorded in the transcript.
 - A plan step can set `shell: readonly`, and `dependency_sources` accepts `{root}` and globs for installed packages.
 - A bench trial on the mined suite decides whether strict with web, or with the planner shell, replaces strict.
+
+## 23. Land factory PRs on a dev branch
+
+**Gap.** Only a human merges, and only into the branch a run started on. A stack of factory PRs moves one merge and one `factory status --refresh` at a time, and finished work waits whenever nobody is at GitHub. Nothing combines the signals refresh already reads (CI, mergeability, reviews, a pushed head) into "ready to merge", and a restacked head is checked only by CI.
+
+**Plan.** [docs/plans/land.md](docs/plans/land.md) (planned 2026-11-26, tasks `land-t01`…`t09`):
+- `trunk: dev` points factory PRs at an integration branch with lighter protection than `main`.
+- `factory land` (one pass, or `--watch`) finds ready PRs, gates each head the gates haven't passed, and has a new read-only role, the lander, review it. On `VERDICT: MERGE` the factory merges it into the trunk, pinned to the reviewed head, and restacks the next PR in the stack. `risk: high` contracts and changes to `.factory/`, `.github/` or guidance files wait for a human.
+- A `VERDICT: HOLD` sends the PR back for rework like a human's request for changes, up to `land.max_holds` times per fresh build.
+- `factory promote` keeps one trunk → `main` PR listing every task it carries. Merging it is the human approval.
+- A scripted end-to-end test of the whole flow (sync, stacked landings, a hold and its rework, a red trunk, promotion) runs as its own CI job on every push to `dev` and every PR. `factory land` merges only while every check on the trunk's head has passed, so one PR lands per trunk CI run. A `live smoke` workflow, started by hand, runs `factory bench run --require-solved` with the pinned models, and `main` requires it on the promotion PR's head.
+
+## 24. Deploy a devbox
+
+**Gap.** [Item 18](#18-run-the-backlog-unattended)'s worker runs on any box, but building one is by hand: a server, a working bubblewrap, uv and gh, an authenticated gh, the provider key, the repository and a matching factory. Each step can go wrong in a way that shows only hours later, and the easy way to authenticate gh copies a broad personal token onto a server.
+
+**Plan.** [docs/plans/deploy.md](docs/plans/deploy.md) (planned 2026-11-22, tasks `deploy-t01`…`t04`, after [devbox](docs/plans/devbox.md)):
+- `factory deploy` creates a Hetzner box with Terraform or OpenTofu and the `hcloud` provider, from a module the factory ships. The state lives under `$FACTORY_HOME/deploy/NAME/`. The firewall allows SSH only, and cloud-init sets up a `factory` user without sudo, bubblewrap, uv and gh.
+- It then bootstraps the box over SSH. The provider keys and a fine-grained GitHub token scoped to the repository travel on ssh's standard input, never in `user_data` or the state. It clones the repository, installs the same factory, checks the sandbox, runs `factory sync`, and prints how to start `factory start`.
+- Running it again updates the box. `factory deploy --destroy --yes` deletes it. Starting the worker stays yours.
+
+## 25. Measure live agent-loop performance
+
+A real PR-description task took 17.1 minutes under `default` and 46.5 under `strict` on one replay. Their builders took about the same time. The [agent-loop performance plan](docs/plans/agent-loop-perf.md) runs both flows with their configured role models on three historical workloads. Maintainers can compare two revisions on demand or from a timer. The verdict checks held-out correctness first, then repeated changes in task time. Role-level timings and spend explain the result. This uses the shipped bench and strict flow. No current plan depends on it.
