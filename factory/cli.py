@@ -970,9 +970,14 @@ def cmd_requeue(a) -> int:
             print(f"{tid}: {row['status']}; nothing to requeue")
             rc = 1
         elif row["status"] == "queued":
+            if observe.liveness(row):
+                # Older requeues kept the dead pid. Preserve any claim made since we read it.
+                with db.conn:
+                    db.conn.execute("UPDATE tasks SET pid=NULL WHERE id=? AND status='queued' AND pid=?",
+                                    (tid, row["pid"]))
             print(f"{tid}: already queued")
         else:
-            db.update(tid, status="queued", note=None, progress=None)
+            db.update(tid, status="queued", note=None, progress=None, pid=None)
             print(f"{tid}: {row['status']} -> queued")
     return rc
 

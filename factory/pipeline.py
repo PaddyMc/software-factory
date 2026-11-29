@@ -434,6 +434,11 @@ class Pipeline:
             return out, "not-red", "the tests pass before the change", None, *empty
         return out, "committed", "", sha, tuple(paths), tuple(red), tuple(passing)
 
+    def _restore_test_base(self) -> None:
+        git(self.wt, "reset", "-q", "--hard", self.base_sha)
+        # Git requires a second -f to remove untracked repositories created by test fixtures.
+        git(self.wt, "clean", "-q", "-ffd")
+
     def _passing_at_base(self) -> tuple[str, ...]:
         """The acceptance commands when every one selects tests and passes before the change, else ().
         Then the contract names only existing tests, as a documentation or spec task does, and a tester
@@ -441,8 +446,7 @@ class Pipeline:
         commands = self._acceptance_commands(self.base_sha)
         passing = all(verification.classify(c, (r := self.sandbox.run(c)).code, r.output) == verification.PASS
                       for c in commands)
-        git(self.wt, "reset", "-q", "--hard", self.base_sha)   # leave the tester the base as it was
-        git(self.wt, "clean", "-q", "-fd")
+        self._restore_test_base()
         return tuple(commands) if commands and passing else ()
 
     def test(self, s: State) -> State:
@@ -483,8 +487,7 @@ class Pipeline:
             if result["outcome"] == NO_TESTS_NEEDED:
                 return {"test_step": step.name, "test_report": result["report"], "feedback": ""}
             feedback = result["reason"]
-            git(self.wt, "reset", "-q", "--hard", self.base_sha)
-            git(self.wt, "clean", "-q", "-fd")
+            self._restore_test_base()
         return {"feedback": feedback, "test_failed": True}
 
     def _commit(self, out, message: str, wt: Path | None = None):

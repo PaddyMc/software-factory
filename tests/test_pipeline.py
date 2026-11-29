@@ -1995,6 +1995,25 @@ def test_a_test_step_that_writes_outside_test_paths_is_retried_then_fails_the_ta
     assert not fake_gh.exists() or "factory/demo-t01" not in json.loads(fake_gh.read_text())["prs"]
 
 
+def test_tester_retry_discards_a_nested_scratch_repo(factory_repo, home, fake_gh, monkeypatch):
+    _test_flow(factory_repo, strict=True)
+    plays = scripts(review_verdicts=["APPROVE"])
+    first_try = [call("run", command="git clone -q --no-local . repo"), AIMessage("Checked the fixture.")]
+    test_tries = iter([first_try, plays["TESTER"]])
+
+    def model(spec):
+        if spec == "fake:tester":
+            return ScriptedModel(plays={**plays, "TESTER": next(test_tries)})
+        return ScriptedModel(plays=plays)
+
+    monkeypatch.setattr(agents, "build_model", model)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    runs = [r for r in open_db(home).runs("demo-t01") if r["role"] == "test"]
+    assert [r["outcome"] for r in runs] == ["out-of-scope", "committed"]
+    assert git(factory_repo, "diff-tree", "--no-commit-id", "--name-only", "-r", runs[1]["sha"]) == "tests/test_greet.py"
+
+
 def test_a_flow_with_a_test_step_needs_test_paths(factory_repo, home, monkeypatch, capsys):
     _test_flow(factory_repo, paths=False)
     assert main(["run", "demo-t01", *SANDBOX]) == 1
