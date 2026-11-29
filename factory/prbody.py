@@ -55,6 +55,12 @@ def cap(text: str, limit: int, pointer: str) -> str:
     return assemble(0)[:max(0, limit)]
 
 
+def first_sentence(text: str) -> str:
+    """The first sentence, with whitespace collapsed, or the whole text when it has no sentence break."""
+    text = " ".join(text.split())
+    return re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0]
+
+
 def shorten(text: str, limit: int) -> str:
     """The first line, cut at a word boundary (with an ellipsis) to fit `limit`."""
     lines = text.splitlines()

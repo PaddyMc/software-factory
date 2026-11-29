@@ -13,7 +13,7 @@ import webbrowser
 from pathlib import Path
 
 from . import config as C
-from . import contracts, factory_home, github, land, repo_root, version
+from . import contracts, factory_home, github, land, promote, repo_root, version
 from . import gates as G
 from . import sandbox as S
 from . import observe
@@ -673,6 +673,15 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
         while True:
             result = one_pass()
             refused |= result.refused
+            if result.merged:
+                try:
+                    promoted = promote.run(root, cfg, db)
+                    if promoted.warning:
+                        land.event(promoted.warning)
+                    if promoted.url:
+                        land.event(f"promotion PR: {promoted.url}")
+                except Exception as e:
+                    land.event(f"promote failed: {type(e).__name__}: {e}")
             if not a.watch:
                 return 1 if refused else 0
             poll = a.poll if a.poll is not None else 120
@@ -742,6 +751,32 @@ def cmd_land(a) -> int:
         db.close()
     if not printed:
         print("no open factory PRs")
+    return 0
+
+
+def cmd_promote(a) -> int:
+    root = repo_root()
+    cfg = C.load(root)
+    if cfg.land is None:
+        print("land: is not configured in .factory/config.yaml: factory land merges only into a configured trunk",
+              file=sys.stderr)
+        return 1
+    db = _db()
+    try:
+        result = promote.run(root, cfg, db, dry_run=a.dry_run)
+    except Exception as e:
+        print(f"factory promote failed: {e}", file=sys.stderr)
+        return 1
+    finally:
+        db.close()
+    if result.warning:
+        print(result.warning)
+    if result.nothing:
+        print(f"nothing to promote: {cfg.land.release} has everything on {cfg.trunk}")
+    elif a.dry_run:
+        print(f"{result.title}\n\n{result.body}")
+    elif result.url:
+        print(result.url)
     return 0
 
 
@@ -1458,6 +1493,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--model", default=None, help="override the lander's model")
     s.add_argument("--no-sandbox", action="store_true")
     s.set_defaults(fn=cmd_land)
+
+    s = sub.add_parser("promote", help="open or update the PR from the land trunk to the release branch")
+    s.add_argument("--dry-run", action="store_true", help="print the PR title and body without changing GitHub")
+    s.set_defaults(fn=cmd_promote)
 
     s = sub.add_parser("status", help="task board, grouped by plan")
     s.add_argument("plan", nargs="?", help="only this plan (name or path)")
