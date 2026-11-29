@@ -1,8 +1,19 @@
-"""Whether an open factory PR can land on the configured trunk."""
+"""Whether an open factory PR can land on the configured trunk, and the pass that lands it."""
 
 from __future__ import annotations
 
-from . import ci
+import datetime as dt
+import json
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from . import ci, config as C, contracts, gates as G, lander, prbody, sandbox as S
+from .db import DB
+from .pipeline import Stopped, git, remove_worktree
+from .stack import PR_NUMBER, comment
 
 
 def readiness(row, task, pr: dict, cfg) -> tuple[str, str | None]:
@@ -51,3 +62,313 @@ def readiness(row, task, pr: dict, cfg) -> tuple[str, str | None]:
         if path.startswith((".factory/", ".github/")) or path in guidance:
             return "human", f"changes {path}"
     return "ready", None
+
+
+@dataclass
+class PassResult:
+    """The externally useful result of one pass; a refusal is retried by a later pass."""
+
+    refused: bool = False
+    merged: list[str] = field(default_factory=list)
+
+
+def event(message: str) -> None:
+    """One timestamped, single-line watch event (also used by a one-shot pass)."""
+    stamp = dt.datetime.now().isoformat(timespec="seconds")
+    text = re.sub(r"\s+", " ", message).strip()
+    print(f"{stamp} {text}", flush=True)
+
+
+def _reason(state: dict[str, str], task_id: str, kind: str, why: str | None,
+            log: Callable[[str], None]) -> None:
+    """Waiting/human reasons are events only when they change, not once per poll."""
+    reason = f"{kind}: {why or ''}"
+    if state.get(task_id) == reason:
+        return
+    state[task_id] = reason
+    log(f"{task_id}: {reason}")
+
+
+def _human_review(task: contracts.Task, kind: str, why: str | None) -> bool:
+    """High-risk and steering-path PRs still get the lander's report, but never a factory merge."""
+    return kind == "human" and (task.risk == "high" or (why or "").startswith("changes "))
+
+
+def _reviews_at(db: DB, task_id: str, head: str):
+    return db.conn.execute(
+        "SELECT * FROM runs WHERE task_id=? AND role='land' AND step='review' AND sha=? ORDER BY id",
+        (task_id, head)).fetchall()
+
+
+def _passing_gates_at_head(db: DB, task_id: str, head: str) -> bool:
+    """The newest passing gates run, not merely any old pass at this sha, must name this head."""
+    row = db.conn.execute(
+        "SELECT sha FROM runs WHERE task_id=? AND role IN ('verify','land') "
+        "AND step='gates' AND outcome='pass' ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    return bool(row and row["sha"] == head)
+
+
+def _gate_table_at_head(db: DB, task_id: str, head: str) -> str:
+    row = db.conn.execute(
+        "SELECT report FROM runs WHERE task_id=? AND role IN ('verify','land') "
+        "AND step='gates' AND outcome='pass' AND sha=? ORDER BY id DESC LIMIT 1",
+        (task_id, head)).fetchone()
+    return (row["report"] or "") if row else ""
+
+
+def _last_build_review(db: DB, task_id: str) -> str:
+    row = db.conn.execute(
+        "SELECT report FROM runs WHERE task_id=? AND role='review' ORDER BY id DESC LIMIT 1",
+        (task_id,)).fetchone()
+    return (row["report"] or "") if row else ""
+
+
+def _earlier_findings(db: DB, task_id: str) -> str:
+    rows = db.conn.execute(
+        "SELECT id, sha, report FROM runs WHERE task_id=? AND role='land' AND step='review' "
+        "AND report IS NOT NULL AND report != '' ORDER BY id", (task_id,)).fetchall()
+    return "\n\n".join(f"### Review {r['id']} at {r['sha'] or '(unknown head)'}\n\n{r['report']}" for r in rows)
+
+
+def _trunk_ref(root: Path, trunk: str) -> str:
+    """Judge against the fetched trunk, without moving the operator's local trunk branch."""
+    remote = f"origin/{trunk}"
+    return remote if git(root, "rev-parse", "--verify", f"{remote}^{{commit}}", check=False).strip() else trunk
+
+
+def _worktree(root: Path, home: Path, task_id: str, head: str, purpose: str) -> Path:
+    path = home / "review" / f"{task_id}-{head[:12]}-{purpose}"
+    if path.exists():
+        remove_worktree(path, root)
+    git(root, "worktree", "add", "-q", "--detach", str(path), head)
+    return path
+
+
+def _gate_failures(report: str, results) -> str:
+    """The table plus each failing gate's unabridged output, which becomes the HOLD findings."""
+    failed = [r for r in results if not r.ok]
+    details = "\n\n".join(f"### {r.name}\n\n{r.detail or '(no output)'}" for r in failed)
+    return report + (f"\n\n## Failing gate output\n\n{details}" if details else "") + "\n\nVERDICT: HOLD"
+
+
+def _run_gates(root: Path, home: Path, db: DB, task: contracts.Task, head: str, cfg: C.Config,
+               merge_base: str, no_sandbox: bool) -> bool:
+    """Run the real factory gates at the head in a detached, throwaway worktree."""
+    wt = _worktree(root, home, task.id, head, "gates")
+    run_id = db.start_run(task.id, "land", db.task(task.id)["attempts"], step="gates")
+    try:
+        sbx = S.make(wt, home / "cache", sandbox=not no_sandbox, cfg=cfg.sandbox)
+        results = G.run_gates(task, wt, merge_base, head, sbx, cfg)
+        table = G.table(results)
+        passed = G.passed(results)
+        db.finish_run(run_id, "pass" if passed else "fail", table, sha=head)
+        if not passed:
+            # The gate failure itself is the review decision: no lander model is called for it.
+            review_id = db.start_run(task.id, "land", db.task(task.id)["attempts"], step="review")
+            db.finish_run(review_id, "hold", _gate_failures(table, results), sha=head)
+        return passed
+    except (KeyboardInterrupt, Stopped):
+        db.finish_run(run_id, "stopped", "factory land stopped while the gates were running", sha=head)
+        raise
+    except Exception as e:
+        db.finish_run(run_id, "error", f"{type(e).__name__}: {e}", sha=head)
+        raise
+    finally:
+        remove_worktree(wt, root)
+
+
+def _api_values(root: Path, path: str) -> list | None:
+    """Read a possibly paginated GitHub REST collection through gh, flattening its JSON pages."""
+    p = subprocess.run(["gh", "api", "--paginate", f"{path}?per_page=100"], cwd=root,
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    decoder = json.JSONDecoder()
+    text = p.stdout.lstrip("\ufeff")
+    values = []
+    try:
+        while text.lstrip():
+            text = text.lstrip()
+            value, end = decoder.raw_decode(text)
+            values.extend(value if isinstance(value, list) else [value])
+            text = text[end:]
+    except json.JSONDecodeError:
+        return None
+    return values
+
+
+def _conversation(root: Path, url: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """The PR's issue/review conversation and its inline review comments, all through `gh api`."""
+    match = PR_NUMBER.search(url or "")
+    if not match:
+        return [], []
+    number = match.group(1)
+    issue = _api_values(root, f"repos/{{owner}}/{{repo}}/issues/{number}/comments") or []
+    submitted = _api_values(root, f"repos/{{owner}}/{{repo}}/pulls/{number}/reviews") or []
+    inline = _api_values(root, f"repos/{{owner}}/{{repo}}/pulls/{number}/comments") or []
+    conversation = []
+    for item in [*issue, *submitted]:
+        if not isinstance(item, dict):
+            continue
+        author = (item.get("user") or {}).get("login") or "unknown"
+        body = (item.get("body") or "").strip()
+        if body:
+            state = f" ({item['state']})" if item.get("state") else ""
+            conversation.append((author, f"{state} {body}".strip()))
+    comments = []
+    for item in inline:
+        if not isinstance(item, dict):
+            continue
+        author = (item.get("user") or {}).get("login") or "unknown"
+        line = item.get("line") if item.get("line") is not None else item.get("original_line")
+        where = f"{item.get('path') or '(unknown path)'}:{line if line is not None else '?'}"
+        comments.append((author, f"{where} — {item.get('body') or ''}"))
+    return conversation, comments
+
+
+def _checks(rollup: list[dict]) -> list[tuple[str, str]]:
+    out = []
+    for check in rollup:
+        if check.get("__typename") == "StatusContext" or "context" in check:
+            out.append((check.get("context") or "?", check.get("state") or ""))
+        else:
+            name = " / ".join(x for x in (check.get("workflowName"), check.get("name")) if x) or "?"
+            out.append((name, check.get("conclusion") or check.get("status") or ""))
+    return out
+
+
+def _review(root: Path, home: Path, db: DB, task: contracts.Task, row, pr: dict, head: str,
+            cfg: C.Config, merge_base: str, model: str | None, log: Callable[[str], None]):
+    """Review the pinned head in its own throwaway worktree, with all GitHub evidence in the brief."""
+    wt = _worktree(root, home, task.id, head, "lander")
+    try:
+        conversation, inline = _conversation(root, row["pr_url"])
+        return lander.review(
+            root=root, db=db, task=task, worktree=wt, cfg=cfg, merge_base=merge_base,
+            url=row["pr_url"], title=pr.get("title") or task.goal, body=pr.get("body") or "",
+            trunk=cfg.trunk, head=head, gates=_gate_table_at_head(db, task.id, head),
+            checks=_checks(pr.get("statusCheckRollup") or []),
+            review_report=_last_build_review(db, task.id), conversation=conversation,
+            inline_comments=inline, earlier_findings=_earlier_findings(db, task.id),
+            log=lambda tag, text: log(f"{task.id}: {tag}: {text}"), model=model)
+    finally:
+        remove_worktree(wt, root)
+
+
+def _capped(task_id: str, report: str) -> str:
+    return prbody.cap(report, prbody.BLOCK_LIMIT, f"factory show {task_id} --role land --step review")
+
+
+def _comment(root: Path, url: str, body: str, log: Callable[[str], None], task_id: str) -> None:
+    if not comment(root, url, body):
+        log(f"{task_id}: couldn't post the PR comment")
+
+
+def _hold(root: Path, db: DB, task_id: str, url: str, head: str, report: str,
+          log: Callable[[str], None]) -> None:
+    _comment(root, url, f"The lander holds this PR at {head}\n\n{_capped(task_id, report)}", log, task_id)
+    note = f"The lander holds it at {head}: {prbody.shorten(report, 500)}"
+    if db.task(task_id)["note"] != note:
+        db.update(task_id, note=note)                 # deliberately no status change
+    log(f"{task_id}: HOLD at {head[:12]}")
+
+
+def _merge(root: Path, url: str, method: str, sha: str) -> subprocess.CompletedProcess:
+    """GitHub's merge endpoint, pinned to the exact head the lander reviewed."""
+    match = PR_NUMBER.search(url or "")
+    if not match:
+        raise ValueError(f"PR URL has no number: {url}")
+    number = match.group(1)
+    return subprocess.run(
+        ["gh", "api", "-X", "PUT", f"repos/{{owner}}/{{repo}}/pulls/{number}/merge",
+         "-f", f"merge_method={method}", "-f", f"sha={sha}"],
+        cwd=root, capture_output=True, text=True)
+
+
+def _record_merge(db: DB, task_id: str, head: str, report: str) -> None:
+    run_id = db.start_run(task_id, "land", db.task(task_id)["attempts"], step="merge")
+    db.finish_run(run_id, "merged", report, sha=head)
+
+
+def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple], *,
+             refresh: Callable[[], None], model: str | None = None, no_sandbox: bool = False,
+             log: Callable[[str], None] = event, reasons: dict[str, str] | None = None) -> PassResult:
+    """Judge a snapshot of open PRs in plan order and land those whose decisions permit it.
+
+    The snapshot matters for stacks: after a bottom PR merges, refresh restacks the top PR, which is
+    considered afresh on the next pass rather than unexpectedly reviewed twice in this one.
+    """
+    result = PassResult()
+    reasons = reasons if reasons is not None else {}
+    for task, row, pr in entries:
+        head = row["candidate_sha"]
+        kind, why = readiness(row, task, pr, cfg)
+        human_only = _human_review(task, kind, why)
+        prior = _reviews_at(db, task.id, head) if head else []
+        latest = prior[-1] if prior else None
+        on_trunk = pr.get("baseRefName") == cfg.trunk and pr.get("baseRefName") != cfg.land.release
+
+        # A MERGE decision survives a GitHub refusal. Other readiness conditions still apply, but a
+        # later green pass goes straight to the merge endpoint without paying for another review.
+        if latest and latest["outcome"] == "merge" and kind == "ready" and on_trunk:
+            review = lander.Review("MERGE", latest["report"] or "", None)
+        elif latest and latest["outcome"] == "hold":
+            _reason(reasons, task.id, "holds", f"the lander holds {head[:12]}", log)
+            continue
+        elif kind not in ("ready", "human") or (kind == "human" and not human_only):
+            _reason(reasons, task.id, kind, why, log)
+            continue
+        elif latest and latest["outcome"] == "merge":
+            # A human-only PR with an old MERGE verdict gets no merge and no duplicate comment.
+            _reason(reasons, task.id, kind, why, log)
+            continue
+        else:
+            missing = sum(r["outcome"] == "no_verdict" for r in prior)
+            if missing >= 2:
+                _reason(reasons, task.id, "waits", "the lander gave no verdict twice at this head", log)
+                continue
+            log(f"{task.id}: reviewing {head[:12]}" + (" (retry without a verdict)" if missing else ""))
+            merge_base = git(root, "merge-base", _trunk_ref(root, cfg.trunk), head)
+            if not _passing_gates_at_head(db, task.id, head):
+                log(f"{task.id}: running gates at {head[:12]} against {merge_base[:12]}")
+                if not _run_gates(root, home, db, task, head, cfg, merge_base, no_sandbox):
+                    held = _reviews_at(db, task.id, head)[-1]
+                    _hold(root, db, task.id, row["pr_url"], head, held["report"] or "", log)
+                    continue
+            review = _review(root, home, db, task, row, pr, head, cfg, merge_base, model, log)
+
+        if review.decision == "HOLD":
+            # Reused HOLDs returned above: this is a newly made decision, so comment exactly once.
+            _hold(root, db, task.id, row["pr_url"], head, review.report, log)
+            continue
+        if review.decision != "MERGE":
+            _reason(reasons, task.id, "waits", "the lander gave no verdict at this head", log)
+            continue
+        if human_only:
+            _comment(root, row["pr_url"],
+                     f"factory land won't merge this PR ({why}): a human merges it\n\n"
+                     f"{_capped(task.id, review.report)}", log, task.id)
+            log(f"{task.id}: human-only at {head[:12]} ({why})")
+            continue
+        # This guard is independent of readiness: no caller or stale snapshot can merge off the trunk,
+        # and land.release is never a factory-land destination even if it is configured as the trunk.
+        if not on_trunk or cfg.trunk == cfg.land.release:
+            _reason(reasons, task.id, "human", f"targets {pr.get('baseRefName')}, not {cfg.trunk}", log)
+            continue
+
+        log(f"{task.id}: merging {head[:12]} with {cfg.land.method}")
+        response = _merge(root, row["pr_url"], cfg.land.method, head)
+        if response.returncode != 0:
+            message = (response.stderr or response.stdout).strip() or "GitHub refused the merge"
+            log(f"{task.id}: GitHub refused the merge: {message}")
+            result.refused = True
+            continue
+        _comment(root, row["pr_url"],
+                 f"Landed on {cfg.trunk} by factory land at {head}\n\n{_capped(task.id, review.report)}",
+                 log, task.id)
+        _record_merge(db, task.id, head, review.report)
+        db.update(task.id, note=None)
+        result.merged.append(task.id)
+        log(f"{task.id}: landed on {cfg.trunk}; refreshing and restacking")
+        refresh()
+    return result
