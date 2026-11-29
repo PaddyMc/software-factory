@@ -509,7 +509,10 @@ def test_a_head_without_passing_gates_is_gated_first_and_failing_gates_hold_it(
     assert gates["outcome"] == "fail" and gates["sha"] == head
     held = db.conn.execute("SELECT * FROM runs WHERE role='land' AND step='review'").fetchone()
     assert held["outcome"] == "hold" and "unit_tests failed output" in held["report"]
-    assert db.task("demo-t01")["status"] == "pr_open" and "lander holds" in db.task("demo-t01")["note"]
+    row = db.task("demo-t01")
+    # failing gates hold the PR as the lander does: sent back for rework, pointing at that run
+    assert row["status"] == "changes_requested" and "lander holds" in row["note"]
+    assert row["land_hold"] == held["id"] and row["land_holds"] == 1
     pr = _github(fake_gh)["prs"]["factory/demo-t01"]
     assert pr["state"] == "OPEN"
     assert pr["issue_comments"][0]["body"].startswith(f"The lander holds this PR at {head}")
@@ -525,9 +528,12 @@ def test_a_hold_comments_its_findings_and_does_not_merge(live_land, home, fake_g
     assert main(["land", "--no-sandbox"]) == 0       # a held head is not reviewed or commented again
 
     db = open_db(home)
-    assert db.task("demo-t01")["status"] == "pr_open" and "lander holds" in db.task("demo-t01")["note"]
+    row = db.task("demo-t01")
+    # the hold sends the PR back for rework: the task is changes_requested, pointing at that run
+    assert row["status"] == "changes_requested" and "lander holds" in row["note"]
     reviews = db.conn.execute("SELECT * FROM runs WHERE role='land' AND step='review'").fetchall()
     assert len(reviews) == 1 and reviews[0]["outcome"] == "hold" and reviews[0]["sha"] == head
+    assert row["land_hold"] == reviews[0]["id"] and row["land_holds"] == 1
     pr = _github(fake_gh)["prs"]["factory/demo-t01"]
     comments = [c["body"] for c in pr["issue_comments"] if c["body"].startswith("The lander holds this PR")]
     assert len(comments) == 1 and "src/example.py:1: fix this finding" in comments[0]
