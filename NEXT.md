@@ -28,6 +28,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 21 | Nothing measures the factory against an outside benchmark, and the SWE-bench Verified target is retired. Planned: [external-evals](docs/plans/external-evals.md) | medium | 19 |
 | 22 | Agents can't look anything up: no web search or page reading, no planner shell, installed Python packages unreadable. Planned: [web-tools](docs/plans/web-tools.md) | medium | 16, 19 |
 | 23 | Every factory PR waits for a human merge into `main`, so a stack moves one merge and one refresh at a time. Planned: [land](docs/plans/land.md) | medium | — |
+| 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
 
 ## 1. Act on human PR review comments
 
@@ -316,3 +317,12 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 - A `VERDICT: HOLD` sends the PR back for rework like a human's request for changes, up to `land.max_holds` times per fresh build.
 - `factory promote` keeps one trunk → `main` PR listing every task it carries. Merging it is the human approval.
 - A scripted end-to-end test of the whole flow (sync, stacked landings, a hold and its rework, a red trunk, promotion) runs as its own CI job on every push to `dev` and every PR. `factory land` merges only while every check on the trunk's head has passed, so one PR lands per trunk CI run. A `live smoke` workflow, started by hand, runs `factory bench run --require-solved` with the pinned models, and `main` requires it on the promotion PR's head.
+
+## 24. Deploy a devbox
+
+**Gap.** [Item 18](#18-run-the-backlog-unattended)'s worker runs on any box, but building one is by hand: a server, a working bubblewrap, uv and gh, an authenticated gh, the provider key, the repository and a matching factory. Each step can go wrong in a way that shows only hours later, and the easy way to authenticate gh copies a broad personal token onto a server.
+
+**Plan.** [docs/plans/deploy.md](docs/plans/deploy.md) (planned 2026-11-22, tasks `deploy-t01`…`t04`, after [devbox](docs/plans/devbox.md)):
+- `factory deploy` creates a Hetzner box with Terraform or OpenTofu and the `hcloud` provider, from a module the factory ships. The state lives under `$FACTORY_HOME/deploy/NAME/`. The firewall allows SSH only, and cloud-init sets up a `factory` user without sudo, bubblewrap, uv and gh.
+- It then bootstraps the box over SSH. The provider keys and a fine-grained GitHub token scoped to the repository travel on ssh's standard input, never in `user_data` or the state. It clones the repository, installs the same factory, checks the sandbox, runs `factory sync`, and prints how to start `factory start`.
+- Running it again updates the box. `factory deploy --destroy --yes` deletes it. Starting the worker stays yours.
