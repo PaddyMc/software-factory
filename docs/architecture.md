@@ -401,7 +401,7 @@ sequenceDiagram
 - **`map` starts with the repository and spec references.** The first task message ends with at most `MAP_LINES` (120) lines of repository map: tracked top-level files and every tracked directory to depth 2 with its file count, plus a truncation count when needed. A following spec-reference list gives each tracked reference's line count and marks non-files. The map costs no model call, is omitted outside a git work tree, and is not sent again on a resumed attempt.
 - **`nudge` interrupts repetition without extending the limit.** One budget warning arrives before the next model call once three quarters of the step limit (rounded up) has been used, giving the calls used and allowed and asking the agent to finish, run its checks and report. The first combined total of `NUDGE_EDITS` (6) successful writes to one path, and the first `NUDGE_FAILS` (3) consecutive non-zero exits of one `run` command, each produce one human message naming the path or command. Each path and command is nudged at most once in an attempt, as is the budget; nudges are transcript events, not model calls, and the step limit still ends the run.
 - **`resume` carries a build across attempts.** On a build step, attempt 2 and later continue the earlier conversation as `trim` left it, followed by the attempt number, feedback and any earlier build reports from this attempt; the plan and repository map are not sent again. Each attempt keeps its own step limit, counts and transcript, which opens with a `resumed` event. A new run, a conflict resolution, or an earlier attempt that ended in an error starts fresh; hitting the step limit does not.
-- **Step limits.** Each step is 4 LangGraph nodes (call-limit hook, model, call-limit hook, tools). `ModelCallLimitMiddleware` enforces `max_steps`; the graph recursion limit (`4 × max_steps + 25`) is only a backstop. A review step that reaches its limit without a VERDICT line gets one more model call, with tools disabled, asking for its complete final review (`VERDICT_CALL`); the run is still recorded `(step limit)`. Without it, the missing verdict would count as CHANGES, skipping a proving review's proof and costing another build. If that call fails or still gives no verdict, the review counts as CHANGES.
+- **Step limits.** Each step is 4 LangGraph nodes (call-limit hook, model, call-limit hook, tools). `ModelCallLimitMiddleware` enforces `max_steps`; the graph recursion limit (`4 × max_steps + 25`) is only a backstop. A review step that reaches its limit without a VERDICT line gets one more model call, with tools disabled, asking for its complete final review (`VERDICT_CALL`); the run is still recorded `(step limit)`. Without it, the missing verdict would count as CHANGES, skipping a proving review's proof and costing another build. If that call fails, the review counts as CHANGES; if its reply still has no verdict, the one-time re-ask described under **How attempts end** follows.
 - **Recoverable errors.** These come back to the model as results so the agent can adjust:
   - a write into `.git` or outside the worktree, or a denied command, returns `refused: …`;
   - a failing tool call returns `error: …`.
@@ -416,10 +416,11 @@ sequenceDiagram
 | planner | `z-ai/glm-5.3` | 40 | read | The implementation plan |
 | tester | `openrouter:z-ai/glm-5.3` | 60 | read, write/edit limited to `test_paths`, sandboxed `run` | The task's tests, written before the build |
 | builder | `deepseek/deepseek-v4-pro-0813` | 120 | read, write anywhere in the worktree except `.git`, sandboxed `run` | The change, or a conflicting PR's resolution |
-| reviewer | `z-ai/glm-5.3` | 60 | read, `git_diff`; sandboxed `run` under `prove` | `VERDICT: APPROVE` or `CHANGES` (missing verdict = CHANGES, after one more call at the step limit) |
+| selector | `openrouter:z-ai/glm-5.3` | 30 | read | Which passing candidate carries on (fallback: the smallest diff) |
+| reviewer | `z-ai/glm-5.3` | 60 | read, `git_diff`; sandboxed `run` under `prove` | `VERDICT: APPROVE` or `CHANGES` (at the step limit, one more call without tools; a verdict still missing is asked for once more in the same conversation, then counts as CHANGES) |
 | verifier | `deepseek/deepseek-v4-flash-0731` | 30 | read, `git_diff`, sandboxed `run` | Nothing: it writes the PR's title and summary (what changed, what to check); **the gates decide** |
 
-The tester's prompt ships as `factory/prompts/tester.md`. Roles are **step kinds**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. Set models and step limits per kind with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every step for one run. To replace a kind's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|verifier>.md` (frontmatter `model` and `max_steps` optional); the config's settings still win over its frontmatter. `factory prompt test` prints the shipped or overridden tester prompt. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
+The tester's and selector's prompts ship as `factory/prompts/tester.md` and `factory/prompts/selector.md`. Every role except selector is a **step kind**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. The selector is the extra read-only role used by [Build candidates](#build-candidates), with config key `select`. Set models and step limits per kind, and for `select`, with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every agent for one run. To replace a kind's or the selector's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|verifier|selector>.md` (frontmatter `model` and `max_steps` optional); the config's settings still win over its frontmatter. `factory prompt test` and `factory prompt select` print the shipped or overridden prompts. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
 
 A **custom step** (a mapping step whose `name` differs from its `kind`) gets its own prompt from `.factory/agents/<name>.md` when that file exists, else its kind's prompt. Model precedence is `--model` > the step's `model` > `models[kind]` > prompt frontmatter > the default; step-limit precedence is the step's `max_steps` > `max_steps[kind]` > prompt frontmatter > 60.
 
@@ -437,7 +438,7 @@ No agent can commit, push, call `gh`, run `factory`, or touch the database. The 
 
 ## Agent flows
 
-A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the default for runs. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. The built-in `default` flow — plan, build, review, gates, verify — is today's pipeline and can't be redefined. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop` and `prove` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
+A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the default for runs. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. The built-in `default` flow — plan, build, review, gates, verify — is today's pipeline and can't be redefined. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
 
 ```mermaid
 flowchart TD
@@ -474,10 +475,40 @@ There is at most one test step, directly before the first build step. The new st
 | `loop: [resume]` | build steps only | Later attempts continue the first attempt's conversation with the new feedback |
 | kind `test` | once, before the build steps | A tester writes the task's tests under `test_paths`; they are committed, shown to fail, then locked |
 | `prove: true` | review steps only | The reviewer can run commands; CHANGES needs a reproduced failure or a scope finding |
+| `candidates: N` | one build step, directly before gates | An integer from 2 to 5; the first attempt of a fresh build makes and gates that many candidates before one carries on |
 
 `loop` must be a list containing only `trim`, `map`, `nudge` and `resume`, with no repeats; the first three work on any agent step, while `resume` is build-only. Their limits and exact behaviour are under [Inside one agent: the loop](#inside-one-agent-the-loop). `prove` must be a boolean and is valid only on review steps.
 
-The effective flow has exactly one gates step: when omitted, one is inserted after the last review step, else after the last build step. Step names are unique, match `^[a-z][a-z0-9-]*$`, and aren't reserved (`resolve`, `ci`, `pr`, `human_review`, `planner`, `tester`, `builder`, `reviewer`, `verifier`); a step named after a kind, including `test`, must have that kind.
+The effective flow has exactly one gates step: when omitted, one is inserted after the last review step, else after the last build step. Step names are unique, match `^[a-z][a-z0-9-]*$`, and aren't reserved (`resolve`, `ci`, `pr`, `human_review`, `planner`, `tester`, `builder`, `reviewer`, `verifier`, `select`, `selector`); a step named after a kind, including `test`, must have that kind.
+
+### Build candidates
+
+A build step can set `candidates: N` (2 to 5), opt-in: the first attempt of a fresh build builds N
+candidates one after another, each in its own worktree from the same start commit, and the gates
+judge each before anything else sees it. The flow must have only that one build step, with the gates
+step directly after it. One first attempt with three candidates looks like:
+
+```text
+attempt 1:  build#1.1 (task worktree) ─▶ gates#1.1 ─┐
+            build#1.2 (TASK.c2)       ─▶ gates#1.2 ─┼─▶ choice ─▶ reset branch ─▶ review ─▶ verify ─▶ PR
+            build#1.3 (TASK.c3)       ─▶ gates#1.3 ─┘
+                                                     none pass ─▶ closest candidate carries on
+attempt 2+: one build on the chosen (or carried) candidate, as without candidates
+```
+
+**How the choice is made.** When any candidates pass, only those can be selected. One passing candidate
+is kept directly. With several, the selector compares their diffstats, diffs and gate tables against
+the contract and ends with `CHOICE: K`; a missing or invalid choice falls back to the smallest passing
+diff (added plus deleted lines). If no candidates pass, the candidate with the fewest failing gates
+carries on, with its failures as the feedback for the next attempt; the earliest candidate breaks a tie.
+
+Attempt 2 and every later attempt, and every conflict, CI or human-review rework, builds one change,
+exactly as the flow without the option does. With `loop: [resume]`, the chosen or carried candidate's
+conversation is the one that resumes.
+
+**What candidates cost.** Three candidates are three first builds and three gates runs, plus a selector
+run when more than one passes. `--max-cost` counts every candidate and the selector, so a candidates
+task spends more of its budget up front.
 
 ### The strict flow
 
@@ -525,7 +556,7 @@ The builder receives the test files and red commands in its `# Acceptance tests 
 
 Under `prove: true`, a blocker or major behavioural finding carries a `REPRO:` command that fails on the candidate, while a scope finding is tagged `[scope]` and cites `path:line`. The factory reruns at most `PROVE_MAX` (5) distinct commands, each for at most `PROVE_TIMEOUT` (300) seconds, and appends their output in `## Proof`. CHANGES stands with a reproduced failure or a `[scope]` blocker or major. Otherwise it becomes APPROVE with run outcome `APPROVE (unproven)`; the findings stay in the report and PR for the human. The worktree is restored to the candidate after the proof commands.
 
-**How attempts end.** The first review step to return `CHANGES`, or a gates failure, ends the attempt; the next starts again at the first build step with that feedback (a custom reviewer's feedback is labelled ``Reviewer `NAME` requested changes``). Later build steps also see the earlier build steps' final messages from the same attempt. A no-change attempt ends with the no-change feedback, and no review or gates run. `--max-attempts` and the stop on identical gates failures are unchanged. When the gates pass, the run continues to the next review step if the flow puts reviewers after gates (gates-first), so those reviewers only see changes that passed the gates. Review and verify steps never commit, so the candidate the gates passed is the one pushed.
+**How attempts end.** The first review step to return `CHANGES`, or a gates failure, ends the attempt; the next starts again at the first build step with that feedback (a custom reviewer's feedback is labelled ``Reviewer `NAME` requested changes``). A review report without a VERDICT line is asked for it once more in the same conversation, with at most `REASK_STEPS` (3) more model calls. A verdict in the reply is used and recorded as `APPROVE (asked again)` or `CHANGES (asked again)`; if the reply still has none, the verdict is CHANGES, the outcome is `CHANGES (no verdict)`, and the next attempt's feedback says the reviewer gave no verdict. Later build steps also see the earlier build steps' final messages from the same attempt. A no-change attempt ends with the no-change feedback, and no review or gates run. `--max-attempts` and the stop on identical gates failures are unchanged. When the gates pass, the run continues to the next review step if the flow puts reviewers after gates (gates-first), so those reviewers only see changes that passed the gates. Review and verify steps never commit, so the candidate the gates passed is the one pushed.
 
 **Where reworks enter.** Conflict resolution, CI fixes and human-review reworks keep their fixed entry, skip the plan and test steps and build on the PR's head without the acceptance-test lock; from there they run the flow's build steps, review steps, gates and verify step. The resolve agent uses the flow's first build step's model and step limit; a clean conflict replay goes straight to the gates. CI and human-review reworks keep the brief in view on every attempt, and every review step of a human-review rework gets the review brief.
 

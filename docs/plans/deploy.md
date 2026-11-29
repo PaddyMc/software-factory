@@ -1,6 +1,6 @@
 # Plan: Deploy a devbox on Hetzner (deploy)
 
-**Status:** Planned (2026-11-22). Workstream scoped; awaiting kickoff: `deploy-t01` runs once this plan is merged and synced and `devbox-t06` has a PR. Roadmap: [NEXT.md item 19](../../NEXT.md#19-deploy-a-devbox).
+**Status:** Planned (2026-11-22). Workstream scoped; awaiting kickoff: `deploy-t01` runs once this plan is merged and synced and `devbox-t06` has a PR. Roadmap: [NEXT.md item 24](../../NEXT.md#24-deploy-a-devbox).
 
 ---
 
@@ -132,7 +132,7 @@
     - "docs/reference.md lists `factory deploy` with `--dry-run`, `--destroy` and `--yes`, and the deploy settings with their defaults. It names the environment variables HCLOUD_TOKEN and FACTORY_DEPLOY_GH_TOKEN and the fine-grained token's repository permissions: Contents, Pull requests and Workflows read and write; Actions, Checks and Commit statuses read. Its troubleshooting table has rows for each refusal and for `bubblewrap can't run on the box`"
     - "docs/architecture.md has a section headed `## Deploying a devbox` covering: the module and the state under $FACTORY_HOME/deploy/NAME/; what cloud-init installs; how the secrets travel, and that user_data and the state hold none; the bootstrap steps; re-running; and destroying, which deletes the box's board while PRs stay on GitHub for another board's refresh to take up. Its Policy says `factory deploy` spends money and is run by you, never by an agent"
     - "README.md's `## Run it on a devbox` section starts with `factory deploy` for Hetzner, before the by-hand setup"
-    - "NEXT.md's item 19 row and section say deploy is done and link docs/architecture.md#deploying-a-devbox"
+    - "NEXT.md's item 24 row and section say deploy is done and link docs/architecture.md#deploying-a-devbox"
     - "The factory-ops skill has request rows for deploying a devbox, destroying it, and the token permissions. They are in factory/templates/skills/factory-ops/SKILL.md and .claude/skills/factory-ops/SKILL.md, which stay identical"
     - "docs/sessions/ has this task's session log entry, as the project rules require"
   verification:
