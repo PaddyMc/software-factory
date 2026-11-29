@@ -91,7 +91,7 @@ def _reason(state: dict[str, str], task_id: str, kind: str, why: str | None,
 
 def _human_review(task: contracts.Task, kind: str, why: str | None) -> bool:
     """High-risk and steering-path PRs still get the lander's report, but never a factory merge."""
-    return kind == "human" and (task.risk == "high" or (why or "").startswith("changes "))
+    return kind == "human" and (why == "risk: high" or (why or "").startswith("changes "))
 
 
 def _reviews_at(db: DB, task_id: str, head: str):
@@ -146,7 +146,7 @@ def _worktree(root: Path, home: Path, task_id: str, head: str, purpose: str) -> 
 
 def _gate_failures(report: str, results) -> str:
     """The table plus each failing gate's unabridged output, which becomes the HOLD findings."""
-    failed = [r for r in results if not r.ok]
+    failed = [r for r in results if r.ok is False]
     details = "\n\n".join(f"### {r.name}\n\n{r.detail or '(no output)'}" for r in failed)
     return report + (f"\n\n## Failing gate output\n\n{details}" if details else "") + "\n\nVERDICT: HOLD"
 
@@ -280,7 +280,7 @@ def _merge(root: Path, url: str, method: str, sha: str) -> subprocess.CompletedP
         raise ValueError(f"PR URL has no number: {url}")
     number = match.group(1)
     return subprocess.run(
-        ["gh", "api", "-X", "PUT", f"repos/{{owner}}/{{repo}}/pulls/{number}/merge",
+        ["gh", "api", f"repos/{{owner}}/{{repo}}/pulls/{number}/merge", "-X", "PUT",
          "-f", f"merge_method={method}", "-f", f"sha={sha}"],
         cwd=root, capture_output=True, text=True)
 

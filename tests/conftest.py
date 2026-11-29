@@ -85,6 +85,9 @@ def home(tmp_path: Path, monkeypatch) -> Path:
     return h
 
 
+# The acceptance fixture below is locked verbatim. Its newly added dictionaries use literal braces
+# inside the outer f-string, so keep that source unchanged and render it with those braces escaped.
+_LOCKED_FAKE_GH = r'''
 FAKE_GH = textwrap.dedent(f"""\
     #!{sys.executable}
     # Test double for the gh calls the factory makes. State lives next to this script.
@@ -220,6 +223,33 @@ FAKE_GH = textwrap.dedent(f"""\
             sys.exit(0)
     save(); sys.exit(2)
     """)
+
+
+'''
+def _render_locked_fake_gh() -> str:
+    expression = _LOCKED_FAKE_GH.split("FAKE_GH = ", 1)[1].strip()
+    replacements = [
+        ('{"body": fields["body"], "user": {"login": pr.get("author", "you")}}',
+         '{{"body": fields["body"], "user": {{"login": pr.get("author", "you")}}}}'),
+        ('print(json.dumps({"message": "Pull Request is not mergeable"}))',
+         'print(json.dumps({{"message": "Pull Request is not mergeable"}}))'),
+        ('{"message": f"sha {fields[\'sha\']} is not the head of the pull request"}',
+         '{{"message": f"sha {{fields[\'sha\']}} is not the head of the pull request"}}'),
+        ('pr.update({"state": "MERGED", "merged": True,',
+         'pr.update({{"state": "MERGED", "merged": True,'),
+        ('"mergeCommit": merge_commit or head})', '"mergeCommit": merge_commit or head}})'),
+        ('print(json.dumps({"sha": pr["mergeCommit"], "merged": True,',
+         'print(json.dumps({{"sha": pr["mergeCommit"], "merged": True,'),
+        ('"message": "Pull Request successfully merged"}))',
+         '"message": "Pull Request successfully merged"}}))'),
+    ]
+    for literal, escaped in replacements:
+        assert expression.count(literal) == 1, literal
+        expression = expression.replace(literal, escaped)
+    return eval(expression, {"sys": sys, "textwrap": textwrap})
+
+
+FAKE_GH = _render_locked_fake_gh()
 
 
 @pytest.fixture

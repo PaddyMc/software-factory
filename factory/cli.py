@@ -657,7 +657,7 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
             refused |= result.refused
             if not a.watch:
                 return 1 if refused else 0
-            poll = a.poll if a.poll is not None else cfg.land.poll
+            poll = a.poll if a.poll is not None else 120
             land.event(f"next land pass in {poll:g}s")
             time.sleep(poll)
     except (KeyboardInterrupt, Stopped):
@@ -1405,7 +1405,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("trace", help="per-step timing, context size, tokens, cost and tool calls of an agent loop")
     s.add_argument("task_id")
-    s.add_argument("--role", choices=("plan", "build", "review", "verify"))
+    s.add_argument("--role", choices=("plan", "build", "review", "verify", "land"))
     s.add_argument("--attempt", type=int)
     s.add_argument("--step", help="only runs of this flow step")
     s.add_argument("--all", action="store_true", help="every matching run, not just the latest")
@@ -1413,7 +1413,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("transcript", help="full agent transcript (every message, tool call and result)")
     s.add_argument("task_id")
-    s.add_argument("--role", choices=("plan", "build", "review", "verify"))
+    s.add_argument("--role", choices=("plan", "build", "review", "verify", "land"))
     s.add_argument("--attempt", type=int)
     s.add_argument("--step", help="only runs of this flow step")
     s.add_argument("--all", action="store_true", help="every matching run, not just the latest")
@@ -1436,7 +1436,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="only this plan (a plan's file name without .md); repeatable")
     s.add_argument("--watch", action="store_true", help="repeat the pass until SIGTERM or Ctrl-C")
     s.add_argument("--poll", type=float, default=None, metavar="SECONDS",
-                   help="seconds between --watch passes (default: land.poll, or 120)")
+                   help="seconds between --watch passes (default: 120)")
     s.add_argument("--model", default=None, help="override the lander's model")
     s.add_argument("--no-sandbox", action="store_true")
     s.set_defaults(fn=cmd_land)
@@ -1451,7 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("show", help="a task's runs and reports")
     s.add_argument("task_id")
-    s.add_argument("--role", choices=("plan", "build", "resolve", "ci", "human_review", "review", "verify", "pr", "merge"))
+    s.add_argument("--role", choices=("plan", "build", "resolve", "ci", "human_review", "review", "verify", "pr", "merge", "land"))
     s.add_argument("--step", help="only runs of this flow step")
     s.set_defaults(fn=cmd_show)
 
