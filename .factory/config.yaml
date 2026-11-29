@@ -35,7 +35,16 @@ models:
   review: "openrouter:z-ai/glm-5.3"         # deepseek-v4-pro left 4 of 26 reviews without a VERDICT line
   verify: "openrouter:deepseek/deepseek-v4-flash-0731"
   select: "openrouter:z-ai/glm-5.3"
-# max_steps: {build: 150}
+# Each role's shipped default plus 50 (plan 40, test 60, build 120, review 60, verify 30, select 30).
+# They apply to every flow, since no step here sets its own max_steps. land-t05's tester spent both
+# tries reading at 60 steps, and most land testers stopped at the limit.
+max_steps:
+  plan: 90
+  test: 110
+  build: 170
+  review: 110
+  verify: 80
+  select: 80
 
 # Agent flows: named step lists, chosen with `flow:` or per run with `factory run --flow NAME`.
 # The built-in `default` is plan, build, review, gates, verify. Steps follow
