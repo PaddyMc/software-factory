@@ -88,6 +88,9 @@ def _sync_head(fake_gh, tid, head, base="main", rollup=GREEN):
 def _passing_gates(home, tid, head, report="PASS unit_tests: all tests passed"):
     """A passing gates run at `head`, as the run's own verify step records after pushing it."""
     db = open_db(home)
+    if db.conn.execute("SELECT 1 FROM runs WHERE task_id=? AND role='verify' AND step='gates' "
+                       "AND outcome='pass' AND sha=?", (tid, head)).fetchone():
+        return
     run_id = db.start_run(tid, "verify", db.task(tid)["attempts"], step="gates")
     db.finish_run(run_id, "pass", report, sha=head)
 
@@ -317,6 +320,7 @@ def test_after_max_holds_the_pr_waits_for_a_human(land_repo, home, fake_gh, monk
     assert main(["land", "--dry-run"]) == 0
     out = capsys.readouterr()
     assert re.search(r"demo-t01\s+waits for a human: held 3 times by the lander\s+"
+                     +
                      re.escape(url), out.out + out.err)
 
 
@@ -341,6 +345,7 @@ def test_a_fresh_build_resets_the_hold_count(land_repo, home, fake_gh, monkeypat
     # a run from failed is a fresh build: the planner builds from scratch, and the hold count
     # starts over
     calls = _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2030-01-01T00:00:00Z")
     assert main(RUN) == 0
     db = open_db(home)
     row = db.task("demo-t01")

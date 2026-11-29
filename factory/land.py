@@ -26,6 +26,8 @@ def readiness(row, task, pr: dict, cfg) -> tuple[str, str | None]:
         return "waits", f"{row['status']}: {row['note'] or ''}"
     if pr.get("state") != "OPEN":
         return "waits", "PR is not open"
+    if cfg.land is not None and row["land_holds"] > cfg.land.max_holds:
+        return "human", f"held {row['land_holds']} times by the lander"
 
     trunk = cfg.trunk
     base = pr.get("baseRefName")
@@ -264,12 +266,22 @@ def _comment(root: Path, url: str, body: str, log: Callable[[str], None], task_i
         log(f"{task_id}: couldn't post the PR comment")
 
 
-def _hold(root: Path, db: DB, task_id: str, url: str, head: str, report: str,
+def _hold(root: Path, db: DB, task_id: str, url: str, head: str, report: str, cfg: C.Config,
           log: Callable[[str], None]) -> None:
-    _comment(root, url, f"The lander holds this PR at {head}\n\n{_capped(task_id, report)}", log, task_id)
-    note = f"The lander holds it at {head}: {prbody.shorten(report, 500)}"
-    if db.task(task_id)["note"] != note:
-        db.update(task_id, note=note)                 # deliberately no status change
+    row = db.task(task_id)
+    previous = row["land_holds"] or 0
+    holds = previous + 1
+    if previous < cfg.land.max_holds:
+        held = _reviews_at(db, task_id, head)[-1]
+        note = f"The lander holds it at {head}: `factory run {task_id}` addresses it"
+        db.update(task_id, status="changes_requested", land_hold=held["id"], land_holds=holds, note=note)
+        _comment(root, url, f"The lander holds this PR at {head}\n\n{_capped(task_id, report)}", log, task_id)
+    else:
+        note = (f"held {holds} times by the lander: merge it, close it, or "
+                f"`factory run {task_id} --force` to rebuild")
+        # The capped hold is a human decision, not another rework request for the builder.
+        db.update(task_id, status="pr_open", land_hold=None, land_holds=holds, note=note)
+        _comment(root, url, note, log, task_id)
     log(f"{task_id}: HOLD at {head[:12]}")
 
 
@@ -302,6 +314,13 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
     reasons = reasons if reasons is not None else {}
     for task, row, pr in entries:
         head = row["candidate_sha"]
+        if row["status"] == "changes_requested" and row["land_hold"] is not None:
+            held = db.conn.execute("SELECT sha FROM runs WHERE id=? AND task_id=? AND role='land' AND outcome='hold'",
+                                   (row["land_hold"], task.id)).fetchone()
+            if held is not None and held["sha"] != head:
+                # A new candidate addresses the old head's hold; judge this head afresh below.
+                db.update(task.id, status="pr_open", land_hold=None)
+                row = db.task(task.id)
         kind, why = readiness(row, task, pr, cfg)
         human_only = _human_review(task, kind, why)
         prior = _reviews_at(db, task.id, head) if head else []
@@ -333,13 +352,13 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
                 log(f"{task.id}: running gates at {head[:12]} against {merge_base[:12]}")
                 if not _run_gates(root, home, db, task, head, cfg, merge_base, no_sandbox):
                     held = _reviews_at(db, task.id, head)[-1]
-                    _hold(root, db, task.id, row["pr_url"], head, held["report"] or "", log)
+                    _hold(root, db, task.id, row["pr_url"], head, held["report"] or "", cfg, log)
                     continue
             review = _review(root, home, db, task, row, pr, head, cfg, merge_base, model, log)
 
         if review.decision == "HOLD":
             # Reused HOLDs returned above: this is a newly made decision, so comment exactly once.
-            _hold(root, db, task.id, row["pr_url"], head, review.report, log)
+            _hold(root, db, task.id, row["pr_url"], head, review.report, cfg, log)
             continue
         if review.decision != "MERGE":
             _reason(reasons, task.id, "waits", "the lander gave no verdict at this head", log)

@@ -122,6 +122,22 @@ KINDS = {
         ),
         log=lambda r: f"addressing review by {', '.join('@' + l for l in r.what)} on {r.old_candidate[:12]}",
     ),
+    "land": Kind(
+        entry_outcome="changes_requested",
+        commit_body=lambda attempt: f"Address the lander, attempt {attempt}.",
+        no_change="The previous attempt produced no changes, so the lander's findings are still unaddressed. "
+                  "Address them on the PR's branch.",
+        comment=lambda r, new_sha, msg: (
+            f"Addressed the lander on {r.old_candidate[:12]}: {msg}. Candidate {r.old_candidate[:12]} → "
+            f"{new_sha[:12]}; review and gates ran on {new_sha[:12]}."
+        ),
+        body_line=lambda r: f"**Lander findings addressed** on the previous candidate `{r.old_candidate[:12]}`.",
+        failure_note=lambda r: (
+            f"The PR still holds {r.old_candidate[:12]}, whose lander findings are still unaddressed. "
+            f"Running the task again rebuilds it from scratch."
+        ),
+        log=lambda r: f"addressing the lander on {r.old_candidate[:12]}",
+    ),
 }
 
 
@@ -685,7 +701,7 @@ class Pipeline:
             if self._no_build_changes(s["sha"]):
                 return {"verdict": "CHANGES"}
             extra = {"review_brief": self.opts.rework.brief} \
-                if (self.opts.rework and self.opts.rework.kind == "human_review") else {}
+                if (self.opts.rework and self.opts.rework.kind in ("human_review", "land")) else {}
             result = {}
 
             def restore_candidate():
@@ -851,8 +867,10 @@ class Pipeline:
             msg = answer_text(self.db.last_report(self.task.id, "build", "committed"))
             comment(self.wt, self.pr_url, KINDS[r.kind].comment(r, s["sha"], msg))
         update = {"status": "pr_open", "pr_url": self.pr_url, "progress": None}
-        if (r := self.opts.rework) and r.kind == "human_review" and r.through is not None:
+        if (r := self.opts.rework) and r.through is not None:
             update["reviews_addressed"] = r.through
+        if r and r.kind == "land":
+            update["land_hold"] = None
         self.db.update(self.task.id, **update)
         self._event("stage", f"pr_open: {self.pr_url}")
         return {"outcome": "pr_open", **added}

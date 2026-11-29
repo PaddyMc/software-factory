@@ -57,7 +57,8 @@ CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id, id);
 MIGRATIONS = {
     "tasks": [("progress", "TEXT"), ("pid", "INTEGER"), ("started_at", "TEXT"), ("heartbeat_at", "TEXT"),
               ("activity", "TEXT"), ("cost_usd", "REAL"), ("trunk", "TEXT"), ("stacked_on", "TEXT"),
-              ("reviews_addressed", "INTEGER")],
+              ("reviews_addressed", "INTEGER"), ("land_hold", "INTEGER"),
+              ("land_holds", "INTEGER NOT NULL DEFAULT 0")],
     "runs": [("steps", "INTEGER NOT NULL DEFAULT 0"), ("tokens_in", "INTEGER NOT NULL DEFAULT 0"),
              ("tokens_out", "INTEGER NOT NULL DEFAULT 0"), ("cost_usd", "REAL"),
              ("refused", "INTEGER NOT NULL DEFAULT 0"), ("transcript", "TEXT"),

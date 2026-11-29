@@ -221,7 +221,13 @@ def cmd_run_one(a) -> int:
                 print(moved)
                 return 0
             row = db.task(task.id)                          # a restack may have retargeted the PR
-            fix = _review_fix(root, home, row)
+            held = None
+            if row["land_hold"] is not None:
+                held = db.conn.execute("SELECT report FROM runs WHERE id=? AND task_id=? AND role='land' "
+                                       "AND outcome='hold'", (row["land_hold"], task.id)).fetchone()
+                if held is None:
+                    raise PipelineError(f"{task.id}: land hold {row['land_hold']} has no lander report")
+            fix = _review_fix(root, home, row, land=held["report"] if held is not None else None)
             if fix is None:
                 db.update(task.id, status="pr_open", note=None)
                 print(f"{task.id}: no review requests changes on {row['pr_url']}; nothing to address")
@@ -251,8 +257,8 @@ def cmd_run_one(a) -> int:
         db.update(task.id, status="queued", attempts=0, note=None, progress=None)
     else:
         db.update(task.id, status="queued", branch=f"factory/{task.id}", base_ref=pr_base, base_sha=base_sha,
-                  trunk=trunk, stacked_on=",".join(stacked) or None,
-                  candidate_sha=None, pr_url=None, attempts=0, note=None, progress=None)
+                  trunk=trunk, stacked_on=",".join(stacked) or None, candidate_sha=None, pr_url=None,
+                  land_hold=None, land_holds=0, attempts=0, note=None, progress=None)
     db.claim(task.id, os.getpid())
 
     def _stopped(signum, frame):
@@ -350,9 +356,9 @@ def _ci_fix(root: Path, home: Path, row):
                      brief=ci.brief(root, row["pr_url"], row["candidate_sha"], red))
 
 
-def _review_fix(root: Path, home: Path, row):
-    """The open PR's branch at the candidate its reviews request changes on: (worktree, Rework). None when
-    no unaddressed review requests changes there (they were approved or dismissed meanwhile)."""
+def _review_fix(root: Path, home: Path, row, land: str | None = None):
+    """The open PR's branch at the candidate its lander or human reviews held: (worktree, Rework). None when
+    only human reviews applied and no unaddressed one requests changes (they were approved or dismissed)."""
     from . import reviews
     from .pipeline import PipelineError, Rework, create_worktree, branch_name, git
     pr = _pr_state(row["pr_url"])
@@ -366,14 +372,22 @@ def _review_fix(root: Path, home: Path, row):
     if snap is None:
         raise PipelineError(f"can't read the reviews of {row['pr_url']} from GitHub")
     reqs = reviews.requests(snap, row["reviews_addressed"])
-    if not reqs:
+    if not reqs and land is None:
         return None
-    through = max((r.get("id") or 0 for r in reviews.covered(snap, row["reviews_addressed"])), default=0)
+    through = max((r.get("id") or 0 for r in reviews.covered(snap, row["reviews_addressed"])), default=0) \
+        if reqs else None
     what = tuple(dict.fromkeys(reviews._login(r) for r in reqs))
+    briefs = []
+    if land is not None:
+        briefs.append(f"# Address the lander\n\nThe lander held this PR at {row['candidate_sha']}. "
+                      f"Address its findings on the PR's branch at that commit.\n\n"
+                      f"{land or 'The lander gave no detailed report.'}")
+    if reqs:
+        briefs.append(reviews.brief(root, row["pr_url"], snap, row["reviews_addressed"]))
     git(root, "fetch", "-q", "origin", branch_name(row["id"]), check=False)   # a PR taken up from another board
     wt, _ = create_worktree(root, home, row["id"], row["candidate_sha"])
-    return wt, Rework(kind="human_review", old_candidate=row["candidate_sha"], what=what,
-                      brief=reviews.brief(root, row["pr_url"], snap, row["reviews_addressed"]), through=through)
+    return wt, Rework(kind="land" if land is not None else "human_review", old_candidate=row["candidate_sha"],
+                      what=what, brief="\n\n".join(briefs), through=through)
 
 
 def _notify(title: str, body: str) -> None:
@@ -533,7 +547,7 @@ def _refresh(db) -> None:
                     from . import merges
                     merges.record(db, repo_root(), row, pr.get("headRefOid"))
             elif pr.get("state") == "CLOSED":
-                db.update(row["id"], status="abandoned", note="PR closed without merge")
+                db.update(row["id"], status="abandoned", land_hold=None, note="PR closed without merge")
             # A stacked PR is checked against its dependency by restack below, not by GitHub.
             elif pr.get("mergeable") == "CONFLICTING" and is_open and not row["stacked_on"]:
                 db.update(row["id"], status="conflict",
@@ -543,6 +557,7 @@ def _refresh(db) -> None:
             elif is_open and pr.get("headRefOid"):
                 if pr["headRefOid"] != row["candidate_sha"]:
                     # Someone else pushed to the branch: not ours to fix or review.
+                    db.update(row["id"], land_hold=None)
                     if row["status"] == "ci_failed":
                         db.update(row["id"], status="pr_open",
                                   note=f"its head {pr['headRefOid'][:12]} isn't the factory's candidate; its CI is left "
@@ -558,6 +573,9 @@ def _refresh(db) -> None:
                 else:
                     snap = reviews.fetch(repo_root(), row["pr_url"])
                     reqs = reviews.requests(snap, row["reviews_addressed"]) if snap else None
+                    if row["land_hold"] is not None and status_now != "changes_requested":
+                        db.update(row["id"], status="changes_requested")
+                        status_now = "changes_requested"
                     if reqs is not None:
                         logins = ", ".join("@" + l for l in dict.fromkeys(reviews._login(r) for r in reqs))
                         if reqs and status_now != "changes_requested":
@@ -569,7 +587,7 @@ def _refresh(db) -> None:
                         elif reqs and status_now == "changes_requested":
                             db.update(row["id"],
                                       note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
-                        elif reqs == [] and status_now == "changes_requested":
+                        elif reqs == [] and status_now == "changes_requested" and row["land_hold"] is None:
                             db.update(row["id"], status="pr_open", note=None)
                             print(f"{row['id']}: no review requests changes now", file=sys.stderr)
                             status_now = "pr_open"
