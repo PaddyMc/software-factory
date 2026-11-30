@@ -50,11 +50,12 @@
 | **M4** | `factory land` merges ready PRs into the trunk, bottom-up through stacks | The t04 tests in `tests/test_land.py` pass, including the stack test | — |
 | **M5** | A HOLD sends the PR back for rework | The t05 tests in `tests/test_land_rework.py` pass | — |
 | **M6** | One promotion PR carries the trunk to the release branch | The t06 tests in `tests/test_promote.py` pass | — |
-| **M7** | Landing waits for a green trunk, and an end-to-end test of the whole flow runs on every push to `dev` | `tests/test_dev_lifecycle.py::test_a_plan_reaches_the_release_branch_through_dev` and the t07 tests in `tests/test_land.py` and `tests/test_ci_workflows.py` pass | — |
-| **M8** | A live smoke with real models, started by hand, fails unless its cases are solved | The t08 tests in `tests/test_bench.py` and `tests/test_ci_workflows.py` pass | — |
-| **M9** | Docs | `tests/test_templates.py::test_the_docs_describe_landing_and_promotion` passes, and `tests/test_templates.py` passes | — |
+| **M7** | Landing waits for a green trunk | The t07 tests in `tests/test_land.py` pass | — |
+| **M8** | An end-to-end test of the whole flow runs on every push to `dev` | `tests/test_dev_lifecycle.py::test_a_plan_reaches_the_release_branch_through_dev` and the t08 tests in `tests/test_ci_workflows.py` pass | — |
+| **M9** | A live smoke with real models, started by hand, fails unless its cases are solved | The t09 tests in `tests/test_bench.py` and `tests/test_ci_workflows.py` pass | — |
+| **M10** | Docs | `tests/test_templates.py::test_the_docs_describe_landing_and_promotion` passes, and `tests/test_templates.py` passes | — |
 
-**Sequence:** `M1 → (M2 ∥ M3) → M4 → M5 → M6 → M7 → M8 → M9`. t02 and t03 write different files: t02 changes `factory/land.py`, `factory/ci.py`, `factory/cli.py` and `tests/test_land.py`; t03 changes `factory/lander.py`, `factory/agents.py`, `factory/flows.py`, `factory/db.py`, `factory/prompts/lander.md` and `tests/test_lander.py`. From t04 on, every task changes `factory/cli.py`, and t07 and t08 both change `.github/workflows/` and `tests/test_ci_workflows.py`, so they run in a chain.
+**Sequence:** `M1 → (M2 ∥ M3) → M4 → M5 → M6 → M7 → M8 → M9 → M10`. t02 and t03 write different files: t02 changes `factory/land.py`, `factory/ci.py`, `factory/cli.py` and `tests/test_land.py`; t03 changes `factory/lander.py`, `factory/agents.py`, `factory/flows.py`, `factory/db.py`, `factory/prompts/lander.md` and `tests/test_lander.py`. From t04 on, every task changes `factory/cli.py`, and t08 and t09 both change `.github/workflows/` and `tests/test_ci_workflows.py`, so they run in a chain.
 
 ### Task Contracts
 
@@ -66,9 +67,10 @@
 | **M4** | `land-t04` | Gates at the head, the review, the merge, comments, the restack after a merge, `--watch` and one land per board, in `factory/land.py` and `factory/cli.py`; tests in `tests/test_land.py` |
 | **M5** | `land-t05` | Holds as rework: columns in `factory/db.py`, the refresh and `_review_fix` in `factory/cli.py`, a `land` rework kind in `factory/pipeline.py`, the hold cap in `factory/land.py`; new `tests/test_land_rework.py` |
 | **M6** | `land-t06` | New `factory/promote.py`; `factory promote` and the call after a landing pass in `factory/cli.py` and `factory/land.py`; new `tests/test_promote.py` |
-| **M7** | `land-t07` | The trunk's state in `factory/land.py`, read before any review or merge and printed by `factory land --dry-run` (`factory/cli.py`); CI on pushes to `dev` and the end-to-end job in `.github/workflows/ci.yml`; commit checks in `fake_gh` (`tests/conftest.py`); new `tests/test_dev_lifecycle.py` and `tests/test_ci_workflows.py`, and tests in `tests/test_land.py` |
-| **M8** | `land-t08` | `factory bench run --require-solved` in `factory/bench/report.py` and `factory/cli.py`; new `.github/workflows/live-smoke.yml`; tests in `tests/test_bench.py` and `tests/test_ci_workflows.py` |
-| **M9** | `land-t09` | `docs/architecture.md`, `docs/reference.md`, `README.md`, `NEXT.md`, the AGENTS section (template and this repository's `AGENTS.md`) and the factory-ops skill (template and installed copy); a new test in `tests/test_templates.py` |
+| **M7** | `land-t07` | The trunk's state in `factory/land.py`, read before any review or merge and printed by `factory land --dry-run` (`factory/cli.py`); commit checks in `fake_gh` (`tests/conftest.py`); tests in `tests/test_land.py` |
+| **M8** | `land-t08` | CI on pushes to `dev` and the end-to-end job in `.github/workflows/ci.yml`; new `tests/test_dev_lifecycle.py` and `tests/test_ci_workflows.py` |
+| **M9** | `land-t09` | `factory bench run --require-solved` in `factory/bench/report.py` and `factory/cli.py`; new `.github/workflows/live-smoke.yml`; tests in `tests/test_bench.py` and `tests/test_ci_workflows.py` |
+| **M10** | `land-t10` | `docs/architecture.md`, `docs/reference.md`, `README.md`, `NEXT.md`, the AGENTS section (template and this repository's `AGENTS.md`) and the factory-ops skill (template and installed copy); a new test in `tests/test_templates.py` |
 
 ```yaml
 - id: land-t01
@@ -252,28 +254,53 @@
   risk: medium
 
 - id: land-t07
-  goal: "factory land reviews and merges only while the trunk is green, meaning every check on the head of origin/TRUNK has finished and passed. CI runs on every push to dev. A new end-to-end test, run in CI as its own job, takes a plan from `factory sync` to the release branch through dev: stacked landings, a hold and its rework, a red dev that pauses landing, a human-only PR that never lands, and the promotion PR"
+  goal: "factory land reviews and merges only while the trunk is green, meaning every check on the head of origin/TRUNK has finished and passed, so one pass lands at most one PR per trunk CI run. `factory land --dry-run` prints the trunk's state before its PR lines"
   spec_refs:
     - "docs/plans/land.md#a-green-trunk"
-    - "docs/plans/land.md#the-end-to-end-test-on-dev"
     - "docs/plans/land.md#a-land-pass"
     - "factory/land.py"
     - "factory/ci.py"
     - "factory/cli.py"
-    - ".github/workflows/ci.yml"
     - "tests/conftest.py"
+    - "tests/test_land.py"
   depends_on:
     - land-t06
   non_goals:
-    - "The live smoke workflow and `factory bench run --require-solved` (land-t08)"
+    - "CI on pushes to dev and the end-to-end test (land-t08)"
+    - "The live smoke workflow and `factory bench run --require-solved` (land-t09)"
     - "Telling anyone that the trunk went red, or reverting the landing that turned it red"
     - "Showing the trunk's state in `factory status`, `factory top` or the web page"
     - "Branch protection, the dev branch or this repository's .factory/config.yaml"
   acceptance:
-    - "New `land.trunk_state(...)` reads the checks on the head commit of origin/TRUNK through gh api, from `repos/{owner}/{repo}/commits/SHA/check-runs` (GitHub's newest run of each check) and `repos/{owner}/{repo}/commits/SHA/status`. It returns green; red with the failed checks' names; running with N of M checks pending; or none when the head has no checks. With land.require_checks false, a head with no checks is green"
+    - "New `land.trunk_state(...)` reads the checks on the head commit of origin/TRUNK through gh api, from `repos/{owner}/{repo}/commits/SHA/check-runs` (GitHub's newest run of each check) and `repos/{owner}/{repo}/commits/SHA/status`. It returns green; red with the failed checks' names; running with N of M checks pending; or none when the head has no checks. A head with no status contexts (`total_count` 0, which GitHub reports as state `pending`) is judged by its check runs alone. With land.require_checks false, a head with no checks is green"
     - "A factory land pass reads the trunk state after its refresh and before any review, gates or merge. When the trunk isn't green, the pass reviews, gates and merges nothing. When the state changes, it logs one of these: `TRUNK is red at SHA (NAMES failed): factory land merges nothing until it is green`, `TRUNK's checks are running at SHA (N of M pending): factory land waits for them`, or `TRUNK has no checks at SHA yet: factory land waits (CI must run on pushes to TRUNK)`. After a merge, the pass reads the trunk state again before the next PR, so one pass lands at most one PR per trunk CI run"
     - "`factory land --dry-run` first prints `trunk TRUNK at SHA: green` (or `red (NAMES failed)`, `checks running (N of M pending)`, `no checks yet`), then the PR lines of land-t02"
-    - "The fake gh in tests/conftest.py answers the commit check-runs and status calls from its state file, so a test sets each trunk head's checks as it sets a PR's"
+    - "The fake gh in tests/conftest.py answers the commit check-runs and status calls from a `commits` map in its state file, keyed by sha, so a test sets each trunk head's checks as it sets a PR's. A sha the map doesn't list has one passing check run, so a test that doesn't set the trunk's checks sees it green. The fake merge call adds the trunk's new head to the map with no checks, as GitHub has none until CI starts on it"
+    - "Existing tests in tests/test_land.py, tests/test_land_rework.py and tests/test_promote.py change only where a pass should merge after an earlier pass merged: there they first set the trunk's new head green"
+    - "docs/sessions/ has this task's session log entry, as the project rules require"
+  verification:
+    - "uv run pytest -q tests/test_land.py::test_trunk_state_reads_the_checks_on_the_trunk_head tests/test_land.py::test_land_reviews_and_merges_nothing_while_the_trunk_is_not_green tests/test_land.py::test_one_pass_lands_one_pr_per_trunk_ci_run tests/test_land.py::test_dry_run_starts_with_the_trunk_state"
+    - "uv run pytest -q tests/test_land.py tests/test_land_rework.py tests/test_promote.py tests/test_lander.py tests/test_ci.py"
+  risk: medium
+
+- id: land-t08
+  goal: "CI runs on every push to dev. A new end-to-end test, run in CI as its own job, takes a plan from `factory sync` to the release branch through dev: stacked landings, a hold and its rework, a red dev that pauses landing, a human-only PR that never lands, and the promotion PR"
+  spec_refs:
+    - "docs/plans/land.md#the-end-to-end-test-on-dev"
+    - "docs/plans/land.md#a-green-trunk"
+    - "docs/plans/land.md#a-land-pass"
+    - ".github/workflows/ci.yml"
+    - "tests/conftest.py"
+    - "tests/fake_model.py"
+    - "tests/test_land.py"
+    - "tests/test_land_rework.py"
+  depends_on:
+    - land-t07
+  non_goals:
+    - "The live smoke workflow and `factory bench run --require-solved` (land-t09)"
+    - "Changing what factory land, its holds or factory promote do, except to fix a bug the end-to-end test finds, which the session log then names"
+    - "Branch protection, the dev branch or this repository's .factory/config.yaml"
+  acceptance:
     - ".github/workflows/ci.yml runs on pushes to main and dev, on pull requests and on workflow_call. A new job named `end-to-end: a plan to the release branch through dev` runs `uv run --locked pytest -q -rs tests/test_dev_lifecycle.py` after installing bubblewrap as the test job does. The package job also runs `factory prompt land` from the installed wheel in the repository it initialises, and fails unless the output contains `VERDICT: MERGE`"
     - "New tests/test_dev_lifecycle.py has test_a_plan_reaches_the_release_branch_through_dev. It uses a real git repository whose bare origin has main and dev, a config with `trunk: dev` and a land: block, the fake gh, and scripted models for every role including the lander. It goes only through the real entry points: `factory sync`, `factory run PLAN`, `factory land`, `factory run TASK`, `factory promote` and `factory status`. Its plan has four tasks: demo-t01; demo-t02, which depends on demo-t01; demo-t03, which the lander holds once; and demo-t04, with risk: high"
     - "The test checks this order. `factory run PLAN` opens four PRs: demo-t02's targets factory/demo-t01 and the others target dev. With dev and every PR head green, a pass merges demo-t01 and nothing else, because dev's new head has no checks yet, and restacks demo-t02 onto dev. With dev green again, the next pass gates demo-t02's restacked head and merges it. With dev green again, the pass after that holds demo-t03, which becomes changes_requested, and comments `a human merges it` on demo-t04, which stays open"
@@ -281,11 +308,11 @@
     - "Last, the test merges the promotion PR into main in the bare origin with a merge commit, as a human would. `factory promote` then prints `nothing to promote` and no RELEASE-has-commits warning, and `factory status` shows demo-t01 to demo-t03 merged and demo-t04 pr_open. Every merge call the fake gh received carried the head sha the lander reviewed and targeted dev, and none targeted main"
     - "docs/sessions/ has this task's session log entry, as the project rules require"
   verification:
-    - "uv run pytest -q tests/test_land.py::test_trunk_state_reads_the_checks_on_the_trunk_head tests/test_land.py::test_land_reviews_and_merges_nothing_while_the_trunk_is_not_green tests/test_land.py::test_one_pass_lands_one_pr_per_trunk_ci_run tests/test_land.py::test_dry_run_starts_with_the_trunk_state tests/test_ci_workflows.py::test_ci_runs_on_pushes_to_dev_with_the_end_to_end_job tests/test_ci_workflows.py::test_the_package_job_checks_the_lander_prompt_ships tests/test_dev_lifecycle.py::test_a_plan_reaches_the_release_branch_through_dev"
+    - "uv run pytest -q tests/test_ci_workflows.py::test_ci_runs_on_pushes_to_dev_with_the_end_to_end_job tests/test_ci_workflows.py::test_the_package_job_checks_the_lander_prompt_ships tests/test_dev_lifecycle.py::test_a_plan_reaches_the_release_branch_through_dev"
     - "uv run pytest -q tests/test_land.py tests/test_land_rework.py tests/test_promote.py tests/test_dev_lifecycle.py tests/test_ci_workflows.py"
   risk: medium
 
-- id: land-t08
+- id: land-t09
   goal: "`factory bench run --require-solved` fails unless every cell solved its case. A GitHub Actions workflow named `live smoke`, started only by hand, runs it with this repository's pinned models on shipped bench cases at the ref it is started on. So a promotion can be checked with real models before a human merges it"
   spec_refs:
     - "docs/plans/land.md#the-live-smoke"
@@ -294,7 +321,7 @@
     - "factory/cli.py"
     - ".github/workflows/ci.yml"
   depends_on:
-    - land-t07
+    - land-t08
   non_goals:
     - "Running the live smoke on pushes, pull requests or a schedule"
     - "Adding the OPENROUTER_API_KEY secret or changing branch protection (both done by hand)"
@@ -311,7 +338,7 @@
     - "uv run pytest -q tests/test_bench.py tests/test_ci_workflows.py"
   risk: medium
 
-- id: land-t09
+- id: land-t10
   goal: "The docs describe the trunk and release branches, the lander, factory land, holds, the green-trunk rule, factory promote, the end-to-end test on dev and the live smoke. The policy says the factory merges into the trunk and a human merges into the release branch. The README says how to set up a dev branch with its branch protection, and NEXT.md marks item 23 done"
   spec_refs:
     - "docs/plans/land.md#branches"
@@ -325,7 +352,7 @@
     - "factory/templates/agents-section.md"
     - "factory/templates/skills/factory-ops/SKILL.md"
   depends_on:
-    - land-t08
+    - land-t09
   non_goals:
     - "Changing behaviour or workflows"
     - "Changing this repository's .factory/config.yaml, creating the dev branch, adding secrets or changing branch protection"
@@ -353,13 +380,14 @@ Planned test additions, all new:
 - **`land-t04`:** nine tests added to `tests/test_land.py`, including the end-to-end `test_land_takes_a_stack_to_the_trunk_bottom_up`.
 - **`land-t05`:** a new `tests/test_land_rework.py` with seven tests.
 - **`land-t06`:** a new `tests/test_promote.py` with eight tests.
-- **`land-t07`:** four tests added to `tests/test_land.py`; a new `tests/test_ci_workflows.py` with two tests; and the new end-to-end `tests/test_dev_lifecycle.py::test_a_plan_reaches_the_release_branch_through_dev`.
-- **`land-t08`:** `tests/test_bench.py::test_require_solved_fails_unless_every_cell_is_solved`, and two tests added to `tests/test_ci_workflows.py`.
-- **`land-t09`:** `tests/test_templates.py::test_the_docs_describe_landing_and_promotion`.
+- **`land-t07`:** four tests added to `tests/test_land.py`.
+- **`land-t08`:** a new `tests/test_ci_workflows.py` with two tests, and the new end-to-end `tests/test_dev_lifecycle.py::test_a_plan_reaches_the_release_branch_through_dev`.
+- **`land-t09`:** `tests/test_bench.py::test_require_solved_fails_unless_every_cell_is_solved`, and two tests added to `tests/test_ci_workflows.py`.
+- **`land-t10`:** `tests/test_templates.py::test_the_docs_describe_landing_and_promotion`.
 
-Every contract names at least one test that doesn't exist yet, so each fits this repository's `strict` flow. The end-to-end test goes in land-t07 rather than a task of its own because it needs the green-trunk rule: without that rule, its red-`dev` pass would merge, so the test fails before the build. The tests drive `gh` through the `fake_gh` fixture in `tests/conftest.py`, which t02, t04, t06 and t07 extend for the calls they add: pull request files, issue comments, the merge call, `mergeCommit` and commit checks. `tests/test_ci_workflows.py` reads the workflow files with PyYAML, already a dependency, and runs nothing on GitHub. Each verification filter must select its tests; zero matching tests is not a pass.
+Every contract names at least one test that doesn't exist yet, so each fits this repository's `strict` flow. The end-to-end test has a task of its own, land-t08, after the green-trunk rule. It was first part of land-t07, so that it would fail before that build. But land-t07's tester then had seven tests in three files to write, plus fixture changes, and ran out of steps on each try that didn't stop on a credits error (2026-11-29 and 2026-11-30). In land-t08 the test exercises code already on `main`, so its tester can run it to green before the build; the workflow tests in `tests/test_ci_workflows.py` are what fail first. The tests drive `gh` through the `fake_gh` fixture in `tests/conftest.py`, which t02, t04, t06 and t07 extend for the calls they add: pull request files, issue comments, the merge call, `mergeCommit` and commit checks. `tests/test_ci_workflows.py` reads the workflow files with PyYAML, already a dependency, and runs nothing on GitHub. Each verification filter must select its tests; zero matching tests is not a pass.
 
-These tasks change the factory itself and run on this repository's own board, as earlier factory plans did. They land through human merges into `main`. This repository switches to a dev branch only after land-t09, by hand (see [Turning it on here](#turning-it-on-here)).
+These tasks change the factory itself and run on this repository's own board, as earlier factory plans did. They land through human merges into `main`. This repository switches to a dev branch only after land-t10, by hand (see [Turning it on here](#turning-it-on-here)).
 
 ### Risks
 
@@ -569,7 +597,7 @@ The key is the `OPENROUTER_API_KEY` repository secret, visible only to the bench
 
 ### Turning it on here
 
-This is done by hand once land-t09 has merged into `main`, and is not a contract:
+This is done by hand once land-t10 has merged into `main`, and is not a contract:
 
 1. `git push origin main:dev`.
 2. Add the `OPENROUTER_API_KEY` repository secret, and run `gh workflow run live-smoke.yml --ref dev` once to see it pass.
@@ -582,13 +610,13 @@ This is done by hand once land-t09 has merged into `main`, and is not a contract
 | File | Change |
 |---|---|
 | `factory/config.py` | `trunk`, `LandConfig` and their validation; `land` in `ROLES` (t01) |
-| `factory/cli.py` | Default base from `trunk` (t01); `factory land` (t02, t04); holds in `_refresh`, `_review_fix` and `cmd_run_one` (t05); `factory promote` (t06); the trunk line in `--dry-run` (t07); `factory bench run --require-solved` (t08) |
+| `factory/cli.py` | Default base from `trunk` (t01); `factory land` (t02, t04); holds in `_refresh`, `_review_fix` and `cmd_run_one` (t05); `factory promote` (t06); the trunk line in `--dry-run` (t07); `factory bench run --require-solved` (t09) |
 | `factory/templates/config.yaml` | Commented `trunk:` and `land:` (t01) |
 | `factory/land.py` | New: readiness (t02); the pass, gates at the head, the merge, comments, `--watch`, the pid file (t04); the hold cap (t05); calling promote (t06); `trunk_state` and the green-trunk rule (t07) |
 | `factory/ci.py` | `pending` (t02) |
-| `factory/bench/report.py` | The `--require-solved` exit code and its `not solved` lines (t08) |
-| `.github/workflows/ci.yml` | Runs on pushes to `dev`; the end-to-end job; the package job checks `factory prompt land` (t07) |
-| `.github/workflows/live-smoke.yml` | New: the live smoke, started by hand (t08) |
+| `factory/bench/report.py` | The `--require-solved` exit code and its `not solved` lines (t09) |
+| `.github/workflows/ci.yml` | Runs on pushes to `dev`; the end-to-end job; the package job checks `factory prompt land` (t08) |
+| `.github/workflows/live-smoke.yml` | New: the live smoke, started by hand (t09) |
 | `factory/prompts/lander.md` | New lander prompt (t03) |
 | `factory/lander.py` | New: the lander's message, review and run record (t03) |
 | `factory/agents.py` | `land` in `ROLE_FILES`, the `MERGE`/`HOLD` verdict and the `land` kit (t03) |
@@ -598,9 +626,9 @@ This is done by hand once land-t09 has merged into `main`, and is not a contract
 | `factory/promote.py` | New: tasks to promote, the PR body, open or update (t06) |
 | `tests/conftest.py` | `fake_gh` learns PR files, issue comments, the merge call (merging in the bare origin), `mergeCommit` and commit checks (t02, t04, t06, t07) |
 | `tests/test_land.py`, `tests/test_lander.py`, `tests/test_land_rework.py`, `tests/test_promote.py` | New tests (t02–t07) |
-| `tests/test_dev_lifecycle.py`, `tests/test_ci_workflows.py` | New: the end-to-end test on `dev` (t07); the workflow tests (t07, t08) |
-| `tests/test_config.py`, `tests/test_pipeline.py`, `tests/test_ci.py`, `tests/test_bench.py`, `tests/test_templates.py` | New tests (t01, t02, t08, t09) |
-| `docs/architecture.md`, `docs/reference.md`, `README.md`, `NEXT.md`, `AGENTS.md`, `factory/templates/agents-section.md`, factory-ops skill (template and installed copy) | Docs (t09) |
+| `tests/test_dev_lifecycle.py`, `tests/test_ci_workflows.py` | New: the end-to-end test on `dev` (t08); the workflow tests (t08, t09) |
+| `tests/test_config.py`, `tests/test_pipeline.py`, `tests/test_ci.py`, `tests/test_bench.py`, `tests/test_templates.py` | New tests (t01, t02, t09, t10) |
+| `docs/architecture.md`, `docs/reference.md`, `README.md`, `NEXT.md`, `AGENTS.md`, `factory/templates/agents-section.md`, factory-ops skill (template and installed copy) | Docs (t10) |
 
 ## Test Plan
 
@@ -612,15 +640,16 @@ This is done by hand once land-t09 has merged into `main`, and is not a contract
 - **t04:** merge at the reviewed head with `sha=` and the method. A head without passing gates is gated first, and failing gates hold it. A HOLD comments and doesn't merge. One review per head. A refused merge is retried without a new review. Human-only PRs get one comment per head and are never merged. Never off the trunk or into the release branch. `--watch` repeats the pass, and a second land is refused.
 - **t05:** a hold sets `changes_requested`, `land_hold` and `land_holds`. Refresh keeps it. The rework feedback carries the findings and human requests. A rework clears the hold and the new head is reviewed. The cap leaves it for a human. A fresh build resets the count. A plan run starts held tasks.
 - **t06:** one PR opened, then updated. The body lists tasks by plan, how each landed, edited merges and other commits. Release-only commits are reported, but the merge commit a promotion leaves on the release branch isn't. Nothing to promote opens nothing. `--dry-run` changes nothing. Land calls promote after a merge. Refused without `land:`.
-- **t07:** `trunk_state` reads check runs and status contexts on the trunk's head: green, red with names, running with counts, none, and none counting as green with `require_checks: false`. A pass on a red, running or check-less trunk calls no model and merges nothing, and logs each state once. After a merge, the pass stops when the trunk's new head has no checks, so two ready PRs land on two passes. `--dry-run` prints the trunk line first. `ci.yml` runs on pushes to `dev`, has the end-to-end job, and its package job checks `factory prompt land`.
-- **t08:** `--require-solved` exits 1 for `failed`, `false_pass`, `error`, `stopped` and `skipped` cells and prints each, and 0 when all are solved; without it the exit code is unchanged. `live-smoke.yml` runs only on `workflow_dispatch`, with the `cases` and `max_cost` inputs, `--require-solved`, `contents: read`, the secret in the bench step's env only, inputs passed through env, and the summary and artifact steps running on failure.
-- **t09:** the docs name the commands, settings, messages and branch protection above.
+- **t07:** `trunk_state` reads check runs and status contexts on the trunk's head: green, red with names, running with counts, none, and none counting as green with `require_checks: false`. A pass on a red, running or check-less trunk calls no model and merges nothing, and logs each state once. After a merge, the pass stops when the trunk's new head has no checks, so two ready PRs land on two passes. `--dry-run` prints the trunk line first.
+- **t08:** `ci.yml` runs on pushes to `dev`, has the end-to-end job, and its package job checks `factory prompt land`.
+- **t09:** `--require-solved` exits 1 for `failed`, `false_pass`, `error`, `stopped` and `skipped` cells and prints each, and 0 when all are solved; without it the exit code is unchanged. `live-smoke.yml` runs only on `workflow_dispatch`, with the `cases` and `max_cost` inputs, `--require-solved`, `contents: read`, the secret in the bench step's env only, inputs passed through env, and the summary and artifact steps running on failure.
+- **t10:** the docs name the commands, settings, messages and branch protection above.
 
 ### End-to-end tests
 
 - **t04:** `tests/test_land.py::test_land_takes_a_stack_to_the_trunk_bottom_up` runs the real `factory land` entry point on a real git repository with a `dev` trunk. It uses the fake `gh` and a scripted lander over two stacked task PRs. Pass 1 merges the bottom PR and restacks the top one onto `dev`. With the top PR's checks pending, pass 2 waits. Once they are green, pass 3 gates the restacked head, reviews it and merges it. The board ends with both tasks merged, and the merge calls carry the reviewed shas.
-- **t07:** `tests/test_dev_lifecycle.py::test_a_plan_reaches_the_release_branch_through_dev` walks the whole flow on `dev`, as in [The end-to-end test on dev](#the-end-to-end-test-on-dev): sync, four PRs, stacked landings one per trunk CI run, a hold and its rework, a red `dev` that pauses landing, a `risk: high` PR that never lands, one promotion PR, and the human merge into `main`. CI runs it as its own job on every push to `dev` and `main` and on every PR.
-- **t08 (live, by hand):** the `live smoke` workflow runs `factory bench run --require-solved` on shipped cases with the pinned models. It isn't run by the factory or by pytest.
+- **t08:** `tests/test_dev_lifecycle.py::test_a_plan_reaches_the_release_branch_through_dev` walks the whole flow on `dev`, as in [The end-to-end test on dev](#the-end-to-end-test-on-dev): sync, four PRs, stacked landings one per trunk CI run, a hold and its rework, a red `dev` that pauses landing, a `risk: high` PR that never lands, one promotion PR, and the human merge into `main`. CI runs it as its own job on every push to `dev` and `main` and on every PR.
+- **t09 (live, by hand):** the `live smoke` workflow runs `factory bench run --require-solved` on shipped cases with the pinned models. It isn't run by the factory or by pytest.
 
 ## Verification
 
