@@ -17,7 +17,7 @@ from . import contracts, factory_home, github, land, promote, repo_root, version
 from . import gates as G
 from . import sandbox as S
 from . import observe
-from .db import ACTIVE, open_db, pid_alive
+from .db import ACTIVE, ROLES, open_db, pid_alive
 from .log import RunLog, log_path
 from .verification import PASS, classify, tests_run
 
@@ -1458,7 +1458,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("trace", help="per-step timing, context size, tokens, cost and tool calls of an agent loop")
     s.add_argument("task_id")
-    s.add_argument("--role", choices=("plan", "build", "review", "verify", "land"))
+    s.add_argument("--role", choices=ROLES)
     s.add_argument("--attempt", type=int)
     s.add_argument("--step", help="only runs of this flow step")
     s.add_argument("--all", action="store_true", help="every matching run, not just the latest")
@@ -1466,7 +1466,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("transcript", help="full agent transcript (every message, tool call and result)")
     s.add_argument("task_id")
-    s.add_argument("--role", choices=("plan", "build", "review", "verify", "land"))
+    s.add_argument("--role", choices=ROLES)
     s.add_argument("--attempt", type=int)
     s.add_argument("--step", help="only runs of this flow step")
     s.add_argument("--all", action="store_true", help="every matching run, not just the latest")

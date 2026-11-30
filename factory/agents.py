@@ -335,6 +335,10 @@ TRIM_KEEP = 8         # most recent tool results kept in full
 MAP_LINES = 120       # repository-map lines, including its heading and any truncation line
 NUDGE_EDITS = 6       # combined successful writes to one path before an edits nudge
 NUDGE_FAILS = 3       # consecutive non-zero exits of one command before a failing nudge
+# Share of a tester's step limit (rounded up) after which it is told to start writing if it hasn't.
+# Testers that finished under their limit first wrote at a median 32% of it; those that hit the limit
+# first wrote at a median 83%, mostly only after the budget nudge at 75%. Builders write much earlier.
+NUDGE_WRITE_PERCENT = 40
 PROVE_MAX = 5         # distinct REPRO commands the factory runs again after a proving review
 PROVE_TIMEOUT = 300   # seconds allowed for each REPRO command
 PROOF_OUTPUT_LINES = 20
@@ -476,13 +480,16 @@ class TrimMiddleware(AgentMiddleware):
 
 
 class NudgeMiddleware(AgentMiddleware):
-    """Warn once per budget, repeatedly edited path or repeatedly failing command."""
-    def __init__(self, tag: str, ctx: Ctx, max_steps: int, carried_calls: int = 0):
+    """Warn once per budget, repeatedly edited path or repeatedly failing command, and, with
+    `write_nudge` (a test step), once when NUDGE_WRITE_PERCENT of the budget passes with nothing written."""
+    def __init__(self, tag: str, ctx: Ctx, max_steps: int, carried_calls: int = 0, write_nudge: bool = False):
         super().__init__()
         self.tag = tag
         self.ctx = ctx
         self.max_steps = max_steps
         self.carried_calls = carried_calls
+        self.write_nudge = write_nudge
+        self.write_nudged = False
         self.budget_nudged = False
         self.nudged_paths: set[str] = set()
         self.nudged_commands: set[str] = set()
@@ -529,6 +536,14 @@ class NudgeMiddleware(AgentMiddleware):
                     nudges.append(("failing", f"The command `{command}` has exited non-zero "
                                               f"{failures[command]} times in a row. This approach isn't working; "
                                               "re-read its output and the contract before trying again."))
+
+        write_at = -(-self.max_steps * NUDGE_WRITE_PERCENT // 100)
+        if self.write_nudge and not self.write_nudged and not edits and used >= write_at:
+            self.write_nudged = True
+            nudges.append(("write", f"You have used {used} of your {self.max_steps} model calls and written no "
+                                    "tests yet. Start writing them now from what you have read: create each test "
+                                    "file the test commands name, with the tests they select, and fill in details "
+                                    "as you go. Read more only to answer a specific question."))
 
         if not nudges:
             return handler(request)
@@ -616,7 +631,7 @@ class LangChainRoles:
         if "nudge" in step.loop:
             carried_calls = sum(isinstance(m, AIMessage) and not str(m.content).startswith(CALL_LIMIT_MARKER)
                                 for m in carried)
-            middleware.append(NudgeMiddleware(tag, ctx, steps, carried_calls))
+            middleware.append(NudgeMiddleware(tag, ctx, steps, carried_calls, write_nudge=step.kind == "test"))
         model = (self.model_factory or build_model)(spec)
         agent = create_agent(model, tools, system_prompt=system, middleware=middleware)
         ctx.log(tag, f"start ({spec}, max {steps} steps)")
