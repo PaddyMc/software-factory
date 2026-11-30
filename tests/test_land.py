@@ -281,11 +281,12 @@ def test_dry_run_prints_each_open_pr_and_changes_nothing(land_repo, home, fake_g
     assert not _pr_lines(text, ("zoo-t02", "zoo-t03", "solo-t01"))
 
     # it changes nothing: the board and its runs are untouched, and GitHub saw reads only —
-    # no refresh, no comment, no merge, no model call
+    # no refresh, no comment, no merge, no model call (reading the trunk's checks included)
     assert [dict(r) for r in db.tasks()] == board
     assert list(db.conn.execute("SELECT * FROM runs")) == []
     calls = json.loads(fake_gh.read_text())["calls"]
-    assert calls and all(c[:2] in (["pr", "view"], ["pr", "list"]) for c in calls)
+    assert calls and all(c[:2] in (["pr", "view"], ["pr", "list"])
+                         or (c[0] == "api" and "/commits/" in " ".join(c[1:])) for c in calls)
     assert json.loads(fake_gh.read_text())["prs"] == github["prs"]
 
     # --plan selects plans, repeats, and --no-sandbox is accepted
@@ -357,8 +358,10 @@ LIVE_TASKS = {t.id: t for t in parse_text(plan_text(LIVE_BODY), "docs/plans/demo
 def live_land(repo, home, fake_gh, monkeypatch):
     """A real origin and board with two low-risk stackable tasks and one high-risk task."""
     monkeypatch.chdir(repo)
+    # The trunk carries no CI checks here (`require_checks: false`), so a head with no checks counts
+    # as green: the green-trunk gate itself is what the checked_land fixture below exercises.
     (repo / ".factory/config.yaml").write_text(
-        "trunk: main\nland:\n  release: release\n  method: squash\n  require_checks: true\n")
+        "trunk: main\nland:\n  release: release\n  method: squash\n  require_checks: false\n")
     (repo / "docs/plans/demo/demo.md").write_text(plan_text(LIVE_BODY))
     db = open_db(home)
     for task in LIVE_TASKS.values():
@@ -727,3 +730,207 @@ def test_land_takes_a_stack_to_the_trunk_bottom_up(live_land, home, fake_gh, mon
     assert git(live_land, "show", "origin/main:src/demo-t02.txt").strip() == "demo-t02"
     assert not list((home / "review").glob("*"))
     assert not list((home / "restack").glob("*"))
+
+
+# ------------------------------------------------------------------- a green trunk (land-t07)
+
+
+@pytest.fixture
+def checked_land(live_land):
+    """live_land with a trunk that demands green checks (`land.require_checks: true`): each test sets
+    the trunk head's checks on the fake gh itself, as CI on that head would report them."""
+    (live_land / ".factory/config.yaml").write_text(
+        "trunk: main\nland:\n  release: release\n  method: squash\n  require_checks: true\n")
+    return live_land
+
+
+def _set_commit_checks(fake_gh, sha, runs=(), statuses=()):
+    """A commit's checks on the fake gh, as CI on that commit reports them: the check runs
+    /commits/SHA/check-runs lists and the statuses /commits/SHA/status lists."""
+    state = json.loads(fake_gh.read_text())
+    state.setdefault("commits", {})[sha] = {"check_runs": list(runs), "statuses": list(statuses)}
+    fake_gh.write_text(json.dumps(state))
+
+
+def _tip(repo, branch):
+    """The bare origin's tip of `branch`, whatever the checkout's own refs say."""
+    return git(repo, "ls-remote", git(repo, "remote", "get-url", "origin"),
+              f"refs/heads/{branch}").split()[0]
+
+
+def _trunk_line(text):
+    """The dry run's trunk line: the trunk's head and its state."""
+    return next(l for l in text.splitlines() if l.startswith("trunk "))
+
+
+def _at(sha):
+    """A sha as a log line shows it: its first 7 hex digits, plus whatever follows them."""
+    return rf"{sha[:7]}\w*"
+
+
+def test_trunk_state_reads_the_checks_on_the_trunk_head(checked_land, fake_gh):
+    cfg = C.load(checked_land)
+    head = _tip(checked_land, "main")
+
+    # a head with no checks at all: nothing has run on the trunk yet
+    state = land.trunk_state(checked_land, cfg)
+    assert (state.state, state.sha) == ("none", head)
+
+    # green: every check on the head completed successfully, check runs and commit statuses both
+    _set_commit_checks(fake_gh, head, runs=[_check("tests"), _check("fmt")],
+                       statuses=[_status("coverage", "success")])
+    state = land.trunk_state(checked_land, cfg)
+    assert (state.state, state.sha) == ("green", head)
+
+    # red, counting GitHub's newest run of each check (it lists a name's newest run first): "tests"
+    # was re-run and now passes, "end-to-end" was re-run and now fails
+    _set_commit_checks(fake_gh, head, runs=[
+        _check("tests", conclusion="SUCCESS"),
+        _check("tests", conclusion="FAILURE"),
+        _check("end-to-end: a plan to the release branch through dev", conclusion="FAILURE"),
+        _check("end-to-end: a plan to the release branch through dev", conclusion="SUCCESS"),
+    ], statuses=[_status("coverage", "success")])
+    state = land.trunk_state(checked_land, cfg)
+    assert state.state == "red"
+    assert set(state.failed) == {"end-to-end: a plan to the release branch through dev"}
+
+    # running: N of M checks pending, a live check among the statuses included
+    _set_commit_checks(fake_gh, head, runs=[_check("tests"),
+                                            _check("e2e", conclusion=None, status="IN_PROGRESS")],
+                       statuses=[_status("live smoke", "pending")])
+    state = land.trunk_state(checked_land, cfg)
+    assert (state.state, state.pending, state.total) == ("running", 2, 3)
+
+    # with land.require_checks false, a head with no checks is green
+    (checked_land / ".factory/config.yaml").write_text(
+        "trunk: main\nland:\n  release: release\n  require_checks: false\n")
+    _set_commit_checks(fake_gh, head)
+    assert land.trunk_state(checked_land, C.load(checked_land)).state == "green"
+
+    # and it reads exactly the two endpoints the contract names, on the head of the trunk
+    calls = [c for c in json.loads(fake_gh.read_text())["calls"] if c[0] == "api"]
+    assert {c[2].split("?")[0] for c in calls if c[1] == "--paginate"} == {
+        f"repos/{{owner}}/{{repo}}/commits/{head}/check-runs",
+        f"repos/{{owner}}/{{repo}}/commits/{head}/status"}
+
+
+def test_land_reviews_and_merges_nothing_while_the_trunk_is_not_green(
+        checked_land, home, fake_gh, monkeypatch, capsys):
+    head, url = _live_pr(checked_land, home, fake_gh, "demo-t01")
+    _passing_gates(home, "demo-t01", head)
+    calls = _scripted_lander(monkeypatch, "MERGE")
+    trunk = _tip(checked_land, "main")
+    board = {r["id"]: dict(r) for r in open_db(home).tasks()}
+    github = json.loads(fake_gh.read_text())
+
+    # red: the pass reviews, gates and merges nothing, and the model is never called
+    _set_commit_checks(fake_gh, trunk, runs=[
+        _check("end-to-end: a plan to the release branch through dev", conclusion="FAILURE")])
+    assert main(["land", "--no-sandbox"]) == 0
+    out = capsys.readouterr()
+    assert re.search(rf"main is red at {_at(trunk)} \("
+                     rf"{re.escape('end-to-end: a plan to the release branch through dev')} failed\): "
+                     r"factory land merges nothing until it is green", out.out + out.err)
+    assert not calls
+    assert json.loads(fake_gh.read_text())["prs"] == github["prs"]
+    assert {r["id"]: dict(r) for r in open_db(home).tasks()} == board
+    assert open_db(home).conn.execute("SELECT COUNT(*) FROM runs WHERE role='land'").fetchone()[0] == 0
+
+    # running: same, with the counts it read
+    _set_commit_checks(fake_gh, trunk, runs=[_check("tests"),
+                                             _check("e2e", conclusion=None, status="IN_PROGRESS")])
+    assert main(["land", "--no-sandbox"]) == 0
+    out = capsys.readouterr()
+    assert re.search(rf"main's checks are running at {_at(trunk)} \(1 of 2 pending\): "
+                     r"factory land waits for them", out.out + out.err)
+    assert not calls and json.loads(fake_gh.read_text())["prs"] == github["prs"]
+
+    # a head with no checks: the pass waits for CI to run on the trunk's pushes
+    _set_commit_checks(fake_gh, trunk)
+    assert main(["land", "--no-sandbox"]) == 0
+    out = capsys.readouterr()
+    assert re.search(rf"main has no checks at {_at(trunk)} yet: "
+                     r"factory land waits \(CI must run on pushes to main\)", out.out + out.err)
+    assert not calls and json.loads(fake_gh.read_text())["prs"] == github["prs"]
+    assert {r["id"]: dict(r) for r in open_db(home).tasks()} == board
+
+    # green again: the same pass merges the PR it was holding back
+    _set_commit_checks(fake_gh, trunk, runs=[_check("tests")])
+    assert main(["land", "--no-sandbox"]) == 0
+    assert [c["head"] for c in calls] == [head]
+    assert json.loads(fake_gh.read_text())["prs"]["factory/demo-t01"]["state"] == "MERGED"
+    assert open_db(home).task("demo-t01")["status"] == "merged"
+
+
+def test_one_pass_lands_one_pr_per_trunk_ci_run(checked_land, home, fake_gh, monkeypatch, capsys):
+    first, _ = _live_pr(checked_land, home, fake_gh, "demo-t01")
+    second, _ = _live_pr(checked_land, home, fake_gh, "demo-t02")   # an independent second PR
+    _passing_gates(home, "demo-t01", first)
+    _passing_gates(home, "demo-t02", second)
+    calls = _scripted_lander(monkeypatch, "MERGE", "MERGE")
+    _set_commit_checks(fake_gh, _tip(checked_land, "main"), runs=[_check("tests")])
+
+    assert main(["land", "--no-sandbox"]) == 0
+    # one PR per trunk CI run: the pass read the trunk after the refresh and before anything else,
+    # merged demo-t01, then read it again and found its new head check-less
+    assert [c["head"] for c in calls] == [first]
+    state = json.loads(fake_gh.read_text())
+    assert state["prs"]["factory/demo-t01"]["state"] == "MERGED"
+    assert state["prs"]["factory/demo-t02"]["state"] == "OPEN"
+    assert len([c for c in state["calls"] if c[0] == "api" and "PUT" in c]) == 1
+    seen = state["calls"]
+    checks_at = next(i for i, c in enumerate(seen) if c[0] == "api" and "/check-runs" in c[2])
+    merge_at = next(i for i, c in enumerate(seen) if c[0] == "api" and "PUT" in c)
+    refresh_at = max(i for i, c in enumerate(seen[:checks_at]) if c[:2] == ["pr", "view"])
+    assert refresh_at < checks_at < merge_at        # after the refresh, before any review or merge
+    new = _tip(checked_land, "main")
+    out = capsys.readouterr()
+    assert re.search(rf"main has no checks at {_at(new)} yet: "
+                     r"factory land waits \(CI must run on pushes to main\)", out.out + out.err)
+
+    # with the trunk's new head green, the next pass lands the second PR
+    _set_commit_checks(fake_gh, new, runs=[_check("tests")])
+    assert main(["land", "--no-sandbox"]) == 0
+    assert [c["head"] for c in calls] == [first, second]
+    state = json.loads(fake_gh.read_text())
+    assert state["prs"]["factory/demo-t02"]["state"] == "MERGED"
+    assert all(p["base"] == "main" for p in state["prs"].values())     # nothing merged off the trunk
+
+
+def test_dry_run_starts_with_the_trunk_state(land_repo, fake_gh, capsys):
+    trunk = _tip(land_repo, TRUNK)
+
+    # a trunk head with no checks yet
+    assert main(["land", "--dry-run"]) == 0
+    out = capsys.readouterr()
+    line = _trunk_line(out.out + out.err)
+    assert re.fullmatch(rf"trunk {TRUNK} at {_at(trunk)}: no checks yet", line), line
+
+    # green, red, running — each before the PR lines of the dry run
+    _set_commit_checks(fake_gh, trunk, runs=[_check("tests")])
+    assert main(["land", "--dry-run"]) == 0
+    out = capsys.readouterr()
+    line = _trunk_line(out.out + out.err)
+    assert re.fullmatch(rf"trunk {TRUNK} at {_at(trunk)}: green", line), line
+
+    _set_commit_checks(fake_gh, trunk, runs=[
+        _check("tests"),
+        _check("end-to-end: a plan to the release branch through dev", conclusion="FAILURE")])
+    assert main(["land", "--dry-run"]) == 0
+    out = capsys.readouterr()
+    line = _trunk_line(out.out + out.err)
+    assert re.fullmatch(rf"trunk {TRUNK} at {_at(trunk)}: red \("
+                        rf"{re.escape('end-to-end: a plan to the release branch through dev')} failed\)",
+                        line), line
+
+    # ... and the running counts, with the PR lines of land-t02 following the trunk's state
+    _set_commit_checks(fake_gh, trunk, runs=[_check("tests"),
+                                             _check("e2e", conclusion=None, status="IN_PROGRESS")],
+                       statuses=[_status("live smoke", "pending")])
+    assert main(["land", "--dry-run"]) == 0
+    out = capsys.readouterr()
+    text = out.out + out.err
+    lines = [l for l in text.splitlines() if l.strip()]
+    assert lines[0] == _trunk_line(text)          # the trunk's state comes first
+    assert re.fullmatch(rf"trunk {TRUNK} at {_at(trunk)}: checks running \(2 of 3 pending\)", lines[0])
+    assert [l.split()[0] for l in _pr_lines(text)] == list(OPEN)   # then land-t02's PR lines
