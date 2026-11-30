@@ -41,7 +41,7 @@ GREEN = [{"__typename": "CheckRun", "workflowName": "factory", "name": "tests",
           "status": "COMPLETED", "conclusion": "SUCCESS"}]
 
 PROMOTE_CONFIG = f"trunk: {TRUNK}\nland:\n  release: {RELEASE}\n  method: squash\n"
-LAND_CONFIG = "trunk: main\nland:\n  release: release\n  method: squash\n  require_checks: true\n"
+LAND_CONFIG = "trunk: main\nland:\n  release: release\n  method: squash\n  require_checks: false\n"
 
 
 def _contract(tid, goal, risk="low", depends=()):

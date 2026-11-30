@@ -732,6 +732,13 @@ def cmd_land(a) -> int:
     if not (home / "factory.db").is_file():
         print("no open factory PRs")
         return 0
+
+    state = land.trunk_state(root, cfg)
+    summary = {"green": "green",
+               "red": f"red ({', '.join(state.failed)} failed)",
+               "running": f"checks running ({state.pending} of {state.total} pending)",
+               "none": "no checks yet"}[state.state]
+    print(f"trunk {cfg.trunk} at {state.sha[:12]}: {summary}")
     db = open_db(home, readonly=True)
     printed = 0
     try:

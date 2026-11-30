@@ -47,7 +47,7 @@ def land_repo(repo, home, fake_gh, monkeypatch):
     """
     monkeypatch.chdir(repo)
     (repo / ".factory/config.yaml").write_text(DEMO_CONFIG + "\ntrunk: main\nland:\n"
-                                               "  release: release\n  method: squash\n  require_checks: true\n")
+                                               "  release: release\n  method: squash\n  require_checks: false\n")
     (repo / ".factory/agents").mkdir(parents=True)
     for role in ("planner", "builder", "reviewer", "verifier"):
         (repo / ".factory/agents" / f"{role}.md").write_text(

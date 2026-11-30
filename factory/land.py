@@ -302,6 +302,111 @@ def _record_merge(db: DB, task_id: str, head: str, report: str) -> None:
     db.finish_run(run_id, "merged", report, sha=head)
 
 
+@dataclass(frozen=True)
+class TrunkState:
+    """The checks on the trunk's head: green, red, running, or none."""
+    state: str
+    sha: str
+    failed: tuple[str, ...] = ()
+    pending: int = 0
+    total: int = 0
+
+
+def _api_json(root: Path, args: list[str]) -> dict:
+    """One gh api response, with failures kept distinct from an empty check list."""
+    p = subprocess.run(["gh", *args], cwd=root, capture_output=True, text=True)
+    if p.returncode:
+        raise PipelineError(f"gh {' '.join(args)} failed: {p.stderr.strip()}")
+    try:
+        decoder = json.JSONDecoder()
+        text = p.stdout.lstrip()
+        pages = []
+        while text:
+            page, end = decoder.raw_decode(text)
+            pages.append(page)
+            text = text[end:].lstrip()
+    except json.JSONDecodeError as e:
+        raise PipelineError(f"gh {' '.join(args)} returned invalid JSON: {e}") from e
+    if not pages or not all(isinstance(page, dict) for page in pages):
+        raise PipelineError(f"gh {' '.join(args)} returned a non-object response")
+    value = {}
+    for page in pages:                       # --paginate writes one JSON object per page
+        for key, item in page.items():
+            if isinstance(item, list):
+                value.setdefault(key, []).extend(item)
+            elif key not in value:
+                value[key] = item
+    return value
+
+
+def trunk_state(root: Path, cfg: C.Config) -> TrunkState:
+    """Read the newest check run and commit status of each check on origin/TRUNK's head."""
+    trunk = cfg.trunk or "main"
+    git(root, "fetch", "-q", "origin", trunk)
+    sha = git(root, "rev-parse", f"origin/{trunk}")
+    base = f"repos/{{owner}}/{{repo}}/commits/{sha}"
+    runs = _api_json(root, ["api", "--paginate", f"{base}/check-runs"]).get("check_runs") or []
+    statuses = _api_json(root, ["api", "--paginate", f"{base}/status"]).get("statuses") or []
+
+    # Both endpoints put the newest run of a check first. Keep that one, not an older red run.
+    latest_runs = {}
+    for run in runs:
+        latest_runs.setdefault(run.get("name"), run)
+    latest_statuses = {}
+    for status in statuses:
+        latest_statuses.setdefault(status.get("context"), status)
+
+    failed: list[str] = []
+    pending = 0
+    for name, run in latest_runs.items():
+        status = str(run.get("status") or "").lower()
+        conclusion = str(run.get("conclusion") or "").lower()
+        if status != "completed":
+            pending += 1
+        elif conclusion not in ("success", "neutral", "skipped"):
+            failed.append(str(name))
+    for name, status in latest_statuses.items():
+        state = str(status.get("state") or "").lower()
+        if state in ("failure", "error"):
+            failed.append(str(name))
+        elif state != "success":
+            pending += 1
+
+    total = len(latest_runs) + len(latest_statuses)
+    if failed:
+        state = "red"
+    elif pending:
+        state = "running"
+    elif total:
+        state = "green"
+    else:
+        state = "none" if cfg.land is None or cfg.land.require_checks else "green"
+    return TrunkState(state=state, sha=sha, failed=tuple(failed), pending=pending, total=total)
+
+
+# A watch runs many passes in one process. Log each distinct wait once, but log it again after
+# the trunk has changed (including after it has been green in between).
+_last_trunk_states: dict[tuple[str, str], TrunkState] = {}
+
+
+def _green_trunk(root: Path, cfg: C.Config, log: Callable[[str], None]) -> bool:
+    state = trunk_state(root, cfg)
+    trunk = cfg.trunk or "main"
+    key = (str(root.resolve()), trunk)
+    if state.state != "green" and _last_trunk_states.get(key) != state:
+        if state.state == "red":
+            log(f"{trunk} is red at {state.sha} ({', '.join(state.failed)} failed): "
+                "factory land merges nothing until it is green")
+        elif state.state == "running":
+            log(f"{trunk}'s checks are running at {state.sha} ({state.pending} of {state.total} pending): "
+                "factory land waits for them")
+        else:
+            log(f"{trunk} has no checks at {state.sha} yet: factory land waits "
+                f"(CI must run on pushes to {trunk})")
+    _last_trunk_states[key] = state
+    return state.state == "green"
+
+
 def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple], *,
              refresh: Callable[[], None], model: str | None = None, no_sandbox: bool = False,
              log: Callable[[str], None] = event, reasons: dict[str, str] | None = None) -> PassResult:
@@ -312,6 +417,8 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
     """
     result = PassResult()
     reasons = reasons if reasons is not None else {}
+    if not _green_trunk(root, cfg, log):
+        return result
     for task, row, pr in entries:
         head = row["candidate_sha"]
         if row["status"] == "changes_requested" and row["land_hold"] is not None:
@@ -390,4 +497,6 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
         result.merged.append(task.id)
         log(f"{task.id}: landed on {cfg.trunk}; refreshing and restacking")
         refresh()
+        if not _green_trunk(root, cfg, log):
+            return result
     return result

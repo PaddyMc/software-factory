@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_call:
 
@@ -23,8 +23,21 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv run --locked pytest -q -rs tests
 
+  end-to-end:
+    name: "end-to-end: a plan to the release branch through dev"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bubblewrap (sandbox tests)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap
+          # Ubuntu 24.04 runners restrict unprivileged user namespaces, which bwrap needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run --locked pytest -q -rs tests/test_dev_lifecycle.py
+
   package:
-    name: build and install release packages
+    name: package
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -86,6 +99,11 @@ jobs:
           assert Path("docs/sessions/README.md").is_file()
           assert Path("AGENTS.md").is_file()
           PY
+      - name: Check the lander prompt ships in the wheel
+        working-directory: ${{ runner.temp }}/release-smoke-repo
+        run: |
+          "$RUNNER_TEMP/release-smoke/bin/factory" prompt land | tee "$RUNNER_TEMP/lander-prompt"
+          grep -F 'VERDICT: MERGE' "$RUNNER_TEMP/lander-prompt"
       - name: Load the shipped bench cases from the wheel
         working-directory: ${{ runner.temp }}/release-smoke-repo
         run: |
