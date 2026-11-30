@@ -1602,7 +1602,7 @@ def _test_flow(repo, paths=True, model="fake:tester", planner=True, strict=False
     _flow_config(repo, ("test_paths: ['tests/**']\n" if paths else "") + selected)
 
 
-def test_the_strict_flow_tests_builds_gates_and_proves_before_a_pr(factory_repo, home, fake_gh, monkeypatch):
+def test_the_strict_flow_tests_builds_gates_and_proves_before_a_pr(factory_repo, home, fake_gh, monkeypatch, capsys):
     _test_flow(factory_repo, planner=False, strict=True)
     weakened = TEST.replace(
         '        self.assertTrue(Path("src/greet.txt").read_text().startswith("hello"))\n', '        pass\n')
@@ -1651,6 +1651,12 @@ def test_the_strict_flow_tests_builds_gates_and_proves_before_a_pr(factory_repo,
     assert "PLANNER" not in {role for role, _ in calls} and calls.count(("REVIEWER", 0)) == 1
     body = json.loads(fake_gh.read_text())["prs"]["factory/demo-t01"]["body"]
     assert "**Flow** `strict`: test, build, gates, review, verify" in body and "#### Proof" in body
+    capsys.readouterr()
+    assert main(["show", "demo-t01"]) == 0                 # its transcript hint names --role test
+    assert "transcript: factory transcript demo-t01 --role test --attempt 1 --step test" in capsys.readouterr().out
+    assert main(["transcript", "demo-t01", "--role", "test"]) == 0
+    assert "=== test #1 — committed" in capsys.readouterr().out
+    assert main(["trace", "demo-t01", "--role", "test"]) == 0
 
 
 def test_a_tester_and_builder_on_one_model_are_warned_about(factory_repo, home, fake_gh, monkeypatch, capsys):

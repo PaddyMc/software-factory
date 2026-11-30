@@ -42,6 +42,14 @@ def _builder_roles(tmp_path, max_steps=20):
     return LangChainRoles(tmp_path)
 
 
+def _tester_roles(tmp_path, max_steps=20):
+    d = tmp_path / ".factory/agents"
+    d.mkdir(parents=True)
+    (d / "tester.md").write_text(
+        f"---\nmodel: fake:x\nmax_steps: {max_steps}\n---\nYou are the TESTER.\n")
+    return LangChainRoles(tmp_path, cfg=replace(C.Config(), test_paths=("tests/**",)))
+
+
 def _ctx(tmp_path, events):
     task = parse_text(plan_text(), "p.md")[0]
     return Ctx(task=task, worktree=tmp_path, base_sha="0" * 40, attempt=0, sandbox=None,
@@ -290,6 +298,49 @@ def test_nudge_warns_once_near_the_step_limit(tmp_path, monkeypatch):
     assert len(logs) == 1 and logs[0]["tag"] == "build#1"
     assert len([e for e in events if e["type"] == "human"]) == 1
     assert out.steps == 4 and out.stopped is None and out.text == "done"
+
+
+def _write_nudges(messages):
+    return [m for m in messages if isinstance(m, HumanMessage) and "written no tests yet" in str(m.content)]
+
+
+def test_nudge_tells_a_tester_that_has_written_nothing_to_start(tmp_path, monkeypatch):
+    # a refused write (outside test_paths) is not a written test
+    reads = [call("write_file", path="src/x.py", content="x = 1\n")] + [call("list_dir", path=".") for _ in range(3)]
+    plays = {"TESTER": reads + [AIMessage("done")], "_calls": [], "_verdicts": [], "_seen": []}
+    monkeypatch.setattr(agents, "build_model", lambda spec: SeenModel(plays=plays))
+    events = []
+    out = _tester_roles(tmp_path, max_steps=10).step(F.Step("test", "test", loop=("nudge",)), _ctx(tmp_path, events))
+
+    # 40% of 10 calls: the nudge comes once, before the fifth call
+    assert [len(_write_nudges(messages)) for messages in plays["_seen"]] == [0, 0, 0, 0, 1]
+    nudge = _write_nudges(plays["_seen"][4])[0]
+    assert plays["_seen"][4][-1] is nudge
+    assert "4 of your 10 model calls" in nudge.text and "Start writing them now" in nudge.text
+    recorded = [e for e in events if e["type"] == "nudge"]
+    assert [e["kind"] for e in recorded] == ["write"] and recorded[0]["text"] == nudge.text
+    assert not (tmp_path / "src/x.py").exists()
+    assert out.steps == 5 and out.stopped is None
+
+
+def test_a_tester_that_has_written_and_a_builder_get_no_write_nudge(tmp_path, monkeypatch):
+    write = call("write_file", path="tests/test_x.py", content="def test_x():\n    pass\n")
+    plays = {"TESTER": [write] + [call("list_dir", path=".") for _ in range(4)] + [AIMessage("done")],
+             "_calls": [], "_verdicts": [], "_seen": []}
+    monkeypatch.setattr(agents, "build_model", lambda spec: SeenModel(plays=plays))
+    events = []
+    out = _tester_roles(tmp_path, max_steps=10).step(F.Step("test", "test", loop=("nudge",)), _ctx(tmp_path, events))
+    assert not any(_write_nudges(messages) for messages in plays["_seen"])
+    assert not [e for e in events if e["type"] == "nudge"]
+    assert (tmp_path / "tests/test_x.py").is_file() and out.steps == 6
+
+    builder = tmp_path / "builder"
+    plays = {"BUILDER": [call("list_dir", path=".") for _ in range(5)] + [AIMessage("done")],
+             "_calls": [], "_verdicts": [], "_seen": []}
+    events = []
+    out = _builder_roles(builder, max_steps=10).step(F.Step("build", "build", loop=("nudge",)), _ctx(builder, events))
+    assert not any(_write_nudges(messages) for messages in plays["_seen"])
+    assert not [e for e in events if e["type"] == "nudge"] and out.steps == 6
 
 
 def test_nudge_names_a_file_edited_again_and_again(tmp_path, monkeypatch):
