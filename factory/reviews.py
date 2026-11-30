@@ -54,8 +54,8 @@ def _values(root: Path, path: str, paginate: bool = False) -> list | None:
     return out
 
 
-def _values_one(root: Path, path: str) -> dict | None:
-    vals = _values(root, path)
+def _values_one(root: Path, path: str, *, paginate: bool = False) -> dict | None:
+    vals = _values(root, path, paginate=paginate)
     return vals[0] if vals and isinstance(vals[0], dict) else None
 
 
@@ -78,14 +78,14 @@ def _line(c: dict) -> str:
     return f"- {c.get('path')}:{line}{mark}: {c.get('body') or ''}"
 
 
-def fetch(root: Path, pr_url: str) -> Snapshot | None:
+def fetch(root: Path, pr_url: str, *, paginate_single: bool = False) -> Snapshot | None:
     """The PR's author, its submitted reviews, and each reviewer's permission, read through `gh api`.
     None when any call fails or prints invalid JSON, or the author can't be determined."""
     m = PR_NUMBER.search(pr_url or "")
     if not m:
         return None
     num = m.group(1)
-    pr = _values_one(root, f"repos/{{owner}}/{{repo}}/pulls/{num}")
+    pr = _values_one(root, f"repos/{{owner}}/{{repo}}/pulls/{num}", paginate=paginate_single)
     if not pr:
         return None
     author = (pr.get("user") or {}).get("login")
@@ -100,7 +100,8 @@ def fetch(root: Path, pr_url: str) -> Snapshot | None:
     for login in dict.fromkeys(_login(r) for r in reviews):
         if not login:
             continue
-        perm = _values_one(root, f"repos/{{owner}}/{{repo}}/collaborators/{login}/permission")
+        perm = _values_one(root, f"repos/{{owner}}/{{repo}}/collaborators/{login}/permission",
+                           paginate=paginate_single)
         if perm is None:
             return None
         permissions[login] = perm.get("permission") or "none"

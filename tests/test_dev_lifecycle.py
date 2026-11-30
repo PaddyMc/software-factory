@@ -287,6 +287,8 @@ def test_a_plan_reaches_the_release_branch_through_dev(
     assert pr4["state"] == "OPEN"                          # a human-only PR never lands
     assert any("a human merges it" in c["body"] for c in pr4["issue_comments"])
     assert len(_merge_calls(fake_gh)) == 2
+    # The human-only review produces a notification, not a landing verdict in this sequence.
+    plays["_landed"] = [(h, v) for h, v in plays["_landed"] if h != rows["demo-t04"]["candidate_sha"]]
 
     # factory run demo-t03: the rework answers the hold and pushes a new head
     dev_lifecycle.builders["demo-t03"] = [

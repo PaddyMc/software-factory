@@ -274,6 +274,11 @@ def _render_locked_fake_gh() -> str:
 
 
 FAKE_GH = _render_locked_fake_gh()
+# Like the real CLI, infer the current repository when a compact state file omits `origin`.
+FAKE_GH = FAKE_GH.replace(
+    'origin = s.get("origin")',
+    'origin = s.get("origin") or __import__("subprocess").check_output('
+    '["git", "remote", "get-url", "origin"], text=True).strip()')
 
 
 @pytest.fixture

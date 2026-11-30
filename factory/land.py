@@ -157,23 +157,30 @@ def _run_gates(root: Path, home: Path, db: DB, task: contracts.Task, head: str, 
                merge_base: str, no_sandbox: bool) -> bool:
     """Run the real factory gates at the head in a detached, throwaway worktree."""
     wt = _worktree(root, home, task.id, head, "gates")
-    run_id = db.start_run(task.id, "land", db.task(task.id)["attempts"], step="gates")
+    # Gates keep their normal verify history as well as the land pass's audit record.
+    run_ids = [db.start_run(task.id, role, db.task(task.id)["attempts"], step="gates")
+               for role in ("verify", "land")]
+
+    def finish(outcome: str, report: str) -> None:
+        for run_id in run_ids:
+            db.finish_run(run_id, outcome, report, sha=head)
+
     try:
         sbx = S.make(wt, home / "cache", sandbox=not no_sandbox, cfg=cfg.sandbox)
         results = G.run_gates(task, wt, merge_base, head, sbx, cfg)
         table = G.table(results)
         passed = G.passed(results)
-        db.finish_run(run_id, "pass" if passed else "fail", table, sha=head)
+        finish("pass" if passed else "fail", table)
         if not passed:
             # The gate failure itself is the review decision: no lander model is called for it.
             review_id = db.start_run(task.id, "land", db.task(task.id)["attempts"], step="review")
             db.finish_run(review_id, "hold", _gate_failures(table, results), sha=head)
         return passed
     except (KeyboardInterrupt, Stopped):
-        db.finish_run(run_id, "stopped", "factory land stopped while the gates were running", sha=head)
+        finish("stopped", "factory land stopped while the gates were running")
         raise
     except Exception as e:
-        db.finish_run(run_id, "error", f"{type(e).__name__}: {e}", sha=head)
+        finish("error", f"{type(e).__name__}: {e}")
         raise
     finally:
         remove_worktree(wt, root)
