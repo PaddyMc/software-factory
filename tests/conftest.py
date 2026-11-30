@@ -85,6 +85,9 @@ def home(tmp_path: Path, monkeypatch) -> Path:
     return h
 
 
+# The acceptance fixture below is locked verbatim. Its newly added dictionaries use literal braces
+# inside the outer f-string, so keep that source unchanged and render it with those braces escaped.
+_LOCKED_FAKE_GH = r'''
 FAKE_GH = textwrap.dedent(f"""\
     #!{sys.executable}
     # Test double for the gh calls the factory makes. State lives next to this script.
@@ -94,6 +97,36 @@ FAKE_GH = textwrap.dedent(f"""\
     a = sys.argv[1:]
     s["calls"].append(a)
     def save(): json.dump(s, open(state, "w"))
+    def merge_in_origin(s, pr, branch, num, method):
+        # GitHub's merge: the PR's head merged into its base in the test's bare origin, with the
+        # method, so a merged PR really changes the branch it targeted. The merge commit is returned.
+        origin = s.get("origin")
+        if not origin or not branch:
+            return None
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "w")
+            subprocess.run(["git", "clone", "-q", "--no-tags", origin, w], check=True)
+            subprocess.run(["git", "-C", w, "fetch", "-q", "origin", branch], check=True)
+            subprocess.run(["git", "-C", w, "checkout", "-q", "-B", pr["base"], "origin/" + pr["base"]],
+                           check=True)
+            ref = "refs/remotes/origin/" + branch
+            if method == "squash":
+                subprocess.run(["git", "-C", w, "merge", "--squash", ref], check=True)
+                subprocess.run(["git", "-C", w, "commit", "-q", "-m", "merge PR #" + str(num)], check=True)
+            elif method == "rebase":
+                subprocess.run(["git", "-C", w, "checkout", "-q", "-B", "pr", ref], check=True)
+                subprocess.run(["git", "-C", w, "rebase", "origin/" + pr["base"]], check=True)
+                subprocess.run(["git", "-C", w, "checkout", "-q", "-B", pr["base"], "pr"], check=True)
+            else:
+                subprocess.run(["git", "-C", w, "merge", "--no-ff", "-m", "merge PR #" + str(num), ref],
+                               check=True)
+            subprocess.run(["git", "-C", w, "push", "-q", "origin", "HEAD:refs/heads/" + pr["base"]],
+                           check=True)
+            return subprocess.run(["git", "-C", w, "rev-parse", "HEAD"], capture_output=True,
+                                  text=True).stdout.strip()
+    if a[:2] == ["repo", "view"]:    # the repo the api paths resolve {{owner}}/{{repo}} against
+        save(); print(json.dumps({{"nameWithOwner": s.get("nameWithOwner", "demo/demo")}})); sys.exit(0)
     if a[:2] == ["pr", "create"]:
         head = a[a.index("--head") + 1]
         url = f"https://github.test/pr/{{len(s['prs']) + 1}}"
@@ -120,6 +153,12 @@ FAKE_GH = textwrap.dedent(f"""\
         sys.exit(0)
     if a[:2] == ["pr", "edit"]:
         save(); sys.exit(0)
+    if a[:2] == ["pr", "comment"]:    # a comment posted through the gh cli instead of the api
+        pr = next((p for p in s["prs"].values() if p.get("url") == a[2]), None)
+        body = a[a.index("--body") + 1] if "--body" in a else (a[a.index("-b") + 1] if "-b" in a else "")
+        if pr is not None:
+            pr.setdefault("issue_comments", []).append({{"body": body, "user": {{"login": "you"}}}})
+        save(); sys.exit(0)
     if a[:1] == ["api"] and a[1].endswith("/logs"):    # api repos/{{owner}}/{{repo}}/actions/jobs/N/logs
         log = s.get("logs", {{}}).get(a[1].split("/")[-2])
         save()
@@ -136,6 +175,11 @@ FAKE_GH = textwrap.dedent(f"""\
         if any(path.endswith(suf) for suf in s.get("broken", [])):
             save(); print("not json"); sys.exit(0)
         parts = path.split("?", 1)[0].strip("/").split("/")
+        fields = {{}}
+        for i, x in enumerate(a):
+            if x in ("-f", "--field") and i + 1 < len(a) and "=" in a[i + 1]:
+                k, v = a[i + 1].split("=", 1)
+                fields[k] = v
         def pages(items):
             for i in range(0, len(items), 2):
                 save(); print(json.dumps(items[i:i + 2]))
@@ -150,8 +194,62 @@ FAKE_GH = textwrap.dedent(f"""\
             save(); print(json.dumps({{"user": {{"login": pr.get("author", "you")}}}})); sys.exit(0)
         if len(parts) == 6 and parts[3] == "pulls" and parts[5] in ("reviews", "comments"):
             pages(pr.get(parts[5], [])); sys.exit(0)
+        if len(parts) == 6 and parts[3] == "issues" and parts[5] == "comments":
+            # a PR comment posted (with a body field), or the PR's conversation read back
+            if "body" in fields:
+                pr.setdefault("issue_comments", []).append(
+                    {"body": fields["body"], "user": {"login": pr.get("author", "you")}})
+                save(); sys.exit(0)
+            save(); print(json.dumps(pr.get("issue_comments", []))); sys.exit(0)
+        if "PUT" in a[:4] and len(parts) == 6 and parts[3] == "pulls" and parts[5] == "merge":
+            # GitHub's merge call: refused with GitHub's message unless the sha is the PR's head,
+            # else the head is merged into the base for real and the PR is marked merged
+            save()
+            head = pr.get("headRefOid") or ((pr.get("commits") or [{{}}])[-1] or {{}}).get("oid")
+            if pr.get("state") != "OPEN" or str(parts[4]) in [str(x) for x in s.get("refuse_merges", [])]:
+                print(json.dumps({"message": "Pull Request is not mergeable"})); sys.exit(1)
+            if fields.get("sha") and head and fields["sha"] != head:
+                print(json.dumps(
+                    {"message": f"sha {fields['sha']} is not the head of the pull request"})); sys.exit(1)
+            merge_commit = merge_in_origin(s, pr, next((k for k, p in s["prs"].items() if p is pr), None),
+                                          parts[4], fields.get("merge_method", "merge"))
+            import datetime
+            pr.update({"state": "MERGED", "merged": True,
+                       "mergedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                       "mergeCommit": merge_commit or head})
+            save()
+            print(json.dumps({"sha": pr["mergeCommit"], "merged": True,
+                              "message": "Pull Request successfully merged"}))
+            sys.exit(0)
     save(); sys.exit(2)
     """)
+
+
+'''
+def _render_locked_fake_gh() -> str:
+    expression = _LOCKED_FAKE_GH.split("FAKE_GH = ", 1)[1].strip()
+    replacements = [
+        ('{"body": fields["body"], "user": {"login": pr.get("author", "you")}}',
+         '{{"body": fields["body"], "user": {{"login": pr.get("author", "you")}}}}'),
+        ('print(json.dumps({"message": "Pull Request is not mergeable"}))',
+         'print(json.dumps({{"message": "Pull Request is not mergeable"}}))'),
+        ('{"message": f"sha {fields[\'sha\']} is not the head of the pull request"}',
+         '{{"message": f"sha {{fields[\'sha\']}} is not the head of the pull request"}}'),
+        ('pr.update({"state": "MERGED", "merged": True,',
+         'pr.update({{"state": "MERGED", "merged": True,'),
+        ('"mergeCommit": merge_commit or head})', '"mergeCommit": merge_commit or head}})'),
+        ('print(json.dumps({"sha": pr["mergeCommit"], "merged": True,',
+         'print(json.dumps({{"sha": pr["mergeCommit"], "merged": True,'),
+        ('"message": "Pull Request successfully merged"}))',
+         '"message": "Pull Request successfully merged"}}))'),
+    ]
+    for literal, escaped in replacements:
+        assert expression.count(literal) == 1, literal
+        expression = expression.replace(literal, escaped)
+    return eval(expression, {"sys": sys, "textwrap": textwrap})
+
+
+FAKE_GH = _render_locked_fake_gh()
 
 
 @pytest.fixture

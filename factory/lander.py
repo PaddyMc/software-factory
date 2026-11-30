@@ -16,6 +16,7 @@ from .config import Config
 from .contracts import Task
 from .db import DB
 from .flows import Step
+from .pipeline import Stopped
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,11 @@ def review(*, root: Path, db: DB, task: Task, worktree: Path, cfg: Config, merge
     roles = agents.LangChainRoles(root, model_override=model, cfg=cfg)
     try:
         out = roles.step(Step("land", "land"), ctx, message=brief)
+    except (KeyboardInterrupt, Stopped):
+        # A watch stopped mid-review leaves an explicit, inspectable run and no decision to merge.
+        db.finish_run(run_id, "stopped", "factory land stopped during this review", sha=head)
+        db.update(task.id, progress=None)
+        raise
     except Exception as e:
         db.finish_run(run_id, "error", f"{type(e).__name__}: {e}", sha=head)
         raise

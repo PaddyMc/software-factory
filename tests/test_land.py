@@ -336,3 +336,388 @@ def test_land_refuses_without_land_config(repo, home, fake_gh, monkeypatch, caps
     assert main(["land", "--dry-run", "--plan", "demo"]) == 0
     text = capsys.readouterr()
     assert "no open factory PRs" in text.out + text.err
+
+
+# -------------------------------------------------------------------------- real land passes
+
+LIVE_BODY = (_contract("demo-t01", "The bottom of a stack") +
+             _contract("demo-t02", "The top of a stack", ("demo-t01",)) +
+             "- id: human-t01\n"
+             "  goal: \"A human merges this\"\n"
+             "  spec_refs: []\n"
+             "  depends_on: []\n"
+             "  non_goals: []\n"
+             "  acceptance: [\"Reviewed\"]\n"
+             "  verification: [\"true\"]\n"
+             "  risk: high\n")
+LIVE_TASKS = {t.id: t for t in parse_text(plan_text(LIVE_BODY), "docs/plans/demo/demo.md")}
+
+
+@pytest.fixture
+def live_land(repo, home, fake_gh, monkeypatch):
+    """A real origin and board with two low-risk stackable tasks and one high-risk task."""
+    monkeypatch.chdir(repo)
+    (repo / ".factory/config.yaml").write_text(
+        "trunk: main\nland:\n  release: release\n  method: squash\n  require_checks: true\n")
+    (repo / "docs/plans/demo/demo.md").write_text(plan_text(LIVE_BODY))
+    db = open_db(home)
+    for task in LIVE_TASKS.values():
+        db.upsert_task(task)
+    fake_gh.write_text(json.dumps({"calls": [], "prs": {}, "origin": git(repo, "remote", "get-url", "origin")}))
+    return repo
+
+
+def _live_pr(repo, home, fake_gh, tid, base="main", stacked_on=None):
+    """Commit and push a factory branch, open its PR, and put both sides of the board in sync."""
+    import subprocess
+
+    branch = f"factory/{tid}"
+    source = base if base.startswith("factory/") else "main"
+    base_sha = git(repo, "rev-parse", source)
+    git(repo, "checkout", "-q", "-B", branch, source)
+    path = repo / "src" / f"{tid}.txt"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"{tid}\n")
+    git(repo, "add", str(path.relative_to(repo)))
+    git(repo, "commit", "-q", "-m", f"build {tid}")
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "push", "-q", "-u", "origin", branch)
+    url = subprocess.run(["gh", "pr", "create", "--base", base, "--head", branch,
+                          "--title", f"Title for {tid}", "--body", f"Body and checks for {tid}"],
+                         cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+    git(repo, "checkout", "-q", "main")
+    state = json.loads(fake_gh.read_text())
+    state["prs"][branch].update({
+        "baseRefName": base, "headRefOid": head, "headRefName": branch, "mergeable": "MERGEABLE",
+        "commits": [{"oid": head}], "statusCheckRollup": GREEN, "files": [{"path": f"src/{tid}.txt"}],
+        "issue_comments": [], "reviews": [], "comments": [],
+    })
+    fake_gh.write_text(json.dumps(state))
+    db = open_db(home)
+    db.update(tid, status="pr_open", branch=branch, pr_url=url, candidate_sha=head, base_ref=base,
+              base_sha=base_sha, trunk="main", stacked_on=stacked_on, note=None)
+    return head, url
+
+
+def _passing_gates(home, tid, head, report="PASS unit_tests: all tests passed"):
+    db = open_db(home)
+    run_id = db.start_run(tid, "verify", db.task(tid)["attempts"], step="gates")
+    db.finish_run(run_id, "pass", report, sha=head)
+
+
+def _scripted_lander(monkeypatch, *decisions):
+    """A lander script that writes the same run record as the real lander and captures its brief."""
+    calls = []
+
+    def review(**kwargs):
+        decision = decisions[min(len(calls), len(decisions) - 1)] if decisions else "MERGE"
+        calls.append(kwargs)
+        report = {"MERGE": "The head is ready.\n\nVERDICT: MERGE",
+                  "HOLD": "src/example.py:1: fix this finding.\n\nVERDICT: HOLD",
+                  None: "The lander did not decide."}[decision]
+        db, task = kwargs["db"], kwargs["task"]
+        run_id = db.start_run(task.id, "land", db.task(task.id)["attempts"], step="review")
+        outcome = "no_verdict" if decision is None else decision.lower()
+        db.finish_run(run_id, outcome, report, sha=kwargs["head"])
+        return land.lander.Review(decision, report, None)
+
+    monkeypatch.setattr(land.lander, "review", review)
+    return calls
+
+
+def _github(fake_gh):
+    return json.loads(fake_gh.read_text())
+
+
+def _sync_head(fake_gh, tid, head, base="main", rollup=GREEN):
+    state = _github(fake_gh)
+    state["prs"][f"factory/{tid}"].update({"headRefOid": head, "commits": [{"oid": head}], "base": base,
+                                               "baseRefName": base, "statusCheckRollup": list(rollup),
+                                               "mergeable": "MERGEABLE"})
+    fake_gh.write_text(json.dumps(state))
+
+
+def test_land_merges_a_ready_pr_at_the_reviewed_head(live_land, home, fake_gh, monkeypatch):
+    head, url = _live_pr(live_land, home, fake_gh, "demo-t01")
+    _passing_gates(home, "demo-t01", head, "PASS unit_tests: gate table at the reviewed head")
+    db = open_db(home)
+    review_id = db.start_run("demo-t01", "review", 0, step="review")
+    db.finish_run(review_id, "approve", "The build reviewer approved this head.", sha=head)
+    old_id = db.start_run("demo-t01", "land", 0, step="review")
+    db.finish_run(old_id, "hold", "An earlier head had a finding.", sha="0" * 40)
+    state = _github(fake_gh)
+    pr = state["prs"]["factory/demo-t01"]
+    pr["issue_comments"] = [{"body": "Please answer the conversation", "user": {"login": "alice"}}]
+    pr["comments"] = [{"body": "An inline remark", "path": "src/demo-t01.txt", "line": 1,
+                       "user": {"login": "bob"}}]
+    fake_gh.write_text(json.dumps(state))
+    calls = _scripted_lander(monkeypatch, "MERGE")
+
+    assert main(["land", "--no-sandbox", "--model", "fake:lander"]) == 0, _github(fake_gh)
+
+    brief = calls[0]
+    assert brief["head"] == head and brief["title"] == "Title for demo-t01"
+    assert brief["body"] == "Body and checks for demo-t01" and brief["model"] == "fake:lander"
+    assert "gate table at the reviewed head" in brief["gates"]
+    assert ("factory / tests", "SUCCESS") in brief["checks"]
+    assert "build reviewer approved" in brief["review_report"]
+    assert ("alice", "Please answer the conversation") in brief["conversation"]
+    assert ("bob", "src/demo-t01.txt:1 — An inline remark") in brief["inline_comments"]
+    assert "earlier head had a finding" in brief["earlier_findings"]
+    assert brief["worktree"].exists() is False       # removed after the scripted review returns
+
+    state = _github(fake_gh)
+    assert state["prs"]["factory/demo-t01"]["state"] == "MERGED"
+    merge_calls = [c for c in state["calls"] if c[0] == "api" and "PUT" in c]
+    assert len(merge_calls) == 1
+    assert f"merge_method=squash" in merge_calls[0] and f"sha={head}" in merge_calls[0]
+    landed = [c["body"] for c in state["prs"]["factory/demo-t01"]["issue_comments"]
+              if c["body"].startswith("Landed on main by factory land")]
+    assert len(landed) == 1 and "The head is ready" in landed[0]
+    assert db.task("demo-t01")["status"] == "merged"
+    merged = db.conn.execute("SELECT * FROM runs WHERE role='land' AND step='merge'").fetchall()
+    assert len(merged) == 1 and merged[0]["outcome"] == "merged" and merged[0]["sha"] == head
+    merge_record = db.conn.execute("SELECT * FROM runs WHERE task_id='demo-t01' AND role='merge'").fetchone()
+    assert merge_record["outcome"] == "as_built" and merge_record["sha"] == head
+    assert not list((home / "review").glob("*"))
+
+
+def test_a_head_without_passing_gates_is_gated_first_and_failing_gates_hold_it(
+        live_land, home, fake_gh, monkeypatch):
+    import subprocess
+
+    head, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    gate_calls = []
+
+    def failing_gates(task, worktree, base, sha, sandbox, cfg):
+        gate_calls.append((worktree, base, sha))
+        assert git(worktree, "rev-parse", "HEAD") == head
+        assert subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=worktree,
+                              capture_output=True).returncode != 0       # detached
+        return [land.G.Gate("unit_tests", False, "test_result: FAILED; unit_tests failed output")]
+
+    monkeypatch.setattr(land.G, "run_gates", failing_gates)
+    calls = _scripted_lander(monkeypatch, "MERGE")
+
+    assert main(["land", "--no-sandbox"]) == 0
+    assert not calls                         # failing deterministic gates never call the model
+    assert len(gate_calls) == 1 and gate_calls[0][2] == head
+    assert gate_calls[0][1] == git(live_land, "merge-base", "origin/main", head)
+    assert not gate_calls[0][0].exists()
+    db = open_db(home)
+    gates = db.conn.execute("SELECT * FROM runs WHERE role='land' AND step='gates'").fetchone()
+    assert gates["outcome"] == "fail" and gates["sha"] == head
+    held = db.conn.execute("SELECT * FROM runs WHERE role='land' AND step='review'").fetchone()
+    assert held["outcome"] == "hold" and "unit_tests failed output" in held["report"]
+    assert db.task("demo-t01")["status"] == "pr_open" and "lander holds" in db.task("demo-t01")["note"]
+    pr = _github(fake_gh)["prs"]["factory/demo-t01"]
+    assert pr["state"] == "OPEN"
+    assert pr["issue_comments"][0]["body"].startswith(f"The lander holds this PR at {head}")
+    assert "unit_tests failed output" in pr["issue_comments"][0]["body"]
+
+
+def test_a_hold_comments_its_findings_and_does_not_merge(live_land, home, fake_gh, monkeypatch):
+    head, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    _passing_gates(home, "demo-t01", head)
+    _scripted_lander(monkeypatch, "HOLD")
+
+    assert main(["land", "--no-sandbox"]) == 0
+    assert main(["land", "--no-sandbox"]) == 0       # a held head is not reviewed or commented again
+
+    db = open_db(home)
+    assert db.task("demo-t01")["status"] == "pr_open" and "lander holds" in db.task("demo-t01")["note"]
+    reviews = db.conn.execute("SELECT * FROM runs WHERE role='land' AND step='review'").fetchall()
+    assert len(reviews) == 1 and reviews[0]["outcome"] == "hold" and reviews[0]["sha"] == head
+    pr = _github(fake_gh)["prs"]["factory/demo-t01"]
+    comments = [c["body"] for c in pr["issue_comments"] if c["body"].startswith("The lander holds this PR")]
+    assert len(comments) == 1 and "src/example.py:1: fix this finding" in comments[0]
+    assert pr["state"] == "OPEN"
+    assert not [c for c in _github(fake_gh)["calls"] if "PUT" in c]
+
+
+def test_each_head_is_reviewed_once(live_land, home, fake_gh, monkeypatch):
+    first, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    _passing_gates(home, "demo-t01", first)
+    calls = _scripted_lander(monkeypatch, "HOLD")
+    assert main(["land", "--no-sandbox"]) == 0
+    assert main(["land", "--no-sandbox"]) == 0
+    assert len(calls) == 1
+
+    git(live_land, "checkout", "-q", "factory/demo-t01")
+    (live_land / "src/demo-t01.txt").write_text("a new head\n")
+    git(live_land, "add", "src/demo-t01.txt")
+    git(live_land, "commit", "-q", "-m", "new head")
+    second = git(live_land, "rev-parse", "HEAD")
+    git(live_land, "push", "-q", "origin", "factory/demo-t01")
+    git(live_land, "checkout", "-q", "main")
+    _sync_head(fake_gh, "demo-t01", second)
+    open_db(home).update("demo-t01", candidate_sha=second, note=None)
+    _passing_gates(home, "demo-t01", second)
+
+    assert main(["land", "--no-sandbox"]) == 0
+    assert [c["head"] for c in calls] == [first, second]
+
+
+def test_a_head_without_a_verdict_is_retried_at_most_twice(live_land, home, fake_gh, monkeypatch):
+    head, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    _passing_gates(home, "demo-t01", head)
+    calls = _scripted_lander(monkeypatch, None)
+
+    for _ in range(3):
+        assert main(["land", "--no-sandbox"]) == 0
+    assert len(calls) == 2
+    runs = open_db(home).conn.execute(
+        "SELECT * FROM runs WHERE role='land' AND step='review' AND outcome='no_verdict'").fetchall()
+    assert len(runs) == 2 and all(r["sha"] == head for r in runs)
+    pr = _github(fake_gh)["prs"]["factory/demo-t01"]
+    assert pr["state"] == "OPEN" and not pr["issue_comments"]
+
+
+def test_a_merge_github_refuses_is_retried_without_a_new_review(live_land, home, fake_gh, monkeypatch, capsys):
+    head, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    _passing_gates(home, "demo-t01", head)
+    calls = _scripted_lander(monkeypatch, "MERGE")
+    state = _github(fake_gh)
+    state["refuse_merges"] = [1]
+    fake_gh.write_text(json.dumps(state))
+
+    assert main(["land", "--no-sandbox"]) == 1
+    assert "Pull Request is not mergeable" in capsys.readouterr().out
+    assert open_db(home).task("demo-t01")["status"] == "pr_open"
+    state = _github(fake_gh)
+    state["refuse_merges"] = []
+    fake_gh.write_text(json.dumps(state))
+
+    assert main(["land", "--no-sandbox"]) == 0
+    assert len(calls) == 1
+    merge_calls = [c for c in _github(fake_gh)["calls"] if c[0] == "api" and "PUT" in c]
+    assert len(merge_calls) == 2 and all(f"sha={head}" in c for c in merge_calls)
+    assert len(open_db(home).conn.execute(
+        "SELECT * FROM runs WHERE role='land' AND step='merge' AND outcome='merged'").fetchall()) == 1
+
+
+def test_human_only_prs_get_one_comment_per_head_and_are_never_merged(live_land, home, fake_gh, monkeypatch):
+    head, _ = _live_pr(live_land, home, fake_gh, "human-t01")
+    _passing_gates(home, "human-t01", head)
+    calls = _scripted_lander(monkeypatch, "MERGE")
+
+    assert main(["land", "--no-sandbox"]) == 0
+    assert main(["land", "--no-sandbox"]) == 0
+    assert len(calls) == 1
+    pr = _github(fake_gh)["prs"]["factory/human-t01"]
+    comments = [c["body"] for c in pr["issue_comments"]
+                if c["body"].startswith("factory land won't merge this PR (risk: high): a human merges it")]
+    assert len(comments) == 1 and "The head is ready" in comments[0]
+    assert pr["state"] == "OPEN" and not [c for c in _github(fake_gh)["calls"] if "PUT" in c]
+
+
+def test_land_never_merges_off_the_trunk(live_land, home, fake_gh, monkeypatch):
+    head, _ = _live_pr(live_land, home, fake_gh, "demo-t01", base="release")
+    _passing_gates(home, "demo-t01", head)
+    calls = _scripted_lander(monkeypatch, "MERGE")
+
+    assert main(["land", "--no-sandbox"]) == 0
+    assert not calls
+    pr = _github(fake_gh)["prs"]["factory/demo-t01"]
+    assert pr["state"] == "OPEN" and not pr["issue_comments"]
+    assert not [c for c in _github(fake_gh)["calls"] if "PUT" in c]
+
+    # Even a pre-existing MERGE verdict cannot land into the configured release branch.
+    db = open_db(home)
+    run_id = db.start_run("demo-t01", "land", 0, step="review")
+    db.finish_run(run_id, "merge", "Old verdict.\n\nVERDICT: MERGE", sha=head)
+    assert main(["land", "--no-sandbox"]) == 0
+    assert not calls and _github(fake_gh)["prs"]["factory/demo-t01"]["state"] == "OPEN"
+    assert not [c for c in _github(fake_gh)["calls"] if "PUT" in c]
+
+
+def test_watch_repeats_the_pass_and_one_land_runs_per_board(live_land, home, monkeypatch, capsys):
+    import os
+    from factory import cli
+
+    refreshes = []
+    real_refresh = cli._refresh
+
+    def counted_refresh(db):
+        refreshes.append(db)
+        return real_refresh(db)
+
+    sleeps = []
+
+    def stop_after_two(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_refresh", counted_refresh)
+    monkeypatch.setattr(cli.time, "sleep", stop_after_two)
+    assert main(["land", "--watch", "--poll", "0.01"]) == 0
+    assert len(refreshes) == 2 and sleeps == [0.01, 0.01]
+    assert not (home / "land.pid").exists()
+    output = capsys.readouterr().out
+    assert "factory land stopped" in output
+    assert all(line[:4].isdigit() and line[4:5] == "-" for line in output.splitlines()
+               if "no open factory PRs" in line or "next land pass" in line)
+
+    (home / "land.pid").write_text(str(os.getpid()))
+    assert main(["land"]) == 1
+    assert f"factory land is already running on this board (pid {os.getpid()})" in capsys.readouterr().err
+    (home / "land.pid").unlink()
+
+    default_poll = []
+
+    def stop_first(seconds):
+        default_poll.append(seconds)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.time, "sleep", stop_first)
+    assert main(["land", "--watch"]) == 0
+    assert default_poll == [120]
+    assert not (home / "land.pid").exists()
+
+
+def test_land_takes_a_stack_to_the_trunk_bottom_up(live_land, home, fake_gh, monkeypatch):
+    bottom, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    top, _ = _live_pr(live_land, home, fake_gh, "demo-t02", base="factory/demo-t01",
+                      stacked_on="demo-t01")
+    _passing_gates(home, "demo-t01", bottom)
+    calls = _scripted_lander(monkeypatch, "MERGE")
+    gate_calls = []
+
+    def passing_gates(task, worktree, base, sha, sandbox, cfg):
+        gate_calls.append((task.id, worktree, base, sha))
+        return [land.G.Gate("unit_tests", True, "all tests passed")]
+
+    monkeypatch.setattr(land.G, "run_gates", passing_gates)
+
+    assert main(["land", "--no-sandbox"]) == 0
+    db = open_db(home)
+    assert db.task("demo-t01")["status"] == "merged"
+    assert db.task("demo-t02")["status"] == "pr_open"
+    restacked = db.task("demo-t02")["candidate_sha"]
+    assert restacked != top and db.task("demo-t02")["base_ref"] == "main"
+    assert db.task("demo-t02")["stacked_on"] is None
+    assert [c["head"] for c in calls] == [bottom]       # the top belongs to a later pass
+    assert not gate_calls
+    state = _github(fake_gh)
+    assert state["prs"]["factory/demo-t01"]["state"] == "MERGED"
+    assert state["prs"]["factory/demo-t02"]["state"] == "OPEN"
+
+    pending = [{"__typename": "CheckRun", "workflowName": "factory", "name": "tests",
+                "status": "IN_PROGRESS", "conclusion": None}]
+    _sync_head(fake_gh, "demo-t02", restacked, rollup=pending)
+    assert main(["land", "--no-sandbox"]) == 0
+    assert len(calls) == 1 and not gate_calls            # CI must pass before gates and review
+
+    _sync_head(fake_gh, "demo-t02", restacked)
+    assert main(["land", "--no-sandbox"]) == 0
+    assert [c["head"] for c in calls] == [bottom, restacked]
+    assert gate_calls == [("demo-t02", gate_calls[0][1], gate_calls[0][2], restacked)]
+    assert gate_calls[0][2] == git(live_land, "merge-base", "origin/main", restacked)
+    assert db.task("demo-t02")["status"] == "merged"
+    assert _github(fake_gh)["prs"]["factory/demo-t02"]["state"] == "MERGED"
+    git(live_land, "fetch", "-q", "origin", "main")
+    assert git(live_land, "show", "origin/main:src/demo-t01.txt").strip() == "demo-t01"
+    assert git(live_land, "show", "origin/main:src/demo-t02.txt").strip() == "demo-t02"
+    assert not list((home / "review").glob("*"))
+    assert not list((home / "restack").glob("*"))

@@ -387,7 +387,7 @@ def _pr_state(url: str) -> dict:
     GitHub computes `mergeable` lazily: UNKNOWN now is usually known by the next refresh."""
     # The head comes from `commits`: older gh (2.4, Ubuntu's) has no `headRefOid` field and rejects the call.
     p = subprocess.run(["gh", "pr", "view", url, "--json",
-                        "state,mergeable,commits,statusCheckRollup,baseRefName,files"],
+                        "state,mergeable,commits,statusCheckRollup,baseRefName,files,title,body"],
                        capture_output=True, text=True)
     try:
         pr = json.loads(p.stdout) if p.returncode == 0 else {}
@@ -590,6 +590,92 @@ def _refresh(db) -> None:
                 print(msg, file=sys.stderr)
 
 
+def _claim_land(home: Path) -> bool:
+    """Atomically claim this board's land pid file, removing one left by a dead process."""
+    path = home / "land.pid"
+    home.mkdir(parents=True, exist_ok=True)
+    for _ in range(3):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, "w") as f:
+                f.write(str(os.getpid()))
+            return True
+        except FileExistsError:
+            try:
+                pid = int(path.read_text().strip())
+            except (OSError, ValueError):
+                pid = None
+            if pid_alive(pid):
+                print(f"factory land is already running on this board (pid {pid})", file=sys.stderr)
+                return False
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+    print("factory land is already running on this board (pid unknown)", file=sys.stderr)
+    return False
+
+
+def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> int:
+    """Run real land passes under the board lock; dry-run never reaches this path."""
+    from .pipeline import Stopped
+
+    home = factory_home()
+    if not _claim_land(home):
+        return 1
+    db = open_db(home)
+    reasons: dict[str, str] = {}
+    refused = False
+    previous = None
+
+    def stop(signum, frame) -> None:
+        raise Stopped()
+
+    try:
+        previous = signal.signal(signal.SIGTERM, stop)
+    except ValueError:
+        pass                         # a caller embedded off the main thread can't install handlers
+
+    def one_pass() -> land.PassResult:
+        _refresh(db)                 # exactly the refresh factory status --refresh performs
+        entries = []
+        for task in ordered:
+            row = db.task(task.id)
+            if row is None or not row["pr_url"]:
+                continue
+            pr = _pr_state(row["pr_url"])
+            if pr.get("state") == "OPEN":
+                entries.append((task, row, pr))
+        if not entries:
+            land.event("no open factory PRs")
+        return land.run_pass(db, root, home, cfg, entries, refresh=lambda: _refresh(db),
+                             model=a.model, no_sandbox=a.no_sandbox, log=land.event, reasons=reasons)
+
+    try:
+        while True:
+            result = one_pass()
+            refused |= result.refused
+            if not a.watch:
+                return 1 if refused else 0
+            poll = a.poll if a.poll is not None else 120
+            land.event(f"next land pass in {poll:g}s")
+            time.sleep(poll)
+    except (KeyboardInterrupt, Stopped):
+        land.event("factory land stopped")
+        return 1 if refused else 0
+    except Exception as e:
+        land.event(f"factory land failed: {type(e).__name__}: {e}")
+        return 1
+    finally:
+        db.close()
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+        try:
+            (home / "land.pid").unlink()
+        except FileNotFoundError:
+            pass
+
+
 def cmd_land(a) -> int:
     root = repo_root()
     cfg = C.load(root)
@@ -597,10 +683,6 @@ def cmd_land(a) -> int:
         print("land: is not configured in .factory/config.yaml: factory land merges only into a configured trunk",
               file=sys.stderr)
         return 1
-    if not a.dry_run:
-        print("factory land: only --dry-run is available; no PR was changed", file=sys.stderr)
-        return 1
-
     paths = contracts.discover_plans(root, cfg)
     names = {p.stem for p in paths}
     for name in a.plan:
@@ -615,6 +697,9 @@ def cmd_land(a) -> int:
             continue
         plan = str(path.relative_to(root))
         ordered.extend(contracts.plan_order([t for t in tasks.values() if t.plan == plan]))
+
+    if not a.dry_run:
+        return _land_live(a, root, cfg, ordered)
 
     home = factory_home()
     if not (home / "factory.db").is_file():
@@ -1320,7 +1405,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("trace", help="per-step timing, context size, tokens, cost and tool calls of an agent loop")
     s.add_argument("task_id")
-    s.add_argument("--role", choices=("plan", "build", "review", "verify"))
+    s.add_argument("--role", choices=("plan", "build", "review", "verify", "land"))
     s.add_argument("--attempt", type=int)
     s.add_argument("--step", help="only runs of this flow step")
     s.add_argument("--all", action="store_true", help="every matching run, not just the latest")
@@ -1328,7 +1413,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("transcript", help="full agent transcript (every message, tool call and result)")
     s.add_argument("task_id")
-    s.add_argument("--role", choices=("plan", "build", "review", "verify"))
+    s.add_argument("--role", choices=("plan", "build", "review", "verify", "land"))
     s.add_argument("--attempt", type=int)
     s.add_argument("--step", help="only runs of this flow step")
     s.add_argument("--all", action="store_true", help="every matching run, not just the latest")
@@ -1345,10 +1430,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("-n", "--lines", type=int, default=0, help="only the last N lines first")
     s.set_defaults(fn=cmd_logs)
 
-    s = sub.add_parser("land", help="show which open factory PRs are ready to land on the trunk")
+    s = sub.add_parser("land", help="review and merge ready factory PRs onto the configured trunk")
     s.add_argument("--dry-run", action="store_true", help="report readiness without changing the board or GitHub")
     s.add_argument("--plan", action="append", default=[], metavar="NAME",
                    help="only this plan (a plan's file name without .md); repeatable")
+    s.add_argument("--watch", action="store_true", help="repeat the pass until SIGTERM or Ctrl-C")
+    s.add_argument("--poll", type=float, default=None, metavar="SECONDS",
+                   help="seconds between --watch passes (default: 120)")
+    s.add_argument("--model", default=None, help="override the lander's model")
     s.add_argument("--no-sandbox", action="store_true")
     s.set_defaults(fn=cmd_land)
 
@@ -1362,7 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("show", help="a task's runs and reports")
     s.add_argument("task_id")
-    s.add_argument("--role", choices=("plan", "build", "resolve", "ci", "human_review", "review", "verify", "pr", "merge"))
+    s.add_argument("--role", choices=("plan", "build", "resolve", "ci", "human_review", "review", "verify", "pr", "merge", "land"))
     s.add_argument("--step", help="only runs of this flow step")
     s.set_defaults(fn=cmd_show)
 

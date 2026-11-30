@@ -305,3 +305,24 @@ def test_each_review_is_recorded_as_a_land_run_on_its_head(pr, home, monkeypatch
     row = [r for r in db.runs(task.id) if r["role"] == "land"][-1]
     assert (row["step"], row["outcome"], row["sha"]) == ("review", "no_verdict", pr.head)
     assert db.task(task.id)["status"] == "pr_open"    # still no status change
+
+
+def test_a_review_interrupted_by_watch_is_recorded_as_stopped(pr, home, monkeypatch):
+    from factory.pipeline import Stopped
+
+    class StopRoles:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def step(self, *args, **kwargs):
+            raise Stopped()
+
+    db, task = _board(home)
+    db.update(task.id, progress="land#0 reviewing")
+    monkeypatch.setattr(agents, "LangChainRoles", StopRoles)
+    with pytest.raises(Stopped):
+        lander.review(root=pr.root, db=db, task=task, worktree=pr.root, cfg=C.load(pr.root),
+                      merge_base=pr.base, **_pr_inputs(head=pr.head))
+    row = db.conn.execute("SELECT * FROM runs WHERE role='land' AND step='review'").fetchone()
+    assert row["outcome"] == "stopped" and row["sha"] == pr.head
+    assert db.task(task.id)["status"] == "pr_open" and db.task(task.id)["progress"] is None
