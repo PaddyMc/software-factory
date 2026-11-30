@@ -1295,7 +1295,7 @@ def cmd_bench_run(a) -> int:
         return run_bench(root, cases_dir=a.cases, case_ids=a.case_ids, flow_names=a.flow_names,
                          models=a.models, repeat=a.repeat, max_cost=a.max_cost,
                          max_attempts=a.max_attempts, dry_run=a.dry_run, no_sandbox=a.no_sandbox,
-                         parallel=a.parallel)
+                         parallel=a.parallel, require_solved=a.require_solved)
     except BenchError as e:
         print(e, file=sys.stderr)
         return 1
@@ -1426,6 +1426,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="max cells running at once, each a child process (default 1: sequential)")
     s.add_argument("--dry-run", action="store_true", help="print variants, keys and cells without running anything")
     s.add_argument("--no-sandbox", action="store_true", help="run commands without bubblewrap (unsafe)")
+    s.add_argument("--require-solved", action="store_true", help="fail unless every cell solves its case")
     s.set_defaults(fn=cmd_bench_run)
 
     s = bench_sub.add_parser("report", help="one run's scores per variant and case (default: the newest run)")

@@ -671,7 +671,8 @@ def _run_parallel(root: Path, run_dir: Path, results: dict, selected_cases: list
 def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] | None = None,
               flow_names: list[str] | None = None, models: list[str] | None = None,
               repeat: int = 1, max_cost: float | None = None, max_attempts: int = 3,
-              dry_run: bool = False, no_sandbox: bool = False, parallel: int = 1) -> int:
+              dry_run: bool = False, no_sandbox: bool = False, parallel: int = 1,
+              require_solved: bool = False) -> int:
     """Run the selected case × variant × repeat cells within one total budget."""
     if max_cost is None and not dry_run:
         raise BenchError("--max-cost is required (bench runs spend real money); pass --dry-run to preview")
@@ -748,7 +749,11 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
     write_results(run_dir, results)
     print()
     print(report.summary(results))
-    return report.exit_code(results)
+    if require_solved:
+        for cell in results["cells"]:
+            if cell["outcome"] != "solved":
+                print(f"not solved: {cell['case']} ({cell['outcome']})")
+    return report.exit_code(results, require_solved=require_solved)
 
 
 if __name__ == "__main__":

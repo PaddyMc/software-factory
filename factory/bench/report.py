@@ -332,6 +332,9 @@ def list_row(run_id: str, results: dict) -> str:
             f"{len(cells)}/{total} cells  ${cost:.2f}")
 
 
-def exit_code(results: dict) -> int:
-    """Errors, budget stops and skipped cells make the bench command fail."""
-    return int(any(cell["outcome"] in ("error", "stopped", "skipped") for cell in results.get("cells", [])))
+def exit_code(results: dict, *, require_solved: bool = False) -> int:
+    """Errors, budget stops and skipped cells fail; optionally, every cell must be solved."""
+    cells = results.get("cells", [])
+    if require_solved:
+        return int(any(cell["outcome"] != "solved" for cell in cells))
+    return int(any(cell["outcome"] in ("error", "stopped", "skipped") for cell in cells))
