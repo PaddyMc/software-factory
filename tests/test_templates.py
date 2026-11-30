@@ -515,3 +515,205 @@ def test_the_docs_describe_the_plan_pages():
     assert rows[0].startswith("| ✓ |"), "item 17 isn't marked done in NEXT.md's table"
     assert "architecture.md#the-web-page" in rows[0], \
         "the done item doesn't link docs/architecture.md#the-web-page"
+
+
+# Landing a stack on a trunk, and promoting it to a release branch (land-t09): the branches, readiness,
+# human-only PRs, the green trunk and its one landing per trunk CI run, the lander, holds, watching, one
+# land per board, the promotion PR, the end-to-end test on `dev` and the live smoke — in the architecture
+# and the reference, in the README a repository follows to turn it on, in NEXT.md's done item, in the
+# agents section, and in the factory-ops skill.
+
+
+def test_the_docs_describe_landing_and_promotion():
+    """Landing and promotion are documented where a user looks for them: the architecture's Policy and its
+    `Landing on the trunk` section (with what gives confidence in the trunk), the reference's settings,
+    commands, flags and errors, the README's `Land on a dev branch` walk-through, NEXT.md's item 23, the
+    agents section, and the factory-ops skill — the last two shipped as templates and copied into this
+    repository, where they stay identical to what ships."""
+    repo = PACKAGE.parent
+
+    # --------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    policy = _section(arch, "## Policy")
+    assert re.search(r"release branch", policy, re.I), \
+        "the Policy doesn't name the release branch a human merges into"
+    assert re.search(r"human approval", policy), \
+        "the Policy doesn't say merging into the release branch is the human approval"
+    assert "land:" in policy and "trunk" in policy, \
+        "the Policy doesn't say what a configured `land:` turns on: a trunk to merge into"
+    assert "MERGE" in policy, "the Policy doesn't say the trunk merge follows the lander's MERGE"
+    assert re.search(r"pinned|reviewed head", policy), \
+        "the Policy doesn't pin the trunk merge to the reviewed head"
+    assert "never merge" in policy and "push" in policy and re.search(r"\bgh\b", policy), \
+        "the Policy doesn't say agents still never merge, push or call gh"
+
+    landing = _section(arch, "## Landing on the trunk")
+    assert "trunk" in landing and re.search(r"release branch", landing, re.I), \
+        "the section doesn't describe the trunk and the release branch"
+    assert re.search(r"ready", landing), "the section doesn't describe which PRs are ready to land"
+    assert re.search(r"waits", landing), "the section doesn't give the reasons a ready PR waits"
+    assert re.search(r"human", landing), "the section doesn't say which PRs wait for a human"
+    assert "risk: high" in landing, "the section doesn't keep `risk: high` contracts for a human"
+    assert ".factory" in landing or ".github" in landing or "guidance" in landing, \
+        "the section doesn't keep changes to `.factory/`, `.github/` or a guidance file for a human"
+    assert re.search(r"green", landing), "the section doesn't state the green-trunk rule"
+    assert re.search(r"one (PR|pull request|landing|land)\b", landing) and "CI" in landing, \
+        "the section doesn't say one PR lands per trunk CI run"
+    assert "gates" in landing and "head" in landing, \
+        "the section doesn't gate a head the gates haven't passed before landing it"
+    assert "lander" in landing and "MERGE" in landing and "HOLD" in landing, \
+        "the section doesn't describe the lander's review and its verdicts"
+    assert "merge" in landing and re.search(r"squash|land\.method", landing), \
+        "the section doesn't describe the merge into the trunk and its method"
+    assert re.search(r"restack|rebas", landing), \
+        "the section doesn't restack the PRs stacked on a merged PR onto the trunk"
+    assert re.search(r"hold", landing, re.I) and "max_holds" in landing, \
+        "the section doesn't describe holds and their `max_holds` cap"
+    assert "--watch" in landing, "the section doesn't cover `factory land --watch`"
+    assert "board" in landing, "the section doesn't say one `factory land` runs per board"
+    assert re.search(r"promot", landing, re.I), "the section doesn't cover the promotion PR"
+    # What gives confidence in the trunk: the end-to-end test, and the live smoke before a promotion.
+    assert re.search(r"end-to-end", landing, re.I), \
+        "the section doesn't name the end-to-end test that runs on `dev`"
+    assert re.search(r"every push to", landing) and re.search(r"pull request|\bPRs?\b", landing), \
+        "the section doesn't say the end-to-end test runs on every push to `dev` and on every PR"
+    assert re.search(r"live[- ]smoke", landing, re.I), "the section doesn't cover the live smoke"
+    assert re.search(r"by hand|manual", landing, re.I) and re.search(r"promotion", landing, re.I), \
+        "the section doesn't say the live smoke is run by hand before a promotion is merged"
+
+    roles = _table(_section(arch, "### Roles"))
+    assert any(re.match(r"\| lander \|", row) for row in roles), "the Roles table has no lander row"
+
+    limits = _section(arch, "## Known limitations and next steps")
+    restacked = [line for line in limits.splitlines() if "Restacked PRs aren't re-gated" in line]
+    assert restacked, "the `Restacked PRs aren't re-gated` limitation is gone"
+    assert "factory land" in restacked[0] and "gate" in restacked[0], \
+        "the `Restacked PRs aren't re-gated` limitation doesn't say factory land gates a head before landing it"
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    keys = _table(_section(ref, "## Configure a project"))
+    assert any(row.startswith("| `trunk` |") for row in keys), "the config table has no `trunk` row"
+    land_keys = "\n".join(row for row in keys if row.startswith("| `land"))
+    assert land_keys, "the config table has no `land` rows"
+    for setting in ("release", "method", "max_holds", "require_checks"):
+        assert setting in land_keys, f"the `land` rows don't describe `land.{setting}`"
+    assert "land" in _row(keys, "models"), "the `models` row doesn't list the `land` role"
+    assert "land" in _row(keys, "max_steps"), "the `max_steps` row doesn't list the `land` role"
+
+    commands = _table(_section(ref, "## Commands"))
+    land_cmd = next((row for row in commands if row.startswith("| `factory land")), None)
+    assert land_cmd, "the Commands table has no `factory land` row"
+    for flag in ("--plan", "--watch", "--poll", "--dry-run", "--model", "--no-sandbox"):
+        assert flag in land_cmd, f"`factory land` is documented without its {flag} flag"
+    assert "120" in land_cmd, "the `--poll` default of 120 seconds isn't documented"
+    promote_cmd = next((row for row in commands if row.startswith("| `factory promote")), None)
+    assert promote_cmd, "the Commands table has no `factory promote` row"
+    assert "--dry-run" in promote_cmd, "`factory promote` is documented without its `--dry-run` flag"
+
+    bench_run = next((row for row in _table(_section(ref, "### Commands"))
+                      if row.startswith("| `factory bench run")), None)
+    assert bench_run, "the bench Commands table has no `factory bench run` row"
+    assert "--require-solved" in bench_run, \
+        "`factory bench run` is documented without the live smoke's `--require-solved` flag"
+
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any("land: is not configured" in row for row in trouble), \
+        "no troubleshooting row for `land: is not configured`"
+    assert any("must differ from trunk" in row for row in trouble), \
+        "no troubleshooting row for `land.release must differ from trunk`"
+    assert any("already running on this board" in row for row in trouble), \
+        "no troubleshooting row for `factory land is already running on this board`"
+    assert any(re.search(r"held \S+ times by the lander", row) for row in trouble), \
+        "no troubleshooting row for a PR `held N times by the lander`"
+    assert any(re.search(r"is red at \S+", row) for row in trouble), \
+        "no troubleshooting row for `TRUNK is red at SHA`"
+    assert any(re.search(r"has no checks at \S+ yet", row) for row in trouble), \
+        "no troubleshooting row for `TRUNK has no checks at SHA yet`"
+    assert any("commits" in row and "lacks" in row for row in trouble), \
+        "no troubleshooting row for the release branch having commits the trunk lacks"
+
+    # ------------------------------------------------------------------------- README.md
+    readme = _section((repo / "README.md").read_text(), "## Land on a dev branch")
+    assert "git push origin main:dev" in readme, \
+        "the README doesn't show how the `dev` branch is created"
+    assert "trunk:" in readme and "land:" in readme, \
+        "the README doesn't show the `trunk:` and `land:` settings"
+    assert re.search(r"checkout", readme), \
+        "the README doesn't say to keep the checkout on the trunk"
+    assert re.search(r"push(es)? to .{0,40}(dev|trunk)", readme), \
+        "the README doesn't say CI runs on pushes to the trunk"
+    assert len(re.findall(r"gh api", readme)) >= 2, \
+        "the README doesn't give a gh api branch-protection command for each of main and dev"
+    assert re.search(r"pull request", readme, re.I), \
+        "the README doesn't say main's protection requires a pull request"
+    assert re.search(r"live[- ]smoke", readme, re.I), \
+        "the README doesn't say main's protection requires the live smoke check"
+    assert re.search(r"approv", readme, re.I), \
+        "the README doesn't say dev's protection requires the CI checks and no approving review"
+    assert re.search(r"factory land[^\n]{0,40}--watch", readme), \
+        "the README doesn't cover running `factory land --watch`"
+    assert re.search(r"\bred\b", readme), \
+        "the README doesn't say what a red `dev` does to landing"
+    assert re.search(r"re-?run", readme, re.I), \
+        "the README doesn't say how to re-run a failed check"
+    assert "GH_TOKEN" in readme and re.search(r"identit", readme), \
+        "the README doesn't cover running factory land with GH_TOKEN as a separate GitHub identity"
+    assert "gh workflow run live-smoke.yml --ref dev" in readme, \
+        "the README doesn't show how the live smoke is started on dev's head"
+    assert re.search(r"merge commit", readme, re.I), \
+        "the README doesn't say to merge the promotion PR with a merge commit"
+    assert "OPENROUTER_API_KEY" in readme and re.search(r"secret", readme, re.I), \
+        "the README doesn't name the OPENROUTER_API_KEY repository secret the live smoke needs"
+    assert ".github/workflows/live-smoke.yml" in readme, \
+        "the README doesn't point at this repository's live-smoke workflow as an example"
+
+    # -------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    rows = [line for line in nxt.splitlines()
+            if line.startswith("|") and "one merge and one refresh" in line]
+    assert rows, "NEXT.md's table has no item 23 row (a stack moves one merge and one refresh at a time)"
+    assert rows[0].startswith("| ✓ |"), "NEXT.md's item 23 isn't marked done"
+    assert "architecture.md#landing-on-the-trunk" in rows[0], \
+        "the done item doesn't link docs/architecture.md#landing-on-the-trunk"
+    item = _section(nxt, "## 23. Land factory PRs on a dev branch")
+    assert re.search(r"landed|done|shipped", item, re.I), \
+        "NEXT.md's item 23 section doesn't say landing is done"
+    assert "architecture.md#landing-on-the-trunk" in item, \
+        "NEXT.md's item 23 section doesn't link docs/architecture.md#landing-on-the-trunk"
+
+    # ------------------------------------------- the agents section, shipped and installed here
+    section = (PACKAGE / "templates/agents-section.md").read_text()
+    own = (repo / "AGENTS.md").read_text()
+    assert own[own.index(BEGIN) + len(BEGIN):own.index(END)].strip() == section.strip(), \
+        "this repository's AGENTS.md factory section is not the shipped agents-section template"
+    assert "land:" in section and "factory land" in section, \
+        "the agents section doesn't say what a configured `land:` turns on"
+    assert re.search(r"green", section), \
+        "the agents section doesn't say `factory land` merges into the trunk only while it is green"
+    assert re.search(r"ready", section), \
+        "the agents section doesn't say `factory land` merges the ready PRs"
+    assert re.search(r"promotion PR", section, re.I) and "human" in section, \
+        "the agents section doesn't say merging the promotion PR is the human approval"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    assert any("factory land" in row and "--watch" in row and "--dry-run" in row for row in requests), \
+        "no request row for landing the ready PRs with `factory land`, `--watch` and `--dry-run`"
+    assert any(re.search(r"land", row, re.I) and re.search(r"why|isn'?t|not|never|won'?t", row, re.I)
+               for row in requests), "no request row for why a PR isn't landing"
+    assert any(re.search(r"red", row, re.I) and re.search(r"trunk", row, re.I) for row in requests), \
+        "no request answer covers a red trunk stopping the landings"
+    assert any(re.search(r"held", row, re.I) and re.search(r"lander", row, re.I) for row in requests), \
+        "no request row for a PR held by the lander"
+    assert any(re.search(r"promot", row, re.I) and "factory promote" in row for row in requests), \
+        "no request row for promoting the trunk with `factory promote`"
+    assert any(re.search(r"live[- ]smoke", row, re.I) and "gh workflow run" in row for row in requests), \
+        "no request row for running the live smoke"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-land-t09.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-land-t09.md)"
