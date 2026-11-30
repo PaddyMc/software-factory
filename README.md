@@ -1,6 +1,6 @@
 # Software factory
 
-`factory run <plan>` turns each **task contract** in a plan into a **pull request** for you to review and merge. For every task, four AI agents (planner, builder, reviewer, verifier) work in a sandboxed git worktree, and a PR opens only when every deterministic check passes. Agents never push, merge or see secrets: you merging the PR is the approval.
+`factory run <plan>` turns each **task contract** in a plan into a **pull request** for you to review. For every task, four AI agents (planner, builder, reviewer, verifier) work in a sandboxed git worktree, and a PR opens only when every deterministic check passes. Agents never push, merge or see secrets. By default, you merging the PR is the approval; with `land:` configured, the factory lands ready PRs on a trunk and your merge of the promotion PR approves the release.
 
 - [Architecture](docs/architecture.md): how a task goes from contract to PR, stacked PRs, conflicts, CI fixes, gates and the sandbox.
 - [Reference](docs/reference.md): configuration, task contracts, skills, every command and flag, troubleshooting.
@@ -54,13 +54,135 @@ factory web                     # the board as a page on 127.0.0.1:8765, with a 
 
 `factory web` opens a page that says what needs you, where every button runs the `factory` command you'd type ([the web page](docs/reference.md#the-web-page)); `factory stop <task>` stops one running task.
 
-A task whose dependency isn't merged yet is built on top of the dependency's open PR, so one run covers the whole plan. Merge from the bottom of each stack up, and after each merge run:
+A task whose dependency isn't merged yet is built on top of the dependency's open PR, so one run covers the whole plan. Without `land:` configured, merge from the bottom of each stack up, and after each merge run:
 
 ```bash
 factory status --refresh        # records the merge, moves the PRs stacked on it, flags conflicts and failing CI
 ```
 
 If a task fails, `factory show <task-id>` shows each step's report and `factory logs <task-id> -f` follows its log. Run the task or its plan again to retry. More in [troubleshooting](docs/reference.md#troubleshooting).
+
+## Land on a dev branch
+
+Use a lightly protected `dev` branch as the integration trunk, with `main` as the release branch. Factory PRs target `dev`; `factory land` merges the ready ones while `dev` is green, and a human merges the promotion PR into `main`.
+
+Create `dev` from `main`, keep the maintainer's checkout on that trunk, and opt in under `.factory/config.yaml`:
+
+```sh
+git push origin main:dev
+git switch -c dev --track origin/dev
+```
+
+```yaml
+trunk: dev
+land:
+  release: main
+  method: squash
+  max_holds: 2
+  require_checks: true
+```
+
+Run CI on **pushes to `dev`** as well as on pull requests. The push checks are essential: every landing moves `dev`, and the next landing waits for CI on that new head. For this repository the workflow trigger is:
+
+```yaml
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+```
+
+### Protect the two branches
+
+On `main`, require a pull request and an approving review, the CI checks, and the manually started `live smoke` check. On `dev`, require the CI checks but **no approving review** (`required_pull_request_reviews` is `null`), so the lander can merge through GitHub's API. These commands use this repository's check names; adapt the contexts to your own jobs.
+
+For `main`:
+
+```sh
+gh api --method PUT repos/{owner}/{repo}/branches/main/protection --input - <<'JSON'
+{
+  "required_status_checks": {
+    "strict": true,
+    "contexts": [
+      "lint",
+      "tests",
+      "package",
+      "end-to-end: a plan to the release branch through dev",
+      "live smoke"
+    ]
+  },
+  "enforce_admins": true,
+  "required_pull_request_reviews": {
+    "required_approving_review_count": 1
+  },
+  "restrictions": null,
+  "required_linear_history": false,
+  "allow_force_pushes": false,
+  "allow_deletions": false
+}
+JSON
+```
+
+For `dev`:
+
+```sh
+gh api --method PUT repos/{owner}/{repo}/branches/dev/protection --input - <<'JSON'
+{
+  "required_status_checks": {
+    "strict": true,
+    "contexts": [
+      "lint",
+      "tests",
+      "package",
+      "end-to-end: a plan to the release branch through dev"
+    ]
+  },
+  "enforce_admins": true,
+  "required_pull_request_reviews": null,
+  "restrictions": null,
+  "required_linear_history": false,
+  "allow_force_pushes": false,
+  "allow_deletions": false
+}
+JSON
+```
+
+Branch protection is a repository-admin operation done by a human, not by a factory agent. The token used for landing needs permission to read PRs and checks, comment, and merge into `dev`; it needs no merge permission on `main`.
+
+### Run the lander
+
+Preview one pass, then run it once or keep watching:
+
+```sh
+factory land --dry-run
+factory land --watch
+```
+
+A watcher polls every 120 seconds by default (`--poll SECONDS` changes this), and only one `factory land` process can run on a board. Each ready head needs green PR checks, a gate pass at that head, and the read-only lander's `VERDICT: MERGE`. High-risk contracts and changes to `.factory/`, `.github/` or guidance files stay with a human. A `HOLD` goes back for rework up to `land.max_holds`; see [Landing on the trunk](docs/architecture.md#landing-on-the-trunk) for all readiness rules.
+
+If `dev` is **red**, landing stops altogether—even for PRs whose own checks are green. Fix the failure, then use the check run's **Re-run failed jobs** action or `gh run rerun RUN_ID --failed` to re-run a failed check. Wait for every check on the current `dev` head to pass. If there are no checks yet, confirm the workflow runs on pushes to `dev`.
+
+To make the lander's merges and comments appear under a separate GitHub identity, give the maintainer-started command that identity's token:
+
+```sh
+GH_TOKEN=<token-for-the-factory-identity> factory land --watch
+```
+
+The token stays in the factory process's environment; agents do not receive secrets or call `gh`. Run the watcher from the checkout on `dev` and leave it running while plans produce PRs.
+
+### Promote to the release branch
+
+First add `OPENROUTER_API_KEY` as an **Actions repository secret**. The live smoke needs it to run the repository's pinned models with `factory bench run --require-solved`.
+
+When `dev` is ready to release, open or update the promotion PR and start the live smoke on its head:
+
+```sh
+factory promote
+gh workflow run live-smoke.yml --ref dev
+```
+
+Do not move `dev` between starting the smoke and merging its promotion PR: the smoke must belong to the PR's exact head. Wait for `live smoke` and the other required checks to pass, then have a human merge the promotion PR into `main` **with a merge commit** (not a squash or rebase), for example with `gh pr merge PROMOTION_PR --merge`. That merge is the human release approval. If `main` has commits `dev` lacks, merge `main` into `dev` first and repeat the checks.
+
+This repository's [`.github/workflows/live-smoke.yml`](.github/workflows/live-smoke.yml) is an example for other projects: it is manual-only, checks out the ref on which it was started, uses a throwaway `$FACTORY_HOME`, and runs the shipped bench cases with the pinned models. Copy and adapt its case inputs and required secret when setting up another trunk.
 
 ## Where things live
 

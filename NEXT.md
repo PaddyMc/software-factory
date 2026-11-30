@@ -27,7 +27,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 20 | Follow a task’s agent thoughts across runs and retries in the terminal and web UI. [Thought timeline](docs/plans/thought-timeline.md) | small | 10, 12 (shipped) |
 | 21 | Nothing measures the factory against an outside benchmark, and the SWE-bench Verified target is retired. Planned: [external-evals](docs/plans/external-evals.md) | medium | 19 |
 | 22 | Agents can't look anything up: no web search or page reading, no planner shell, installed Python packages unreadable. Planned: [web-tools](docs/plans/web-tools.md) | medium | 16, 19 |
-| 23 | Every factory PR waits for a human merge into `main`, so a stack moves one merge and one refresh at a time. Planned: [land](docs/plans/land.md) | medium | — |
+| ✓ | 23. [Land factory PRs on a dev branch](docs/architecture.md#landing-on-the-trunk). Done: `factory land` lands ready PRs while the trunk is green; a stack no longer waits for one merge and one refresh at a time, and a human merges the promotion PR into `main` | — | — |
 | 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
 
@@ -311,9 +311,9 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 
 ## 23. Land factory PRs on a dev branch
 
-**Gap.** Only a human merges, and only into the branch a run started on. A stack of factory PRs moves one merge and one `factory status --refresh` at a time, and finished work waits whenever nobody is at GitHub. Nothing combines the signals refresh already reads (CI, mergeability, reviews, a pushed head) into "ready to merge", and a restacked head is checked only by CI.
+**Done.** [Landing on the trunk](docs/architecture.md#landing-on-the-trunk) describes the shipped branches, readiness and green-trunk rules, head gates and lander, holds, watch lock and promotion. [Land on a dev branch](README.md#land-on-a-dev-branch) gives the repository setup, branch-protection commands and manual live smoke.
 
-**Plan.** [docs/plans/land.md](docs/plans/land.md) (planned 2026-11-26, tasks `land-t01`…`t09`):
+**Plan.** [docs/plans/land.md](docs/plans/land.md) (planned 2026-11-26, tasks `land-t01`…`t09`, all shipped):
 - `trunk: dev` points factory PRs at an integration branch with lighter protection than `main`.
 - `factory land` (one pass, or `--watch`) finds ready PRs, gates each head the gates haven't passed, and has a new read-only role, the lander, review it. On `VERDICT: MERGE` the factory merges it into the trunk, pinned to the reviewed head, and restacks the next PR in the stack. `risk: high` contracts and changes to `.factory/`, `.github/` or guidance files wait for a human.
 - A `VERDICT: HOLD` sends the PR back for rework like a human's request for changes, up to `land.max_holds` times per fresh build.

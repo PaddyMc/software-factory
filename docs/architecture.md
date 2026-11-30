@@ -6,7 +6,7 @@ How the factory takes a task contract to a pull request. To install and run it, 
 
 ## Policy
 
-- **Merging is the approval.** Agents never merge, push, commit to your checkout, or see secrets; a passing check alone approves nothing. Branch protection is a GitHub setting you own.
+- **Merging is the approval.** With `land:` configured, the factory's own code—not an agent—merges a factory PR into the trunk after the lander's `MERGE`, pinned to the exact reviewed head. Merging the promotion PR into the release branch is the human approval; without `land:`, merging each factory PR is the human approval. Agents never merge, push, call `gh`, commit to your checkout, or see secrets. A passing check alone approves nothing, and branch protection is a GitHub setting you own.
 - **Gates decide.** A PR is opened only when every deterministic gate passes at the exact candidate commit. The verifier agent writes the PR's title and summary; it can't override a gate.
 - **Isolation.** Agent commands and gates run under bubblewrap: read-only host, empty `$HOME`, `/tmp` and `/run`, cleared environment, no network unless asked. File tools stay in the worktree (reads also reach `dependency_sources`), and never write `.git`.
 - **Scope is the reviewer's call.** The builder may edit any file in the worktree; the contract's goal and non-goals bound the change, and unrelated edits are findings.
@@ -349,6 +349,63 @@ Factory task commits have subject `factory(ID): GOAL`, with GOAL shortened at a 
 
 ---
 
+## Landing on the trunk
+
+`factory run` still stops at a pull request. Landing is a separate, maintainer-started operation, enabled only by `land:` in `.factory/config.yaml`. The maintainer runs `factory land`; the factory's own code performs the GitHub operations. The lander is a read-only reviewer, and agents still never merge, push or call `gh`.
+
+### Branches
+
+- The **trunk** is the integration branch named by `trunk:` (the checkout's branch when it is omitted). Factory PRs build on and target it, and `factory land` merges only into it. Keep the maintainer's checkout on this branch.
+- The **release branch** is `land.release` (default `main`). `factory land` never merges into it. `factory promote` opens a PR from the trunk to this branch, and only a human merges that promotion PR.
+- A stacked PR initially targets the factory branch beneath it. It waits until that dependency lands, then refresh rebases it onto the trunk and retargets its PR.
+
+`land.release` must differ from the trunk. This makes unattended integration and human release approval two different operations.
+
+### Readiness and human-only PRs
+
+An open `pr_open` PR is **ready** only when all of these hold:
+
+- it targets the trunk, GitHub reports it mergeable, and its head is still the board's candidate;
+- its CI has finished with no failure, and at least one check has passed when `land.require_checks` is true (the default);
+- its contract is not `risk: high` and it changes no `.factory/` or `.github/` file and none of the configured `guidance` files; and
+- its lander holds have not exceeded `land.max_holds`.
+
+A dry run, or a watch event when the reason changes, explains why a PR is not ready. **Waits** means the factory can make progress later: the PR is stacked, GitHub has not computed mergeability, it conflicts with the trunk, its CI is running or failed, its head has no required checks, or its board status is not `pr_open`. **Human** means a person must decide: the PR targets another branch, someone else pushed its head, or its holds exceeded the cap.
+
+`risk: high` contracts and PRs changing `.factory/`, `.github/` or a `guidance` file are **human-only**. The lander still reviews the head and posts its report, but the factory never merges the PR. A human merges or closes it. Other factory PRs are ready for the lander only after the readiness checks above.
+
+### A green trunk
+
+CI must run on pushes to the trunk. At the start of every land pass, and again after every merge, the factory fetches `origin/TRUNK` and reads the checks on that exact head. The trunk is green only when every latest check of a given name has finished and passed. Pending checks, or no checks yet, make the pass wait; any failed or cancelled check makes it stop landing until the trunk is fixed and green.
+
+This is the **green-trunk rule**: no ready PR overrides a red trunk. A merge gives the trunk a new head whose checks have not run yet, so the next PR waits for that CI run. Consequently **one PR lands per trunk CI run**, bottom-up for a stack, rather than a whole queue landing on evidence from an old trunk head. A red or checkless trunk blocks every PR, including one whose own CI is green.
+
+### Gates, the lander and the merge
+
+Before a review, `factory land` runs the task's real gates in a detached worktree whenever the newest passing gate run does not name the exact PR head. A rework or restack therefore cannot inherit an earlier head's gate pass. A gate failure becomes a `HOLD`; it does not call the lander model.
+
+The **lander** reviews the pinned head against its merge base with the trunk. Its brief contains the task contract, PR body, gate table and CI at that head, the build reviewer's report, PR and inline comments, and earlier lander findings. With read and diff tools only, it checks the acceptance criteria, non-goals, requested changes and diff, then returns `VERDICT: MERGE` or `VERDICT: HOLD`. A report without a verdict merges nothing.
+
+On `MERGE`, factory code calls GitHub's merge endpoint with `land.method` (`squash` by default, or `merge` or `rebase`) and the reviewed head's SHA. GitHub refuses the merge if the PR moved meanwhile. The factory records the land audit and posts the report on the PR; a refusal is left for a later pass. On `HOLD`, it posts the findings and starts the rework path below.
+
+After a merge, the factory refreshes the board, records the landing and **restacks** PRs that depended on it onto the trunk. Those new heads need their own CI, gates and lander reviews.
+
+### Holds and their cap
+
+A lander `HOLD` comments on the PR and marks it `changes_requested`; `factory run TASK` addresses the findings just as it addresses a human review. `land.max_holds` (default **2**) caps these automatic rework requests per fresh build. The next hold leaves the PR open for a human, with a `held N times by the lander` note: merge it, close it, or use `factory run TASK --force` to start a fresh build. A new candidate answering an earlier hold is reviewed at its own head; the cap prevents an unbounded hold/rework loop.
+
+### Watching and promotion
+
+`factory land` makes one pass by default. `factory land --watch` repeats passes every `--poll` seconds (default **120**), logging new waits and landings until Ctrl-C or SIGTERM. `--dry-run` refreshes and reports what a pass would do without running agents or merging. A board-local pid lock permits only **one `factory land` process per board**, including watchers and dry runs.
+
+`factory promote` opens or updates one promotion PR whose head is the trunk and whose base is the release branch. Its body lists, by plan, the tasks the release branch lacks, followed by other trunk commits. A full-board land pass that merges something runs it automatically; it can also be run by itself. Release-only commits produce a warning and a draft PR rather than an unattended non-fast-forward. The factory never merges this PR: after the checks and live smoke pass at its head, a human merges it with a merge commit.
+
+### What gives confidence in the trunk
+
+The scripted **end-to-end test** in `tests/test_dev_lifecycle.py` drives sync, a stacked plan, gated landings, a hold and its rework, a red trunk, a human-only PR and promotion through the real CLI and git. Its own CI job runs on **every push to `dev` and on every PR**; the whole-suite CI job runs it too. This exercises the rule that each landing moves `dev` and the next landing waits for the new head's checks.
+
+Before a promotion is merged, the maintainer also runs the **live smoke** by hand on the promotion head. `.github/workflows/live-smoke.yml` uses the repository's pinned models and `factory bench run --require-solved`, so every selected case must solve all its tasks rather than merely reach the comparison threshold. Its `live smoke` check is required on the release branch. The end-to-end test gives deterministic coverage of the landing flow; the live smoke checks the real model path before release.
+
 ## The web page
 
 `factory web [--port N] [--no-open]` binds 127.0.0.1 only, on port 8765 by default. If 8765 is busy and no port was given it picks a free one; a busy explicit `--port` exits 1. It reuses `observe`, `db.readiness` and `scheduler.startable`, so the page and `factory top` never disagree, and every page works without JavaScript. It serves eight pages:
@@ -423,8 +480,9 @@ sequenceDiagram
 | selector | `openrouter:z-ai/glm-5.3` | 30 | read | Which passing candidate carries on (fallback: the smallest diff) |
 | reviewer | `z-ai/glm-5.3` | 60 | read, `git_diff`; sandboxed `run` under `prove` | `VERDICT: APPROVE` or `CHANGES` (at the step limit, one more call without tools; a verdict still missing is asked for once more in the same conversation, then counts as CHANGES) |
 | verifier | `deepseek/deepseek-v4-flash-0731` | 30 | read, `git_diff`, sandboxed `run` | Nothing: it writes the PR's title and summary (what changed, what to check); **the gates decide** |
+| lander | `openrouter:z-ai/glm-5.3` | 40 | read, `git_diff`; no writes, commands or GitHub operations | `VERDICT: MERGE` or `HOLD` for one pinned PR head; only factory code performs the merge |
 
-The tester's and selector's prompts ship as `factory/prompts/tester.md` and `factory/prompts/selector.md`. Every role except selector is a **step kind**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. The selector is the extra read-only role used by [Build candidates](#build-candidates), with config key `select`. Set models and step limits per kind, and for `select`, with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every agent for one run. To replace a kind's or the selector's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|verifier|selector>.md` (frontmatter `model` and `max_steps` optional); the config's settings still win over its frontmatter. `factory prompt test` and `factory prompt select` print the shipped or overridden prompts. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
+The tester's and selector's prompts ship as `factory/prompts/tester.md` and `factory/prompts/selector.md`. The planner, tester, builder, reviewer and verifier are **step kinds**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. The selector is the extra read-only role used by [Build candidates](#build-candidates), with config key `select`. The lander is the separate read-only role used by `factory land`, with config key `land`, not a flow step. Set models and step limits per kind, and for `select` and `land`, with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every agent for one run. To replace a kind's or the selector's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|verifier|selector>.md` (frontmatter `model` and `max_steps` optional); the lander's override is `.factory/agents/lander.md`. The config's settings still win over its frontmatter. `factory prompt test`, `factory prompt select` and `factory prompt land` print the shipped or overridden prompts. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
 
 A **custom step** (a mapping step whose `name` differs from its `kind`) gets its own prompt from `.factory/agents/<name>.md` when that file exists, else its kind's prompt. Model precedence is `--model` > the step's `model` > `models[kind]` > prompt frontmatter > the default; step-limit precedence is the step's `max_steps` > `max_steps[kind]` > prompt frontmatter > 60.
 
@@ -751,7 +809,7 @@ The agent interface is a single seam: a role receives a `Ctx` with `log`, `progr
 - **The default builder re-explores what the planner already read.** The default keeps that behaviour; under [strict](#the-strict-flow), `map` supplies the repository and spec references up front and `resume` carries the builder's conversation into later attempts instead of starting exploration again.
 - **Strict does not supply holdout tests or a gate that runs the tests again with the change taken out of the candidate.** Its tester-written tests are red-checked at the pre-build test commit and locked thereafter; those two stronger checks remain open.
 - **Conflicts and CI failures are found on refresh, not live.** GitHub computes `mergeable` lazily, so a PR that just started conflicting may show up one `status --refresh` later.
-- **Restacked PRs aren't re-gated.** After a rebase the PR comment names the commit the gates ran on. CI runs on the new one, and a refresh marks it `ci_failed` if that fails.
+- **Restacked PRs aren't re-gated by the build flow.** After a rebase the PR comment names the commit the gates ran on. CI runs on the new one, and a refresh marks it `ci_failed` if that fails. Before landing it, `factory land` runs the gates at any head whose newest passing gate run does not name that head.
 - **A CI fix is gated, but the gates can't run CI's own checks.** The builder is told to reproduce each failure with `run`, and CI on the new head decides. A fix that doesn't hold shows up red again on the next refresh.
 - **Two boards can run the same task at once.** Nothing claims a task across boards. Planned: a draft PR as the claim.
 - **A PR stacked on several dependencies is taken up as stacked on the one it targets**, since the others are merged into its branch and the PR doesn't name them.
