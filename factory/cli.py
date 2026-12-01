@@ -117,12 +117,16 @@ def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
         print("contracts invalid:\n  " + "\n  ".join(errs), file=sys.stderr)
         return 1
     cfg = C.load(root)
-    flow = cfg.flows.get(a.flow or cfg.flow)
-    if flow is None:
-        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+    name = contracts.plan_name(rel)
+    try:
+        flow = cfg.flow_for(name, a.flow)
+    except C.ConfigError as e:
+        print(e, file=sys.stderr)
         return 1
     if _refuse_test_step_without_paths(flow, cfg):
         return 1
+    if a.flow is None and name in cfg.plan_flows:
+        a.flow = flow.name                         # children resolve the same flow as this plan run
     models = flow_models(root, flow, cfg, a.model)
     missing = missing_keys(models, os.environ)
     if missing:
@@ -133,7 +137,7 @@ def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
     _refresh(db)         # merged dependencies, dead runs, stacked PRs to move
     skip = tuple(x for x in a.skip_gates.split(",") if x)
     manual = {t.id: why for t in mine if (why := G.manual_reason(t, cfg)) and "verification" not in skip}
-    p = scheduler.Plan(name=contracts.plan_name(rel), tasks=[t.id for t in mine], parallel=a.parallel,
+    p = scheduler.Plan(name=name, tasks=[t.id for t in mine], parallel=a.parallel,
                        network_for=tuple(x for x in (a.network_for or "").split(",") if x),
                        child_args=_child_args(a), manual=manual)
     from .pipeline import Stopped
@@ -155,13 +159,14 @@ def cmd_run_one(a) -> int:
     root = repo_root()
     home = factory_home()
     cfg = C.load(root)
-    flow = cfg.flows.get(a.flow or cfg.flow)
-    if flow is None:
-        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+    task = contracts.find_task(root, a.task_id)
+    try:
+        flow = cfg.flow_for(contracts.plan_name(task.plan), a.flow)
+    except C.ConfigError as e:
+        print(e, file=sys.stderr)
         return 1
     if _refuse_test_step_without_paths(flow, cfg):
         return 1
-    task = contracts.find_task(root, a.task_id)
     errs = contracts.validate_tasks([task], contracts.load_all(root))
     if errs:
         print("contract invalid:\n  " + "\n  ".join(errs), file=sys.stderr)
@@ -895,8 +900,10 @@ def cmd_transcript(a) -> int:
 
 def cmd_sync(a) -> int:
     root = repo_root()
+    cfg = C.load(root)
+    plans = contracts.discover_plans(root, cfg)
     try:
-        tasks = contracts.load_all(root)
+        tasks = contracts.load_all(root, plans)
     except contracts.ContractError as e:
         print(f"FAIL {e}", file=sys.stderr)
         return 1
@@ -910,6 +917,9 @@ def cmd_sync(a) -> int:
         print(f"synced {len(tasks)} tasks from the plans: {len(added)} added, {len(updated)} updated")
         for t in orphaned:
             print(f"  note: {t} is in the db but no longer in any plan")
+        loaded = {p.stem for p in plans}
+        for name in sorted(set(cfg.plan_flows) - loaded):
+            print(f"warning: plan_flows names {name}, which matches no plan", file=sys.stderr)
         ready = [r["id"] for r in db.tasks() if r["status"] == "queued" and db.ready(r["id"])]
         print("ready to run: " + (", ".join(ready) if ready else "none"))
         print("run a whole plan: factory run <plan>   (e.g. factory run "
