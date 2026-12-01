@@ -3,6 +3,7 @@
 The factory's own docs describe what it ships: the tests at the end pin build candidates and the selector
 in docs/architecture.md, docs/reference.md, NEXT.md, the config template and the factory-ops skill."""
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -522,6 +523,22 @@ def test_the_docs_describe_the_plan_pages():
 # land per board, the promotion PR, the end-to-end test on `dev` and the live smoke — in the architecture
 # and the reference, in the README a repository follows to turn it on, in NEXT.md's done item, in the
 # agents section, and in the factory-ops skill.
+
+
+@pytest.mark.parametrize("branch", ["dev", "main"])
+def test_readme_required_checks_match_workflow_job_names(branch):
+    repo = PACKAGE.parent
+    workflows = repo / ".github/workflows"
+    ci = yaml.safe_load((workflows / "ci.yml").read_text())
+    expected = {job.get("name", key) for key, job in ci["jobs"].items()}
+    if branch == "main":
+        smoke = yaml.safe_load((workflows / "live-smoke.yml").read_text())
+        expected.add(smoke["jobs"]["live-smoke"]["name"])
+
+    readme = (repo / "README.md").read_text()
+    payload = re.search(rf"/branches/{branch}/protection[^\n]*\n(.*?)\nJSON$", readme, re.M | re.S)
+    assert payload, f"missing {branch} branch-protection example"
+    assert set(json.loads(payload[1])["required_status_checks"]["contexts"]) == expected
 
 
 def test_the_docs_describe_landing_and_promotion():
