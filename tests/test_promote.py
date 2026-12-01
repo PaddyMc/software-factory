@@ -463,14 +463,15 @@ def test_dry_run_prints_the_pr_and_changes_nothing(board, fake_gh, capsys):
                 (c[:2] == ["pr", "create"] or "PATCH" in c or "PUT" in c)]
 
 
-def test_land_updates_the_promotion_pr_after_a_merge(land_board, home, fake_gh, monkeypatch, capsys):
+@pytest.mark.parametrize("plan_args", [[], ["--plan", "alpha"]])
+def test_land_updates_the_promotion_pr_after_a_merge(land_board, home, fake_gh, monkeypatch, capsys, plan_args):
     """A land pass that merged a PR runs promote: the promotion PR is opened, and its URL logged. A
     promote failure is logged too, and stops neither that pass nor the next."""
     head = _pr_for(land_board, home, fake_gh, "alpha-t01", "main", "main")
     _passing_gates(home, "alpha-t01", head)
     _scripted_lander(monkeypatch, "MERGE")
 
-    assert main(["land", "--no-sandbox", "--model", "fake:lander"]) == 0
+    assert main(["land", "--no-sandbox", "--model", "fake:lander", *plan_args]) == 0
 
     assert open_db(home).task("alpha-t01")["status"] == "merged"
     state = _github(fake_gh)
