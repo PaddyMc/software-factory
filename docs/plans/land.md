@@ -639,7 +639,7 @@ By hand, after [Turning it on here](#turning-it-on-here):
 ## Cross-Workstream Coordination
 
 - **Depends on:** none. `land-t01` can run once this plan is merged and synced.
-- **Required by:** none.
+- **Required by:** [release-review](release-review.md): its releaser reviews the promotion PR that `factory promote` writes, and its status is one `trunk_state` ignores.
 - **Related:**
   - [devbox](devbox.md): its worker starts `changes_requested` tasks, so it picks up the lander's holds. Its checkout updater (devbox-t04) fast-forwards the trunk, which is `trunk:` once land-t01 has merged. Running a land pass on each worker poll is deferred (Notes).
   - [security-review](security-review.md): its `guarded_paths` gate covers the same steering files that land-t02 makes human-only. When it lands, the two lists should become one (Notes).
