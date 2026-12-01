@@ -627,6 +627,9 @@ def board(db: DB, cfg: Config, home: Path, port: int | None, token: str = "",
 </section>
 """
 
+    if worker := observe.worker_line(db, home):
+        content += f'<p class="worker">{esc(worker)}</p>\n'
+
     groups = observe.plan_groups(db, rows)
     live, remaining, finished = [], [], []
     for name, rs in groups:

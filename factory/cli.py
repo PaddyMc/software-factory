@@ -804,6 +804,8 @@ def cmd_status(a) -> int:
     if a.json:
         print(json.dumps([dict(r) | {"detail": _detail(db, r)} for r in rows], indent=2))
         return 0
+    if worker := observe.worker_line(db, factory_home()):
+        print(worker)
     if not rows:
         print(f"no tasks in {a.plan}" if a.plan else "no tasks yet — `factory sync` loads every contract from the plans")
     for name, rs in observe.plan_groups(db, rows):
