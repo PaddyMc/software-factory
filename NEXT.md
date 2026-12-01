@@ -32,6 +32,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
 | 26 | Nothing reviews a promotion as a whole: each task is reviewed alone, and `dev` goes into `main` on a list of tasks. Planned: [release-review](docs/plans/release-review.md) | medium | 23 (shipped) |
 | 27 | `factory land` waits on every blocked PR: a conflict, failing CI, a hold or a branch behind `dev` needs someone to run `factory run`. Planned: [land-fix](docs/plans/land-fix.md) | medium | 23 (shipped) |
+| 28 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
 
 ## 1. Act on human PR review comments
 
@@ -342,3 +343,13 @@ A real PR-description task took 17.1 minutes under `default` and 46.5 under `str
 ## 27. Land fixes what blocks a merge
 
 `factory land` merges only PRs that are already mergeable. A conflict with `dev`, a failing check or a lander HOLD waits until someone runs `factory run`, and with `dev` requiring up-to-date branches every PR is behind after each landing. The [land-fix plan](docs/plans/land-fix.md) has land clear these itself. It replays the next PR to land onto `dev` without an agent. Conflicts, failing CI and holds get a quick built-in `fix` flow: a fixer makes the smallest change, the gates run, and a fix reviewer checks it. Land starts these in the background within cost and count caps, and lands the fixed PR after its CI and the lander. Human review requests still go to `factory run`.
+
+## 28. Flows are half code, half config
+
+**Gap.** `default` and `strict` are Python objects in `factory/flows.py` that `factory/config.py` adds to every config, and a config may not redefine them. This repository runs `flow: strict`, but its config doesn't show strict's steps, and a new repository runs a five-step `default` its config never mentions.
+
+**Plan.** [docs/plans/flows-config.md](docs/plans/flows-config.md) (planned 2026-12-01, task `flows-config-t01`, ready now; `security-review-t06` waits for it):
+- Every flow is read from `flows:`. A config without `flows:` runs one fallback, `default`: build, then review, then the gates.
+- `flow:` is required whenever `flows:` is set.
+- This repository's config writes out today's `default` and `strict`, and the template offers them to copy, so nothing here runs differently.
+- security-review's `secure` flow is offered in the template instead of being built in.
