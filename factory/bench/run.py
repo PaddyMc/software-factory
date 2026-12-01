@@ -165,7 +165,9 @@ def _inside(path: Path, directory: Path) -> bool:
 def _check_requires(case: cases.Case, sandbox_on: bool) -> None:
     with tempfile.TemporaryDirectory(prefix=f"factory-bench-requires-{case.id}-") as scratch:
         worktree = Path(scratch)
-        box = S.make(worktree, worktree / "cache", sandbox=sandbox_on, cfg=case.cfg.sandbox)
+        cache = cases.sandbox_cache(case, worktree / "cache")
+        box = S.make(worktree, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox,
+                     cache_readonly=case.kind == "replay")
         for command in case.requires:
             result = box.run(f"command -v {shlex.quote(command)}")
             if result.code != 0:
@@ -186,7 +188,9 @@ def _check_hidden_files(case: cases.Case) -> None:
                "cat -- \"$f\" >/dev/null 2>&1 && printf '%s\\n' \"$f\"; done; true")
     with tempfile.TemporaryDirectory(prefix=f"factory-bench-hidden-{case.id}-") as scratch:
         worktree = Path(scratch)
-        box = S.make(worktree, worktree / "cache", sandbox=True, cfg=case.cfg.sandbox)
+        cache = cases.sandbox_cache(case, worktree / "cache")
+        box = S.make(worktree, cache, sandbox=True, cfg=case.cfg.sandbox,
+                     cache_readonly=case.kind == "replay")
         result = box.run(command)
     if result.code != 0:
         raise BenchError(f"{case.id}: cannot inspect hidden/solution files inside its sandbox: "
@@ -369,7 +373,9 @@ def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
                   attempts=0, note=None, progress=None)
         db.claim(task.id, os.getpid())
         wt, base = create_worktree(directory / "repo", directory, task.id, "main")
-        box = S.make(wt, directory / "cache", sandbox=sandbox_on, cfg=case.cfg.sandbox)
+        cache = cases.sandbox_cache(case, directory / "cache")
+        box = S.make(wt, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox,
+                     cache_readonly=case.kind == "replay")
         opts = Options(base_ref="main", max_attempts=max_attempts, open_pr=False,
                        max_cost=max_cost, config=cell_cfg, flow=variant.flow)
         log = RunLog(log_path(directory, task.id), echo=False)
@@ -384,8 +390,8 @@ def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
             candidate = db.task(task.id)["candidate_sha"]
             score = cases.score_candidate(
                 case, directory / "repo", base, candidate,
-                lambda hidden_wt: S.make(hidden_wt, directory / "cache", sandbox=sandbox_on,
-                                         cfg=case.cfg.sandbox),
+                lambda hidden_wt: S.make(hidden_wt, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox,
+                                         cache_readonly=case.kind == "replay"),
             )
             (directory / "hidden.log").write_text(_hidden_log(score), encoding="utf-8")
             outcome = score.outcome
