@@ -620,6 +620,79 @@ def test_parallel_must_be_at_least_one(bench_repo, home, capsys):
     assert not (home / "bench").exists()
 
 
+def _new_home(monkeypatch, tmp_path, name):
+    """A fresh FACTORY_HOME, so each `factory bench run` in one test gets its own run directory."""
+    home = tmp_path / "require-solved" / name
+    home.mkdir(parents=True)
+    monkeypatch.setenv("FACTORY_HOME", str(home))
+    return home
+
+
+def _assert_not_solved(out, expected):
+    """Assert `not solved: CASE (OUTCOME)` per cell that isn't solved, printed after the summary."""
+    lines = out.rstrip("\n").splitlines()
+    reported = [line for line in lines if line.startswith("not solved:")]
+    assert reported == [f"not solved: {case} ({outcome})" for case, outcome in expected], \
+        f"expected the not-solved lines {expected}; the run printed:\n{out}"
+    summary = "\n".join(lines[:lines.index(reported[0])])
+    # the whole summary came first: its per-variant table, then its per-case table
+    assert re.search(r"^variant\b", summary, re.M), "the not-solved lines came before the summary"
+    assert re.search(r"^case\b", summary, re.M), \
+        "the not-solved lines came before the summary's per-case table"
+
+
+def test_require_solved_fails_unless_every_cell_is_solved(bench_repo, tmp_path, monkeypatch, capsys):
+    """`factory bench run --require-solved` exits 1 unless every cell's outcome is `solved`, and
+    prints `not solved: CASE (OUTCOME)` for each other cell after the summary. Without the flag
+    the exit code is what it is today: only error, stopped and skipped cells fail a run."""
+    import factory.bench.run as bench_run
+
+    _scripted(monkeypatch, {"scripted:good": GOOD, "scripted:bad": BAD})
+
+    # without the flag, a cell that wasn't solved is not a failure: the exit code is as today
+    without = _new_home(monkeypatch, tmp_path, "without")
+    assert main(_args("--model", "scripted:bad")) == 0
+    assert [cell["outcome"] for cell in load_results(without)["cells"]] == ["false_pass"]
+    assert "not solved" not in capsys.readouterr().out
+
+    # with the flag, the same cell fails the run and is named after the summary
+    _new_home(monkeypatch, tmp_path, "flagged")
+    assert main(_args("--model", "scripted:bad", "--require-solved")) == 1
+    _assert_not_solved(capsys.readouterr().out, [("adder", "false_pass")])
+
+    # a run whose every cell solved still exits 0
+    solved = _new_home(monkeypatch, tmp_path, "solved")
+    assert main(_args("--model", "scripted:good", "--require-solved")) == 0
+    assert [cell["outcome"] for cell in load_results(solved)["cells"]] == ["solved"]
+    assert "not solved" not in capsys.readouterr().out
+
+    # a cell the budget never started is not solved either
+    budget = _new_home(monkeypatch, tmp_path, "budget")
+    assert main(_args("--require-solved", max_cost="0")) == 1
+    assert [cell["outcome"] for cell in load_results(budget)["cells"]] == ["skipped"]
+    _assert_not_solved(capsys.readouterr().out, [("adder", "skipped")])
+
+    # every other outcome — false_pass, failed, error, stopped — is named too, in cell order,
+    # and the solved cell is not. The outcomes are scripted: the flag judges results.json's cells.
+    outcomes = ["solved", "false_pass", "failed", "error", "stopped"]
+
+    def scripted_outcome(root, case, variant, directory, **_):
+        number = int(directory.name.removeprefix("r"))
+        return _cell(variant.id, case.id, repeat=number, outcome=outcomes[number - 1], cost=0.0)
+
+    monkeypatch.setattr(bench_run, "run_cell", scripted_outcome)
+    mixed = _new_home(monkeypatch, tmp_path, "mixed")
+    assert main(_args("--model", "scripted:good", "--repeat", "5", "--require-solved")) == 1
+    assert [cell["outcome"] for cell in load_results(mixed)["cells"]] == outcomes
+    _assert_not_solved(capsys.readouterr().out, [("adder", outcome) for outcome in outcomes[1:]])
+
+    # and without the flag the exit code is unchanged: error and stopped cells already fail today
+    unchanged = _new_home(monkeypatch, tmp_path, "unchanged")
+    assert main(_args("--model", "scripted:good", "--repeat", "5")) == 1
+    assert [cell["outcome"] for cell in load_results(unchanged)["cells"]] == outcomes
+    assert "not solved" not in capsys.readouterr().out
+
+
 def _steps(model="fake:builder", prompt="a" * 64):
     return [{"name": "build", "kind": "build", "model": model, "max_steps": 20, "prompt_sha": prompt}]
 
