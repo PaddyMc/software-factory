@@ -897,6 +897,38 @@ def test_one_pass_lands_one_pr_per_trunk_ci_run(checked_land, home, fake_gh, mon
     assert all(p["base"] == "main" for p in state["prs"].values())     # nothing merged off the trunk
 
 
+@pytest.mark.parametrize("change", ["pending", "red", "moved"])
+def test_land_rechecks_the_green_trunk_head_before_merging(checked_land, home, fake_gh, monkeypatch, change):
+    head, _ = _live_pr(checked_land, home, fake_gh, "demo-t01")
+    _passing_gates(home, "demo-t01", head)
+    trunk = _tip(checked_land, "main")
+    _set_commit_checks(fake_gh, trunk, runs=[_check("tests")])
+    calls = _scripted_lander(monkeypatch, "MERGE")
+    review = land.lander.review
+
+    def review_while_trunk_changes(**kwargs):
+        if change == "moved":
+            git(checked_land, "commit", "--allow-empty", "-m", "advance trunk")
+            git(checked_land, "push", "origin", "main")
+            _set_commit_checks(fake_gh, _tip(checked_land, "main"), runs=[_check("tests")])
+        elif change == "red":
+            _set_commit_checks(fake_gh, trunk, runs=[_check("tests", conclusion="FAILURE")])
+        else:
+            _set_commit_checks(fake_gh, trunk, runs=[_check("tests", status="IN_PROGRESS", conclusion=None)])
+        return review(**kwargs)
+
+    monkeypatch.setattr(land.lander, "review", review_while_trunk_changes)
+    assert main(["land", "--no-sandbox"]) == 0
+    state = _github(fake_gh)
+    assert state["prs"]["factory/demo-t01"]["state"] == "OPEN"
+    assert not any("PUT" in call for call in state["calls"])
+
+    _set_commit_checks(fake_gh, _tip(checked_land, "main"), runs=[_check("tests")])
+    assert main(["land", "--no-sandbox"]) == 0
+    assert _github(fake_gh)["prs"]["factory/demo-t01"]["state"] == "MERGED"
+    assert len(calls) == 1
+
+
 def test_dry_run_starts_with_the_trunk_state(land_repo, fake_gh, capsys):
     trunk = _tip(land_repo, TRUNK)
 
