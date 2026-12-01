@@ -121,13 +121,13 @@ gh api --method PUT repos/{owner}/{repo}/branches/main/protection --input - <<'J
 JSON
 ```
 
-For `dev`:
+On `dev`, set `strict` to `false`. GitHub still requires the listed checks on each PR. When one independent PR lands, the next can land after CI passes on the new `dev` head without first updating its own branch.
 
 ```sh
 gh api --method PUT repos/{owner}/{repo}/branches/dev/protection --input - <<'JSON'
 {
   "required_status_checks": {
-    "strict": true,
+    "strict": false,
     "contexts": [
       "tests (incl. end-to-end pipeline with a scripted model)",
       "package",
