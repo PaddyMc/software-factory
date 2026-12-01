@@ -12,6 +12,15 @@ passes to its children (network, no_pr, full_e2e, notify), off by default. `laun
 child `factory run TASK --quiet` process, exactly as scheduler.default_launch does; the tests
 replace it to watch what the worker starts. `clock`/`sleep` are the worker's sense of time, so a
 test steps through polls and 5-second checks without waiting.
+
+Updating the checkout (devbox-t04) adds two parameters of the same kind: `execv` (default
+os.execv) is the process replacement of a restart — the worker calls `execv(path, args)` with the
+same command line it was started with, so its pid and worker.json carry over — and `package_dir`
+(default: the directory of the factory package this worker runs from) is where that package
+lives, so a test can stand an editable install inside its checkout:
+
+    worker.run(root, home, a, launch=None, clock=time.monotonic, sleep=time.sleep,
+               execv=os.execv, package_dir=None) -> exit code
 """
 
 import argparse
@@ -21,10 +30,12 @@ import itertools
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -883,6 +894,319 @@ def test_the_worker_warns_about_models_without_a_price(repo, home, board, capsys
     assert worker.run(repo, home2, _args(budget=50.0), launch=launch2,
                       clock=clock2.time, sleep=clock2.sleep) == 0
     assert "no price for" not in _said(capsys)
+
+
+# --------------------------------------------------------------- updating the checkout (t04)
+
+_PUSHES = itertools.count()          # each push to origin gets its own scratch clone
+
+
+def _origin_tip(repo):
+    """Where origin's trunk points, read from the bare repository itself rather than the checkout's
+    (possibly stale) remote-tracking ref."""
+    return git(Path(git(repo, "remote", "get-url", "origin")), "rev-parse", "main")
+
+
+def _origin_advances(repo, *commits):
+    """Someone else merges onto origin's trunk: each dict (path -> text) lands as one commit, pushed
+    from a second clone so the checkout's own history never gains them. Returns origin's new tip."""
+    origin = Path(git(repo, "remote", "get-url", "origin"))
+    other = repo.parent / f"upstream-{next(_PUSHES)}"
+    subprocess.run(["git", "clone", "-q", str(origin), str(other)], check=True)
+    for changes in commits:
+        for path, text in changes.items():
+            file = other / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+        git(other, "add", "-A")
+        git(other, "commit", "-q", "-m", "merged onto the trunk")
+    git(other, "push", "-q", "origin", "HEAD:main")
+    shutil.rmtree(other)
+    return git(origin, "rev-parse", "main")
+
+
+def _head_watcher(repo):
+    """A sleep hook recording the checkout's HEAD at each check, so a test can time the merge."""
+    seen = []
+
+    def on_sleep(clock):
+        seen.append((clock.t, _sha(repo)))
+
+    return on_sleep, seen
+
+
+class _HeadAtLaunch:
+    """launch() as the worker calls it, recording the checkout's HEAD each time it starts a task."""
+
+    def __init__(self, repo, launch):
+        self.repo, self.launch, self.heads = repo, launch, {}
+
+    def __call__(self, task_id, args):
+        self.heads[task_id] = _sha(self.repo)
+        return self.launch(task_id, args)
+
+    def __getattr__(self, name):
+        return getattr(self.launch, name)
+
+
+class Restarted(Exception):
+    """Raised by the injected execv, so a test sees the restart without replacing its own process."""
+
+
+class Exec:
+    """execv(path, args) as a restart calls it: recorded — along with worker.json as it stands at
+    the moment of the replacement, since a real execv never returns — then stopped."""
+
+    def __init__(self, home):
+        self.home, self.calls = home, []
+
+    def __call__(self, path, args):
+        data = None
+        if (self.home / "worker.json").is_file():
+            data = json.loads((self.home / "worker.json").read_text())
+        self.calls.append((path, list(args), data))
+        raise Restarted()
+
+
+def _not_updating(out):
+    """The worker's `not updating TRUNK: ...` lines, timestamps stripped."""
+    return [re.sub(r"^\d\d:\d\d:\d\d ", "", ln) for ln in out.splitlines() if " not updating " in ln]
+
+
+def _updated_main(out):
+    """The worker's `updated main: OLD..NEW (N commits)` lines, timestamps stripped."""
+    return [re.sub(r"^\d\d:\d\d:\d\d ", "", ln) for ln in out.splitlines() if "updated main:" in ln]
+
+
+def test_the_worker_fast_forwards_the_trunk_once_runs_finish(repo, home, board, capsys):
+    """A poll that finds origin's trunk ahead of a clean checkout on the trunk drains the board —
+    nothing new starts, worker.json says `draining` and names the wait — and once no task on the
+    board runs in a live process it fast-forwards (only that: no commit, push, reset, stash or
+    clean), logs `updated TRUNK: OLD..NEW (N commits)` with short hashes, and loads the contracts,
+    so a plan that arrived with the update is picked up in the same pass."""
+    _plans(repo, alpha=_task("a-t01") + _task("a-t02") + _task("a-t03", deps=("a-t02",)))
+    old = _sha(repo)
+    board.sync(contracts.load_all(repo))
+    capsys.readouterr()
+
+    landed = []
+
+    def someone_merges_onto_the_trunk():
+        # two commits land on origin mid-run; the first carries a whole new plan with it
+        landed.append(_origin_advances(
+            repo, {"docs/plans/late/late.md": plan_text(_task("late-t01"))},
+            {"landed.txt": "merged onto the trunk\n"}))
+
+    watch, seen = _watcher(home)
+    heads_hook, heads = _head_watcher(repo)
+    clock = Clock(on_sleep=_chain(watch, heads_hook, _do_at(15.0, someone_merges_onto_the_trunk)))
+    launch = _HeadAtLaunch(repo, Launcher(board, clock, sha=old, seconds=5.0))
+    launch.overrides["a-t01"] = {"seconds": 55.0}
+    launch.overrides["a-t02"] = {"seconds": 35.0}
+    assert worker.run(repo, home, _args(budget=100.0, parallel=2, poll=30.0), launch=launch,
+                      clock=clock.time, sleep=clock.sleep) == 0
+    out = capsys.readouterr().out
+    new = landed[0]
+
+    # the checkout moved to exactly origin's tip — a fast-forward, nothing the worker made itself —
+    # and origin is where the merge left it: no push, no stash, no working-tree change.
+    assert _sha(repo) == new == _origin_tip(repo)
+    assert git(repo, "status", "--porcelain") == "" and git(repo, "stash", "list") == ""
+
+    # `updated main: OLD..NEW (N commits)`, short hashes, said once.
+    assert len(_updated_main(out)) == 1
+    m = re.fullmatch(r"updated main: ([0-9a-f]+)\.\.([0-9a-f]+) \((\d+) commits\)", _updated_main(out)[0])
+    assert m and old.startswith(m.group(1)) and len(m.group(1)) >= 7
+    assert new.startswith(m.group(2)) and m.group(3) == "2"
+    assert "not updating" not in out and "restarting" not in out
+    assert "pyproject.toml or uv.lock changed" not in out
+
+    # it drained first: worker.json said so, with the trunk's lead and the runs it waited for.
+    assert any(s.get("state") == "draining" and
+               s["detail"] == "origin/main is 2 commit(s) ahead; updating once 2 task run(s) finish"
+               for s in seen), seen
+
+    # nothing new started while it drained: a-t03 was startable with a free slot from t=35 (a-t02's
+    # PR opened), yet it first runs from the updated checkout — after a-t01, the last run, finished.
+    assert launch.started == ["a-t01", "a-t02", "a-t03", "late-t01"]
+    assert launch.heads["a-t01"] == old and launch.heads["a-t02"] == old
+    assert launch.heads["a-t03"] == new and launch.heads["late-t01"] == new
+    merged_seen_at = next(t for t, head in heads if head == new)
+    assert merged_seen_at >= launch.child("a-t01").ends_at
+    assert launch.child("a-t03").launched_at >= launch.child("a-t01").ends_at
+
+    # the contracts were loaded once the update landed: the plan it brought runs in the same pass.
+    assert open_db(home).task("late-t01")["status"] == "pr_open"
+
+
+def test_a_checkout_it_cannot_fast_forward_is_left_alone_and_reported(repo, home, board, capsys,
+                                                                      monkeypatch, tmp_path):
+    """A checkout the worker cannot fast-forward is left alone and keeps working, and each reason
+    is logged once however many polls see it: tracked changes, local commits, another branch, an
+    origin it can't reach. Nothing is done to the checkout — the tip stays, the local edit stays,
+    the untracked file stays. Untracked files alone don't hold an update back: that one
+    fast-forwards."""
+    _plans(repo, alpha=_task("a-t01"))
+    board.sync(contracts.load_all(repo))
+    capsys.readouterr()
+
+    def a_board(name):
+        """A fresh board for one scenario, in its own $FACTORY_HOME."""
+        h = tmp_path / name
+        h.mkdir()
+        monkeypatch.setenv("FACTORY_HOME", str(h))
+        return h, _load(repo, h)
+
+    def one_pass(h, db, **over):
+        """One worker pass that starts and finishes the plan's one task: (exit code, output, started)."""
+        clock = Clock()
+        launch = Launcher(db, clock, sha=_sha(repo), seconds=45.0)
+        code = worker.run(repo, h, _args(budget=50.0, parallel=2, poll=15.0, **over), launch=launch,
+                          clock=clock.time, sleep=clock.sleep)
+        return code, capsys.readouterr().out, launch.started
+
+    # Untracked files don't block an update: the trunk moves, the checkout follows, the file stays.
+    (repo / "notes.txt").write_text("a note no command asked for\n")
+    before = _sha(repo)
+    ahead = _origin_advances(repo, {"trunk.txt": "landing 1\n"})
+    code, out, started = one_pass(home, board)
+    assert code == 0 and started == ["a-t01"]                  # it keeps working
+    assert _not_updating(out) == []
+    assert _sha(repo) == ahead
+    assert (repo / "notes.txt").read_text() == "a note no command asked for\n"
+    assert len(_updated_main(out)) == 1
+    m = re.fullmatch(r"updated main: ([0-9a-f]+)\.\.([0-9a-f]+) \((\d+) commits\)", _updated_main(out)[0])
+    assert m and before.startswith(m.group(1)) and ahead.startswith(m.group(2)) and m.group(3) == "1"
+
+    # Tracked changes hold it back, said once, and the edit is left exactly as it was.
+    tracked = repo / "AGENTS.md"
+    clean = tracked.read_text()
+    tracked.write_text(clean + "a local edit in progress\n")
+    _origin_advances(repo, {"trunk.txt": "landing 2\n"})
+    h, db = a_board("dirty-board")
+    code, out, started = one_pass(h, db)
+    assert code == 0 and started == ["a-t01"]
+    assert _not_updating(out) == ["not updating main: the checkout has changes to tracked files"]
+    assert _sha(repo) == ahead and tracked.read_text() == clean + "a local edit in progress\n"
+    assert git(repo, "stash", "list") == ""
+    tracked.write_text(clean)
+
+    # On another branch: --base names the trunk, the checkout isn't on it.
+    git(repo, "checkout", "-q", "-b", "feature")
+    _origin_advances(repo, {"trunk.txt": "landing 3\n"})
+    h, db = a_board("off-trunk-board")
+    code, out, started = one_pass(h, db, base="main")
+    assert code == 0 and started == ["a-t01"]
+    assert _not_updating(out) == ["not updating main: the checkout is on feature"]
+    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "feature" and _sha(repo) == ahead
+    git(repo, "checkout", "-q", "main")
+
+    # Local commits origin doesn't have: no fast-forward, and the commits stay.
+    for i in (1, 2):
+        git(repo, "commit", "--allow-empty", "-q", "-m", f"local work {i}")
+    local = _sha(repo)
+    _origin_advances(repo, {"trunk.txt": "landing 4\n"})
+    h, db = a_board("diverged-board")
+    code, out, started = one_pass(h, db)
+    assert code == 0 and started == ["a-t01"]
+    assert _not_updating(out) == ["not updating main: it has 2 commit(s) origin doesn't"]
+    assert _sha(repo) == local
+    assert git(repo, "status", "--porcelain") == "?? notes.txt"
+
+    # An origin that can't be reached: the fetch's error is named, the work carries on.
+    git(repo, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+    h, db = a_board("offline-board")
+    code, out, started = one_pass(h, db)
+    assert code == 0 and started == ["a-t01"]
+    reasons = _not_updating(out)
+    assert len(reasons) == 1 and reasons[0].startswith("not updating main: can't reach origin (")
+    assert _sha(repo) == local
+
+
+def test_new_factory_code_restarts_the_worker(repo, home, board, capsys, monkeypatch, tmp_path):
+    """An update that changed the factory package the worker runs from restarts it: `restarting on
+    the updated factory code`, then the same command line replaces the process — so the pid and
+    worker.json carry over. An update that changed pyproject.toml or uv.lock is a dependency
+    change, not code: the worker says so once and carries on working."""
+    package = repo / "factory"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "worker.py").write_text("# the code this worker runs from\n")
+    _plans(repo, alpha=_task("a-t01"))
+    board.sync(contracts.load_all(repo))
+    monkeypatch.setattr(sys, "argv",
+                        ["factory", "start", "--budget", "5", "--plan", "alpha", "--poll", "15"])
+    capsys.readouterr()
+
+    # The factory package changed on the trunk: the checkout is brought up to date, then the worker
+    # replaces its process with the same command line rather than running on stale code.
+    merged = _origin_advances(repo, {"factory/worker.py": "# the code this worker runs from, merged\n"})
+    restart = Exec(home)
+    clock = Clock(on_sleep=_halt_at(120.0))          # a missing restart must not outlast the test
+    launch = Launcher(board, clock, sha=merged, seconds=60.0)
+    with pytest.raises(Restarted):
+        worker.run(repo, home, _args(budget=5.0, plan=["alpha"], poll=15.0, until_idle=False),
+                   launch=launch, clock=clock.time, sleep=clock.sleep, execv=restart,
+                   package_dir=package)
+    out = capsys.readouterr().out
+    assert out.count("restarting on the updated factory code") == 1
+    assert _sha(repo) == merged                        # the update happened first
+    assert "pyproject.toml or uv.lock changed" not in out
+    (path, args, worker_json), = restart.calls
+    assert path                                        # an executable to become
+    assert "start" in args                             # the same command line it was started with
+    assert args[args.index("start"):] == ["start", "--budget", "5", "--plan", "alpha", "--poll", "15"]
+    assert worker_json and worker_json["pid"] == os.getpid()   # the pid and worker.json carry over
+
+    # A dependency change is not code: the reminder is logged once and the worker carries on.
+    h2 = tmp_path / "deps-board"
+    h2.mkdir()
+    monkeypatch.setenv("FACTORY_HOME", str(h2))
+    db2 = _load(repo, h2)
+    deps = _origin_advances(repo, {"pyproject.toml": "# a dependency pin moved on the trunk\n"})
+    restart_again = Exec(h2)
+    clock_again = Clock()
+    launch_again = Launcher(db2, clock_again, sha=deps, seconds=25.0)
+    assert worker.run(repo, h2, _args(budget=50.0, plan=["alpha"], poll=15.0),
+                      launch=launch_again, clock=clock_again.time, sleep=clock_again.sleep,
+                      execv=restart_again, package_dir=package) == 0
+    out_again = capsys.readouterr().out
+    assert out_again.count("pyproject.toml or uv.lock changed: "
+                           "reinstall the factory if its dependencies changed") == 1
+    assert restart_again.calls == []                   # no restart for dependencies
+    assert "restarting" not in out_again
+    assert _sha(repo) == deps
+    assert launch_again.started == ["a-t01"]          # it keeps working
+    assert open_db(h2).task("a-t01")["status"] == "pr_open"
+
+
+def test_a_detached_checkout_needs_base(repo, home, board, capsys, monkeypatch, tmp_path):
+    """The worker's trunk is `--base`, else the branch checked out. A detached HEAD has no branch,
+    so `factory start` refuses before it starts anything; `--base` names the trunk and the worker
+    runs the backlog on it."""
+    _plans(repo, alpha=_task("a-t01"))
+    sha = _sha(repo)
+    board.sync(contracts.load_all(repo))
+    board.update("a-t01", status="abandoned", note="held")    # nothing for the worker to start
+    git(repo, "checkout", "-q", "--detach")
+
+    capsys.readouterr()
+    assert main(["start", "--budget", "5", "--until-idle"]) == 1
+    assert "the checkout has no branch checked out: check out the trunk or pass --base" in _said(capsys)
+    assert open_db(home).runs("a-t01") == []           # nothing was started
+    assert not (home / "worker.json").exists()
+
+    # --base names the trunk: the worker runs the backlog on it, from the detached checkout.
+    h2 = tmp_path / "base-board"
+    h2.mkdir()
+    monkeypatch.setenv("FACTORY_HOME", str(h2))
+    db2 = _load(repo, h2)
+    clock = Clock()
+    launch = Launcher(db2, clock, sha=sha, seconds=5.0)
+    assert worker.run(repo, h2, _args(budget=50.0, base="main"), launch=launch,
+                      clock=clock.time, sleep=clock.sleep) == 0
+    assert launch.started == ["a-t01"]
+    assert open_db(h2).task("a-t01")["status"] == "pr_open"
 
 
 # --------------------------------------------------------------- the CLI surface
