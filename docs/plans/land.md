@@ -639,12 +639,11 @@ By hand, after [Turning it on here](#turning-it-on-here):
 ## Cross-Workstream Coordination
 
 - **Depends on:** none. `land-t01` can run once this plan is merged and synced.
-- **Required by:** [release-review](release-review.md): its releaser reviews the promotion PR that `factory promote` writes, and its status is one `trunk_state` ignores.
+- **Required by:** none.
 - **Related:**
   - [devbox](devbox.md): its worker starts `changes_requested` tasks, so it picks up the lander's holds. Its checkout updater (devbox-t04) fast-forwards the trunk, which is `trunk:` once land-t01 has merged. Running a land pass on each worker poll is deferred (Notes).
   - [security-review](security-review.md): its `guarded_paths` gate covers the same steering files that land-t02 makes human-only. When it lands, the two lists should become one (Notes).
   - [pr-review-rework](pr-review-rework.md) (done): land-t05 reuses its `changes_requested` rework path and leaves how human reviews are counted unchanged.
-  - [land-fix](land-fix.md): has factory land start its reworks itself, with a quick `fix` flow, and replay PRs that are behind the trunk, which these Notes deferred ("Starting reworks from `factory land`").
 - **Overlaps, with no ordering:** `devbox-t01`, `devbox-t02`, `steer-t01` and `security-review-t06` change `factory/cli.py`; `devbox-t01` and `security-review-t02` change `factory/config.py`; `steer-t01` and `devbox-t02` change `factory/db.py`; flow-tuning and security-review tasks change `factory/agents.py` and `factory/pipeline.py`. The factory's conflict resolution handles these, as it did for earlier plans.
 
 ## Notes / Out of Scope
