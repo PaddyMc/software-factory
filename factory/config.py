@@ -91,6 +91,7 @@ class Config:
     models: dict[str, str] = field(default_factory=dict)      # role -> `provider:model`, over the prompt's own
     max_steps: dict[str, int] = field(default_factory=dict)   # role -> model calls allowed per agent run
     flow: str = "default"                                     # the flow `factory run` uses; a key of `flows`
+    plan_flows: dict[str, str] = field(default_factory=dict)  # plan name -> flow; `flow` is the fallback
     flows: dict[str, Flow] = field(default_factory=_default_flows)   # name -> flow; default and strict are built in
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     trunk: str | None = None                   # branch factory PRs build on and target; else the checkout's branch
@@ -99,6 +100,13 @@ class Config:
     def dependency_dirs(self, home: Path | None = None) -> tuple[Path, ...]:
         home = home or Path.home()
         return tuple(home / p[2:] if p.startswith("~/") else Path(p) for p in self.dependency_sources)
+
+    def flow_for(self, plan: str, override: str | None = None) -> Flow:
+        """The command-line override, else the plan's flow, else the configured fallback."""
+        name = override if override is not None else self.plan_flows.get(plan, self.flow)
+        if name not in self.flows:
+            raise ConfigError(f"unknown flow {name} (flows: {', '.join(sorted(self.flows))})")
+        return self.flows[name]
 
     def home_dir(self) -> Path:
         if os.environ.get("FACTORY_HOME"):
@@ -162,6 +170,12 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
                 raise ConfigError("max_steps values must be positive integers")
             v = {k: int(x) for k, x in v.items()}
         kw[key] = v
+    if "plan_flows" in d:
+        plan_flows = d["plan_flows"]
+        if not isinstance(plan_flows, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                       for k, v in plan_flows.items()):
+            raise ConfigError("plan_flows must map plan names to flow names")
+        kw["plan_flows"] = dict(plan_flows)
     if d.get("land") is not None:
         land = d["land"]
         if not isinstance(land, dict):
@@ -191,6 +205,10 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
     kw["flow"] = str(d.get("flow") or "default")
     if kw["flow"] not in kw["flows"]:
         raise ConfigError(f"flow: unknown flow {kw['flow']} (flows: {', '.join(sorted(kw['flows']))})")
+    for plan, name in kw.get("plan_flows", {}).items():
+        if name not in kw["flows"]:
+            raise ConfigError(f"plan_flows.{plan}: unknown flow {name} "
+                              f"(flows: {', '.join(sorted(kw['flows']))})")
     if d.get("e2e") is not None:
         e = d["e2e"]
         if not isinstance(e, dict) or not e.get("dir"):
