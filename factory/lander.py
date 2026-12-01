@@ -45,9 +45,9 @@ def message(url: str, title: str, body: str = "", trunk: str = "", head: str = "
     """Build the lander's brief solely from the PR and review evidence supplied by the caller."""
     return "\n\n".join([
         f"PR: {url} | {title}",
-        body.strip() if body and body.strip() else "(none)",
         _section("Trunk", trunk),
         _section("Head", head),
+        body.strip() if body and body.strip() else "(none)",
         _section("Gates at this head", gates),
         _section("CI checks at this head", _numbered(checks)),
         _section("Build reviewer's last report", review_report),

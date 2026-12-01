@@ -186,6 +186,22 @@ FAKE_GH = textwrap.dedent(f"""\
                 save(); print(json.dumps(items[i:i + 2]))
             if not items:
                 save(); print("[]")
+        if len(parts) == 6 and parts[3] == "commits" and parts[5] in ("check-runs", "status"):
+            # a commit's checks, as a test sets them on the state file: the check runs
+            # /commits/SHA/check-runs lists and the statuses /commits/SHA/status lists
+            commit = s.get("commits", {}).get(parts[4], {})
+            if parts[5] == "check-runs":
+                runs = commit.get("check_runs", [])
+                save()
+                print(json.dumps({"total_count": len(runs), "check_runs": runs}))
+                sys.exit(0)
+            statuses = commit.get("statuses", [])
+            states = [st.get("state") for st in statuses]
+            overall = ("failure" if "failure" in states or "error" in states else
+                       "success" if states and set(states) == {"success"} else "pending")
+            save()
+            print(json.dumps({"state": overall, "statuses": statuses, "total_count": len(statuses)}))
+            sys.exit(0)
         if len(parts) == 6 and parts[3] == "collaborators" and parts[5] == "permission":
             save(); print(json.dumps({{"permission": s.get("permissions", {{}}).get(parts[4], "write")}})); sys.exit(0)
         pr = next((p for p in s["prs"].values() if p["url"].endswith("/" + parts[4])), None) if len(parts) >= 5 else None
@@ -230,6 +246,13 @@ FAKE_GH = textwrap.dedent(f"""\
 def _render_locked_fake_gh() -> str:
     expression = _LOCKED_FAKE_GH.split("FAKE_GH = ", 1)[1].strip()
     replacements = [
+        ('commit = s.get("commits", {}).get(parts[4], {})',
+         'commit = s.get("commits", {{}}).get(parts[4], {{}})'),
+        ('print(json.dumps({"total_count": len(runs), "check_runs": runs}))',
+         'print(json.dumps({{"total_count": len(runs), "check_runs": runs}}))'),
+        ('set(states) == {"success"}', 'set(states) == {{"success"}}'),
+        ('print(json.dumps({"state": overall, "statuses": statuses, "total_count": len(statuses)}))',
+         'print(json.dumps({{"state": overall, "statuses": statuses, "total_count": len(statuses)}}))'),
         ('{"body": fields["body"], "user": {"login": pr.get("author", "you")}}',
          '{{"body": fields["body"], "user": {{"login": pr.get("author", "you")}}}}'),
         ('print(json.dumps({"message": "Pull Request is not mergeable"}))',
@@ -251,6 +274,11 @@ def _render_locked_fake_gh() -> str:
 
 
 FAKE_GH = _render_locked_fake_gh()
+# Like the real CLI, infer the current repository when a compact state file omits `origin`.
+FAKE_GH = FAKE_GH.replace(
+    'origin = s.get("origin")',
+    'origin = s.get("origin") or __import__("subprocess").check_output('
+    '["git", "remote", "get-url", "origin"], text=True).strip()')
 
 
 @pytest.fixture

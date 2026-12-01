@@ -475,7 +475,7 @@ def _adopt(db, root: Path, remote: str = "origin") -> None:
         while trunk.startswith("factory/") and (up := prs.get(trunk.removeprefix("factory/"))) and hops < 20:
             trunk, hops = up["baseRefName"], hops + 1       # a stack ends on the trunk
         addressed = {}
-        snap = reviews.fetch(root, pr["url"])
+        snap = reviews.fetch(root, pr["url"], paginate_single=True)
         if snap is not None:
             addressed["reviews_addressed"] = max((r.get("id") or 0 for r in snap.reviews), default=0)
         db.update(row["id"], status="pr_open", branch=branch, pr_url=pr["url"], base_ref=base, base_sha=base_sha,
@@ -571,7 +571,7 @@ def _refresh(db) -> None:
                         print(f"{row['id']}: someone pushed to its PR; its reviews are theirs now", file=sys.stderr)
                         status_now = "pr_open"
                 else:
-                    snap = reviews.fetch(repo_root(), row["pr_url"])
+                    snap = reviews.fetch(repo_root(), row["pr_url"], paginate_single=True)
                     reqs = reviews.requests(snap, row["reviews_addressed"]) if snap else None
                     if row["land_hold"] is not None and status_now != "changes_requested":
                         db.update(row["id"], status="changes_requested")
@@ -732,6 +732,13 @@ def cmd_land(a) -> int:
     if not (home / "factory.db").is_file():
         print("no open factory PRs")
         return 0
+
+    state = land.trunk_state(root, cfg)
+    summary = {"green": "green",
+               "red": f"red ({', '.join(state.failed)} failed)",
+               "running": f"checks running ({state.pending} of {state.total} pending)",
+               "none": "no checks yet"}[state.state]
+    print(f"trunk {cfg.trunk} at {state.sha[:12]}: {summary}")
     db = open_db(home, readonly=True)
     printed = 0
     try:
