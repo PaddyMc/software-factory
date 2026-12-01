@@ -814,6 +814,22 @@ def test_trunk_state_reads_the_checks_on_the_trunk_head(checked_land, fake_gh):
         f"repos/{{owner}}/{{repo}}/commits/{head}/status"}
 
 
+@pytest.mark.parametrize("other_app", [10, 20])
+def test_same_named_checks_in_separate_suites_count_independently(checked_land, fake_gh, other_app):
+    head = _tip(checked_land, "main")
+    passed = {**_check("tests"), "app": {"id": 10}, "check_suite": {"id": 101}}
+    old_attempt = {**passed, "conclusion": "failure"}
+    other = {**_check("tests", conclusion="failure"), "app": {"id": other_app}, "check_suite": {"id": 202}}
+    _set_commit_checks(fake_gh, head, runs=[passed, other, old_attempt])
+    state = land.trunk_state(checked_land, C.load(checked_land))
+    assert (state.state, state.total, state.failed) == ("red", 2, ("tests",))
+
+    other.update(status="in_progress", conclusion=None)
+    _set_commit_checks(fake_gh, head, runs=[passed, other, old_attempt])
+    state = land.trunk_state(checked_land, C.load(checked_land))
+    assert (state.state, state.total, state.pending) == ("running", 2, 1)
+
+
 def test_land_reviews_and_merges_nothing_while_the_trunk_is_not_green(
         checked_land, home, fake_gh, monkeypatch, capsys):
     head, url = _live_pr(checked_land, home, fake_gh, "demo-t01")

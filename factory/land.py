@@ -355,23 +355,25 @@ def trunk_state(root: Path, cfg: C.Config) -> TrunkState:
     runs = _api_json(root, ["api", "--paginate", f"{base}/check-runs"]).get("check_runs") or []
     statuses = _api_json(root, ["api", "--paginate", f"{base}/status"]).get("statuses") or []
 
-    # Both endpoints put the newest run of a check first. Keep that one, not an older red run.
+    # Keep the latest attempt within each suite. Independent suites can reuse a job name.
     latest_runs = {}
     for run in runs:
-        latest_runs.setdefault(run.get("name"), run)
+        app_id = (run.get("app") or {}).get("id")
+        suite_id = (run.get("check_suite") or {}).get("id")
+        latest_runs.setdefault((app_id, suite_id, run.get("name")), run)
     latest_statuses = {}
     for status in statuses:
         latest_statuses.setdefault(status.get("context"), status)
 
     failed: list[str] = []
     pending = 0
-    for name, run in latest_runs.items():
+    for run in latest_runs.values():
         status = str(run.get("status") or "").lower()
         conclusion = str(run.get("conclusion") or "").lower()
         if status != "completed":
             pending += 1
         elif conclusion not in ("success", "neutral", "skipped"):
-            failed.append(str(name))
+            failed.append(str(run.get("name")))
     for name, status in latest_statuses.items():
         state = str(status.get("state") or "").lower()
         if state in ("failure", "error"):
