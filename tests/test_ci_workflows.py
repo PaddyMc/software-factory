@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import re
+import subprocess
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -150,7 +151,7 @@ def _also_when_failed(step: dict) -> None:
         f"the step {step.get('name')!r} needs `if: always()` to run after a failed bench step"
 
 
-def test_the_live_smoke_runs_by_hand_on_the_pinned_models():
+def test_the_live_smoke_runs_by_hand_on_the_pinned_models(tmp_path):
     doc = _live_smoke()
 
     # a workflow named `live smoke`, started only by hand
@@ -179,9 +180,14 @@ def test_the_live_smoke_runs_by_hand_on_the_pinned_models():
     assert any(str(step.get("uses", "")).startswith("astral-sh/setup-uv@") for step in job["steps"])
 
     # a throwaway FACTORY_HOME under runner.temp, never inside the workspace
-    home = (job.get("env") or {}).get("FACTORY_HOME")
-    assert home and "runner.temp" in str(home), \
-        "the job's env must set FACTORY_HOME to a directory under runner.temp"
+    assert "runner.temp" not in str(job.get("env", {}))  # runner is only available after job setup
+    before_bench = job["steps"][:job["steps"].index(_bench_step(job))]
+    setup, = [s["run"] for s in before_bench if "FACTORY_HOME=" in s.get("run", "")]
+    env_file = tmp_path / "job env"
+    runner_temp = tmp_path / "runner temp"
+    subprocess.run(["bash", "-eu", "-c", setup], check=True,
+                   env={"GITHUB_ENV": str(env_file), "RUNNER_TEMP": str(runner_temp)})
+    assert env_file.read_text().splitlines() == [f"FACTORY_HOME={runner_temp}/factory-live-smoke"]
 
     # the bench step runs the repository's pinned models on the shipped cases
     script = _script(_bench_step(job))
@@ -249,7 +255,6 @@ def test_the_live_smoke_keeps_its_inputs_and_secret_out_of_scripts():
     _also_when_failed(upload)
     with_ = upload.get("with") or {}
     assert with_.get("name") == "live-smoke-bench"
-    home = str((job.get("env") or {}).get("FACTORY_HOME", "")).replace(" ", "").rstrip("/")
     path = str(with_.get("path", "")).replace(" ", "").rstrip("/")
-    assert path in {f"{home}/bench", "${{env.FACTORY_HOME}}/bench"}, \
+    assert path == "${{env.FACTORY_HOME}}/bench", \
         f"the artifact must be FACTORY_HOME's bench directory: {path}"
