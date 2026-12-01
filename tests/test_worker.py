@@ -228,6 +228,7 @@ class Child:
     def __init__(self, db, clock, task_id, args, sha, seconds=10.0, outcome="pr", cost=None,
                  stderr=""):
         self.db, self.clock, self.task_id, self.args = db, clock, task_id, args
+        self.sha = sha
         self.launched_at, self.ends_at = clock.t, clock.t + seconds
         self.outcome, self.cost = outcome, cost
         self.terminated = False
@@ -376,7 +377,9 @@ def test_start_runs_ready_tasks_across_plans_up_to_parallel(repo, home, board, c
     home2.mkdir()
     monkeypatch.setenv("FACTORY_HOME", str(home2))
     db2 = _load(repo, home2)
+    clock2 = Clock()
     clock2, launch2 = Clock(), Launcher(db2, clock2, sha=_sha(repo))
+    clock2 = launch2.clock
     capsys.readouterr()
     assert worker.run(repo, home2, _args(budget=100.0, parallel=2, plan=["beta"]),
                       launch=launch2, clock=clock2.time, sleep=clock2.sleep) == 0
@@ -457,7 +460,9 @@ def test_dependents_start_once_their_dependency_has_a_pr(repo, home, board, caps
     monkeypatch.setenv("FACTORY_HOME", str(home2))
     db2 = _load(repo, home2)
     db2.update("a-t01", status="failed", note="the build failed")
+    clock2 = Clock()
     clock2, launch2 = Clock(), Launcher(db2, clock2, sha=_sha(repo))
+    clock2 = launch2.clock
     capsys.readouterr()
     assert worker.run(repo, home2, _args(budget=50.0), launch=launch2,
                       clock=clock2.time, sleep=clock2.sleep) == 0
@@ -546,6 +551,7 @@ def test_until_idle_exits_once_nothing_runs_or_can_start(repo, home, board, fake
     board.sync(contracts.load_all(repo))
     board.update("a-t01", status="pr_open", pr_url="https://github.test/pr/1",
                  candidate_sha=_sha(repo), base_ref="main")
+    fake_gh.write_text(json.dumps({"prs": {}, "calls": []}))
     state = json.loads(fake_gh.read_text())
     state["prs"]["factory/a-t01"] = {"url": "https://github.test/pr/1", "state": "OPEN",
                                     "base": "main", "title": "a-t01", "body": ""}
@@ -682,6 +688,7 @@ def test_each_poll_loads_the_contracts_and_refreshes(repo, home, board, fake_gh,
     board.sync(contracts.load_all(repo))
     board.update("a-t01", status="pr_open", pr_url="https://github.test/pr/1",
                  candidate_sha=_sha(repo), base_ref="main")
+    fake_gh.write_text(json.dumps({"prs": {}, "calls": []}))
     state = json.loads(fake_gh.read_text())
     state["prs"]["factory/a-t01"] = {"url": "https://github.test/pr/1", "state": "OPEN",
                                     "base": "main", "title": "a-t01", "body": ""}
@@ -725,7 +732,9 @@ def test_the_worker_warns_about_models_without_a_price(repo, home, board, capsys
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps({"m/one": {"prompt": 1e-6, "completion": 2e-6}}))
     db2 = _load(repo, home2)
+    clock2 = Clock()
     clock2, launch2 = Clock(), Launcher(db2, clock2, sha=_sha(repo), seconds=5.0)
+    clock2 = launch2.clock
     capsys.readouterr()
     assert worker.run(repo, home2, _args(budget=50.0), launch=launch2,
                       clock=clock2.time, sleep=clock2.sleep) == 0
