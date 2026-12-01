@@ -398,7 +398,9 @@ A lander `HOLD` comments on the PR and marks it `changes_requested`; `factory ru
 
 `factory land` makes one pass by default. `factory land --watch` repeats passes every `--poll` seconds (default **120**), logging new waits and landings until Ctrl-C or SIGTERM. `--dry-run` reports what a pass would do from the board as it stands, without refreshing it, running agents or merging. A board-local pid lock permits only **one `factory land` process per board**, one-shot or watching; a dry run takes no lock.
 
-`factory promote` opens or updates one promotion PR whose head is the trunk and whose base is the release branch. Its body lists, by plan, the tasks the release branch lacks, followed by other trunk commits. A full-board land pass that merges something runs it automatically; it can also be run by itself. Release-only commits produce a warning, printed and put at the top of the PR's body, rather than an unattended non-fast-forward; the PR itself is the same ordinary one. The factory never merges this PR: after the checks and live smoke pass at its head, a human merges it with a merge commit.
+Every `factory land` pass that merges a task runs `factory promote`, including a pass restricted by `--plan`. You can also run `factory promote` by hand. The plan filter selects which tasks to land. The promotion PR covers every commit on the trunk that the release branch lacks, listing landed tasks by plan followed by other commits.
+
+If the release branch has a non-merge commit missing from the trunk, promotion prints a warning. When there are trunk commits to promote, the factory opens or updates the ordinary trunk-to-release PR and puts the warning at the top of its body. With nothing to promote, the command reports that the release branch has everything on the trunk. After the checks and live smoke pass at the PR head, a human merges the promotion with a merge commit.
 
 ### What gives confidence in the trunk
 
