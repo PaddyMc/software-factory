@@ -103,8 +103,7 @@ gh api --method PUT repos/{owner}/{repo}/branches/main/protection --input - <<'J
   "required_status_checks": {
     "strict": true,
     "contexts": [
-      "lint",
-      "tests",
+      "tests (incl. end-to-end pipeline with a scripted model)",
       "package",
       "end-to-end: a plan to the release branch through dev",
       "live smoke"
@@ -130,8 +129,7 @@ gh api --method PUT repos/{owner}/{repo}/branches/dev/protection --input - <<'JS
   "required_status_checks": {
     "strict": true,
     "contexts": [
-      "lint",
-      "tests",
+      "tests (incl. end-to-end pipeline with a scripted model)",
       "package",
       "end-to-end: a plan to the release branch through dev"
     ]
