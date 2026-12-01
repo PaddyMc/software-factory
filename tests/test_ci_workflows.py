@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import re
+import subprocess
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -130,6 +131,15 @@ def _bench_step(job: dict) -> dict:
     steps = [step for step in job["steps"] if "factory bench run" in step.get("run", "")]
     assert len(steps) == 1, f"expected one `factory bench run` step: {_runs(job)}"
     return steps[0]
+
+
+def test_live_bench_can_commit_without_runner_git_config(tmp_path):
+    bench_env = _bench_step(_smoke_job(_live_smoke()))["env"]
+    env = {"HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    env.update({k: v for k, v in bench_env.items() if k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))})
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, env=env, check=True)
+    subprocess.run(["git", "-c", "user.useConfigOnly=true", "commit", "--allow-empty", "-qm", "bench build"],
+                   cwd=tmp_path, env=env, check=True)
 
 
 def _input_env(step: dict, job: dict, name: str) -> str:

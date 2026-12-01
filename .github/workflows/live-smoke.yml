@@ -33,6 +33,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Run the live bench
         env:
+          GIT_AUTHOR_NAME: Factory Bench
+          GIT_AUTHOR_EMAIL: bench@factory.invalid
+          GIT_COMMITTER_NAME: Factory Bench
+          GIT_COMMITTER_EMAIL: bench@factory.invalid
           BENCH_CASES: ${{ inputs.cases }}
           BENCH_MAX_COST: ${{ inputs.max_cost }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
