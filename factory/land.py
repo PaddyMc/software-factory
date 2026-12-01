@@ -396,7 +396,7 @@ def trunk_state(root: Path, cfg: C.Config) -> TrunkState:
 _last_trunk_states: dict[tuple[str, str], TrunkState] = {}
 
 
-def _green_trunk(root: Path, cfg: C.Config, log: Callable[[str], None]) -> bool:
+def _green_trunk_head(root: Path, cfg: C.Config, log: Callable[[str], None]) -> str | None:
     state = trunk_state(root, cfg)
     trunk = cfg.trunk or "main"
     key = (str(root.resolve()), trunk)
@@ -411,7 +411,7 @@ def _green_trunk(root: Path, cfg: C.Config, log: Callable[[str], None]) -> bool:
             log(f"{trunk} has no checks at {state.sha} yet: factory land waits "
                 f"(CI must run on pushes to {trunk})")
     _last_trunk_states[key] = state
-    return state.state == "green"
+    return state.sha if state.state == "green" else None
 
 
 def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple], *,
@@ -424,7 +424,8 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
     """
     result = PassResult()
     reasons = reasons if reasons is not None else {}
-    if not _green_trunk(root, cfg, log):
+    trunk_head = _green_trunk_head(root, cfg, log)
+    if trunk_head is None:
         return result
     for task, row, pr in entries:
         head = row["candidate_sha"]
@@ -489,6 +490,12 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
             _reason(reasons, task.id, "human", f"targets {pr.get('baseRefName')}, not {cfg.trunk}", log)
             continue
 
+        current = _green_trunk_head(root, cfg, log)
+        if current is None:
+            return result
+        if current != trunk_head:
+            log(f"{cfg.trunk} moved from {trunk_head[:12]} to {current[:12]}, deferring to the next pass")
+            return result
         log(f"{task.id}: merging {head[:12]} with {cfg.land.method}")
         response = _merge(root, row["pr_url"], cfg.land.method, head)
         if response.returncode != 0:
@@ -504,6 +511,7 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
         result.merged.append(task.id)
         log(f"{task.id}: landed on {cfg.trunk}; refreshing and restacking")
         refresh()
-        if not _green_trunk(root, cfg, log):
+        trunk_head = _green_trunk_head(root, cfg, log)
+        if trunk_head is None:
             return result
     return result
