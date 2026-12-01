@@ -30,7 +30,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | 23. [Land factory PRs on a dev branch](docs/architecture.md#landing-on-the-trunk). Done: `factory land` lands ready PRs while the trunk is green; a stack no longer waits for one merge and one refresh at a time, and a human merges the promotion PR into `main` | — | — |
 | 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
-| 26 | Nothing reviews a promotion as a whole: each task is reviewed alone, and `dev` goes into `main` on a list of tasks. Planned: [release-review](docs/plans/release-review.md) | medium | 23 (shipped) |
+| 26 | The promotion PR opens after the first landing, and nothing reviews a promotion as a whole. Planned: [release-review](docs/plans/release-review.md) | medium | 23 (shipped) |
 
 ## 1. Act on human PR review comments
 
@@ -336,4 +336,4 @@ A real PR-description task took 17.1 minutes under `default` and 46.5 under `str
 
 ## 26. Review the release
 
-`factory land` lands each factory PR on `dev` after its own review, and `factory promote` keeps one `dev` → `main` PR that lists them. Nothing reads the release as a whole: two tasks can disagree, or the docs can fall behind the code, and only the person merging can notice. The [release-review plan](docs/plans/release-review.md) adds a read-only *releaser*. It runs when you run `factory promote`, once per `dev` commit. It reads the whole diff from `main` to `dev`, and its release notes and findings open the promotion PR. Its verdict becomes a `release review` check that `main`'s branch protection can require, and that `factory land` ignores, so a HOLD never pauses landing. You still merge the promotion PR.
+`factory land` lands each factory PR on `dev` after its own review, and today it opens the `dev` → `main` promotion PR after the first landing, so `main` is always one merge from half a workstream. Nothing reads the release as a whole: two tasks can disagree, or the docs can fall behind the code, and only the person merging can notice. The [release-review plan](docs/plans/release-review.md) changes both. Land promotes once a whole plan has landed. A read-only *releaser* then reads the whole diff from `main` to `dev`, once per `dev` commit, and its release notes and findings open the promotion PR. Its verdict becomes a `release review` check that `main`'s branch protection can require, and that `factory land` ignores, so a HOLD never pauses landing. You still merge the promotion PR.
