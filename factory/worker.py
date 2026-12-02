@@ -334,8 +334,9 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
         return 1
 
     home.mkdir(parents=True, exist_ok=True)
+    # execv keeps the pid and worker.json, so the restarted image is not a second worker.
     current = live_worker(home)
-    if current is not None:
+    if current is not None and int(current["pid"]) != os.getpid():
         print(f"a worker is already running on this board (pid {current['pid']}); factory stop worker stops it",
               file=sys.stderr)
         return 1
@@ -368,7 +369,12 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
         checkout.poll(fetch=False)       # nothing may have made the checkout unsafe while it drained
         if checkout.pending is None:
             return False
-        changed = checkout.merge()
+        try:
+            changed = checkout.merge()
+        except PipelineError as e:
+            error = " ".join(str(e).splitlines())
+            checkout._not_updating(f"merge failed ({error})")
+            return False
         _load_board()
         if "pyproject.toml" in changed or "uv.lock" in changed:
             scheduler.say("pyproject.toml or uv.lock changed: reinstall the factory if its dependencies changed")

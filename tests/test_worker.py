@@ -1123,6 +1123,31 @@ def test_a_checkout_it_cannot_fast_forward_is_left_alone_and_reported(repo, home
     assert _sha(repo) == local
 
 
+def test_a_merge_refusal_is_reported_and_the_worker_keeps_working(repo, home, board, capsys):
+    """An untracked file can pass the tracked-files check yet make git refuse the fast-forward.
+    The worker reports that once, leaves both the checkout and the file alone, and keeps working."""
+    _plans(repo, alpha=_task("a-t01"))
+    board.sync(contracts.load_all(repo))
+    old = _sha(repo)
+    (repo / "collision.txt").write_text("local, untracked work\n")
+    ahead = _origin_advances(repo, {"collision.txt": "the same path lands on the trunk\n"})
+    capsys.readouterr()
+
+    clock = Clock()
+    launch = Launcher(board, clock, sha=old, seconds=45.0)
+    assert worker.run(repo, home, _args(budget=50.0, poll=15.0), launch=launch,
+                      clock=clock.time, sleep=clock.sleep) == 0
+    out = capsys.readouterr().out
+    reasons = _not_updating(out)
+    assert len(reasons) == 1
+    assert reasons[0].startswith("not updating main: merge failed (git merge --ff-only origin/main:")
+    assert _sha(repo) == old and _origin_tip(repo) == ahead
+    assert (repo / "collision.txt").read_text() == "local, untracked work\n"
+    assert launch.started == ["a-t01"]
+    assert open_db(home).task("a-t01")["status"] == "pr_open"
+    assert not (home / "worker.json").exists()
+
+
 def test_new_factory_code_restarts_the_worker(repo, home, board, capsys, monkeypatch, tmp_path):
     """An update that changed the factory package the worker runs from restarts it: `restarting on
     the updated factory code`, then the same command line replaces the process — so the pid and
@@ -1157,6 +1182,21 @@ def test_new_factory_code_restarts_the_worker(repo, home, board, capsys, monkeyp
     assert "start" in args                             # the same command line it was started with
     assert args[args.index("start"):] == ["start", "--budget", "5", "--plan", "alpha", "--poll", "15"]
     assert worker_json and worker_json["pid"] == os.getpid()   # the pid and worker.json carry over
+
+    # The image that replaces it sees its own live pid in worker.json. That is the same worker,
+    # not another one holding the board's lock: it rewrites the file and runs the loaded backlog.
+    (home / "worker.json").write_text(json.dumps(worker_json))
+    restarted_db = open_db(home)
+    restarted_clock = Clock()
+    restarted_launch = Launcher(restarted_db, restarted_clock, sha=merged, seconds=5.0)
+    assert worker.run(repo, home, _args(budget=5.0, plan=["alpha"], poll=15.0),
+                      launch=restarted_launch, clock=restarted_clock.time, sleep=restarted_clock.sleep,
+                      execv=restart, package_dir=package) == 0
+    restarted_out = capsys.readouterr().out
+    assert "already running" not in restarted_out
+    assert restarted_launch.started == ["a-t01"]
+    assert open_db(home).task("a-t01")["status"] == "pr_open"
+    assert len(restart.calls) == 1                 # the up-to-date image does not restart again
 
     # A dependency change is not code: the reminder is logged once and the worker carries on.
     h2 = tmp_path / "deps-board"
