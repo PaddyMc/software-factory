@@ -30,7 +30,6 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | 23. [Land factory PRs on a dev branch](docs/architecture.md#landing-on-the-trunk). Done: `factory land` lands ready PRs while the trunk is green; a stack no longer waits for one merge and one refresh at a time, and a human merges the promotion PR into `main` | — | — |
 | 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
-| 26 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
 
 ## 1. Act on human PR review comments
 
@@ -333,14 +332,3 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 ## 25. Measure live agent-loop performance
 
 A real PR-description task took 17.1 minutes under `default` and 46.5 under `strict` on one replay. Their builders took about the same time. The [agent-loop performance plan](docs/plans/agent-loop-perf.md) runs both flows with their configured role models on three historical workloads. Maintainers can compare two revisions on demand or from a timer. The verdict checks held-out correctness first, then repeated changes in task time. Role-level timings and spend explain the result. This uses the shipped bench and strict flow. No current plan depends on it.
-
-## 26. Agents lose the output `run` cuts
-
-**Gap.** An agent's `run` returns the last 200 lines of a command's output and says nothing about the rest. Each call gets an empty `/tmp`, so the agent can't save the output and read it later; it runs the command again. The first test failure or compiler error, printed near the top, is what the tail drops. `git_diff` cuts at 60,000 characters just as silently, and an agent can ask for any command timeout, longer than the gates get.
-
-On this repository's board (2026-11-30), 87 of 3,364 `run` calls were cut: 37 diffs and logs, 20 file dumps, 17 pytest runs. Agents reran a failing test to see its start, or paged one diff in three runs.
-
-**Plan.** [docs/plans/run-output.md](docs/plans/run-output.md) (planned 2026-12-01, task `run-output-t01`, ready now; `web-tools-t01` waits for it):
-- A cut result keeps the first 50 and last 150 lines, at most 20,000 characters, with one marker line saying what was left out.
-- The whole output is saved beside the run's transcript, where the agent can grep it or read a range; `git_diff` gets the same marker and saved file.
-- An agent's `run` timeout is clamped at 1,800 seconds, the gates' limit.
