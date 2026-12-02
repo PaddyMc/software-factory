@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import signal
@@ -16,7 +17,7 @@ from .config import Config
 from .db import ACTIVE, DB, now, open_db, pid_alive
 from .pipeline import Stopped
 
-STARTABLE = ("queued", "conflict", "ci_failed", "changes_requested")
+STARTABLE = ("queued", "conflict", "ci_failed", "changes_requested", "failed")
 WORKER_FILE = "worker.json"
 
 
@@ -156,35 +157,47 @@ def _running_elsewhere(row, running: dict) -> bool:
             and row["pid"] is not None and pid_alive(row["pid"]))
 
 
+def _ran_today(db: DB, row) -> bool:
+    """Any run of this task started since 00:00 UTC today, whoever started it."""
+    midnight = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    return db.conn.execute(
+        "SELECT 1 FROM runs WHERE task_id=? AND started_at>=? LIMIT 1",
+        (row["id"], midnight.isoformat(timespec="seconds")),
+    ).fetchone() is not None
+
+
 def _startable(db: DB, cfg: Config, row, refused: set[str], running: dict) -> bool:
     return (row["status"] in STARTABLE and row["id"] not in refused and row["id"] not in running
+            and (row["status"] != "failed" or not _ran_today(db, row))
             and not gates.manual_reason(db.contract(row["id"]), cfg)
             and not _running_elsewhere(row, running) and db.ready(row["id"]))
 
 
 def _waiting_detail(db: DB, rows: list, refused: set[str], running: dict, started: set[str]) -> tuple[str, bool]:
     """Why this poll is idle. The bool says a process outside this worker is still running."""
+    retries = sum(row["status"] == "failed" and _ran_today(db, row) for row in rows)
+    suffix = f"; {retries} failed task(s) retry after 00:00 UTC" if retries else ""
     for row in rows:
         if _running_elsewhere(row, running):
-            return f"{row['id']} is running elsewhere (pid {row['pid']})", True
+            return f"{row['id']} is running elsewhere (pid {row['pid']}){suffix}", True
 
     open_prs = [row for row in rows if row["status"] == "pr_open" and row["pr_url"]
                  and row["id"] not in started]
     if open_prs:
         row = open_prs[0]
         if len(open_prs) == 1:
-            return f"{row['id']}'s PR waits for a merge or a review: {row['pr_url']}", False
+            return f"{row['id']}'s PR waits for a merge or a review: {row['pr_url']}{suffix}", False
         detail = ", ".join(f"{r['id']} ({r['pr_url']})" for r in open_prs)
-        return f"PRs wait for a merge or a review: {detail}", False
+        return f"PRs wait for a merge or a review: {detail}{suffix}", False
 
     for row in rows:
         if row["status"] not in STARTABLE or row["id"] in refused or _running_elsewhere(row, running):
             continue
         unmet = db.deps(db.contract(row["id"]))[1]
         if unmet:
-            return f"{row['id']} waits for {', '.join(unmet)}", False
+            return f"{row['id']} waits for {', '.join(unmet)}{suffix}", False
 
-    return "selected plans have nothing left to run", False
+    return f"selected plans have nothing left to run{suffix}", False
 
 
 def _last_stderr(proc) -> str:
@@ -308,6 +321,9 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
                 running[row["id"]] = proc
                 started.add(row["id"])
                 scheduler.say(f"start  {row['id']}" + (f" (stacked on {', '.join(stacked)})" if stacked else ""))
+                if row["status"] == "failed":
+                    note = (row["note"] or "").splitlines()[0][:140] if row["note"] else ""
+                    scheduler.say(f"retry  {row['id']} (failed: {note})")
 
             rows = _tasks(db, plans)
             can_start = any(_startable(db, cfg, row, refused, running) for row in rows)

@@ -352,8 +352,12 @@ def _list(lines, i, end, ctx, depth):
             break
         text_col = len(m.group("indent")) + len(m.group("marker")) + 1
         content, nested, j = [m.group("text")], [], i + 1
-        while j < end and lines[j].strip() and len(lines[j]) - len(lines[j].lstrip()) >= text_col:
-            (nested if ITEM.match(lines[j]) else content).append(lines[j])
+        while j < end and lines[j].strip():
+            item = ITEM.match(lines[j])
+            indent = len(item.group("indent")) if item else len(lines[j]) - len(lines[j].lstrip())
+            if indent < text_col:
+                break
+            (nested if item else content).append(lines[j])
             j += 1
         content_html = _inline("\n".join(content), ctx)
         out.append(f"<li>{content_html}</li>")

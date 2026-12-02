@@ -441,7 +441,7 @@ def test_each_task_gets_its_plans_flow_and_a_max_cost_within_the_budget(repo, ho
 def test_dependents_start_once_their_dependency_has_a_pr(repo, home, board, capsys, monkeypatch,
                                                          tmp_path):
     """A dependent starts only once its dependency has an open PR, stacked on it; while the
-    dependency sits failed, the worker starts nothing and names the wait."""
+    dependency sits failed for the day, the worker starts nothing and names the wait."""
     _plans(repo, alpha=_task("a-t01") + _task("a-t02", deps=("a-t01",)))
     clock = Clock()
     launcher = Launcher(board, clock, sha=_sha(repo), seconds=10.0)
@@ -454,11 +454,15 @@ def test_dependents_start_once_their_dependency_has_a_pr(repo, home, board, caps
     assert "stacked on a-t01" in _events(out, "start", "a-t02")[0]
     assert open_db(home).task("a-t02")["stacked_on"] == "a-t01"
 
-    # The dependency failed: the dependent waits for it, and nothing at all starts.
+    # The dependency failed today: the dependent waits for it, its retry waits for tomorrow, and
+    # nothing at all starts.
     home2 = tmp_path / "waiting-board"
     home2.mkdir()
     monkeypatch.setenv("FACTORY_HOME", str(home2))
     db2 = _load(repo, home2)
+    rid = db2.start_run("a-t01", "build", 1, model="openrouter:z-ai/glm-5.3")   # it failed today
+    db2.claim("a-t01", os.getpid())
+    db2.finish_run(rid, "failed")
     db2.update("a-t01", status="failed", note="the build failed")
     clock2 = Clock()
     clock2, launch2 = Clock(), Launcher(db2, clock2, sha=_sha(repo))
@@ -467,8 +471,9 @@ def test_dependents_start_once_their_dependency_has_a_pr(repo, home, board, caps
     assert worker.run(repo, home2, _args(budget=50.0), launch=launch2,
                       clock=clock2.time, sleep=clock2.sleep) == 0
     lines = _waiting_lines(capsys.readouterr().out)
-    assert launch2.started == []                        # a failed task is not started (t03 retries it)
+    assert launch2.started == []                # a task that failed today isn't started again today
     assert len(lines) == 1 and "a-t02" in lines[0] and "a-t01" in lines[0]
+    assert lines[0].endswith("1 failed task(s) retry after 00:00 UTC")
 
 
 def test_open_prs_that_need_rework_are_started(repo, home, board, capsys):
@@ -524,13 +529,16 @@ def test_the_worker_starts_nothing_at_the_days_budget(repo, home, board, priced,
 
 
 def test_held_and_refused_tasks_are_not_started(repo, home, board, capsys):
-    """Abandoned tasks never start, manual ones can't be run by the factory and a failed task
-    waits for t03's retries. A child that ends with its task still queued isn't started again,
-    and the worker says why: the last line of the child's stderr."""
+    """Abandoned tasks never start, manual ones can't be run by the factory and a task that
+    failed today waits for tomorrow's retry. A child that ends with its task still queued isn't
+    started again, and the worker says why: the last line of the child's stderr."""
     _plans(repo, alpha=_task("a-t01", verification=('gh pr merge 1',)) + _task("a-t02")
            + _task("a-t03") + _task("a-t04"))
     board.sync(contracts.load_all(repo))
     board.update("a-t02", status="abandoned", note="held for good")
+    rid = board.start_run("a-t03", "build", 1, model="openrouter:z-ai/glm-5.3")   # it failed today
+    board.claim("a-t03", os.getpid())
+    board.finish_run(rid, "failed")
     board.update("a-t03", status="failed", note="the build failed")
     clock = Clock(on_sleep=_halt_at(35.0))
     launcher = Launcher(board, clock, sha=_sha(repo), seconds=5.0, outcome="queued",
@@ -542,6 +550,142 @@ def test_held_and_refused_tasks_are_not_started(repo, home, board, capsys):
     assert launcher.started == ["a-t04"]
     assert "no key for the flow: set KEY first" in out    # the last line of the child's stderr
     assert open_db(home).task("a-t04")["status"] == "queued"   # not started again by this worker
+
+
+def test_a_failed_task_is_retried_once_a_day(repo, home, board, capsys):
+    """A failed task none of whose runs started today is startable, so the worker starts it as a
+    `factory run TASK` child — a failed rework with an open PR as much as a plain failed build —
+    and logs `retry  TASK (failed: NOTE)`, NOTE the first line of the task's note clipped to 140
+    characters. Retries spend from the same daily budget as every other run: the child is capped
+    at the budget left and its cost counts toward the day's spend. Once the retries have run
+    today the tasks are not started again that day, not even by a fresh worker."""
+    _plans(repo, alpha=_task("a-t01") + _task("a-t02") + _task("a-t03"))
+    board.sync(contracts.load_all(repo))
+    sha = _sha(repo)
+    yesterday = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat(timespec="seconds")
+
+    def failed_yesterday(tid, note, **fields):
+        """A task that failed in a run that started yesterday: a new UTC day has let it retry."""
+        rid = board.start_run(tid, "build", 1, model="openrouter:z-ai/glm-5.3")
+        board.claim(tid, os.getpid())                    # as a real run does when it starts
+        board.finish_run(rid, "failed")
+        board.conn.execute("UPDATE runs SET started_at=? WHERE id=?", (yesterday, rid))
+        board.conn.commit()
+        board.update(tid, status="failed", note=note, started_at=yesterday, **fields)
+
+    note = "the build failed: " + "d" * 150               # its first line runs past 140 characters
+    failed_yesterday("a-t01", note + "\nand a second line the worker must not log")
+    failed_yesterday("a-t02", "the rework failed on the open PR\nsecond line never logged",
+                     pr_url="https://github.test/pr/1", candidate_sha=sha, base_ref="main",
+                     base_sha=sha)
+    # a-t03 merged this morning, spending $3 of today's $8: the retries spend from the same budget.
+    rid = board.start_run("a-t03", "build", 1, model="openrouter:z-ai/glm-5.3")
+    board.finish_run(rid, "committed")
+    board.conn.execute("UPDATE runs SET cost_usd=3.0 WHERE id=?", (rid,))
+    board.conn.commit()
+    board.update("a-t03", status="merged", cost_usd=3.0)
+
+    clock = Clock()
+    launcher = Launcher(board, clock, sha=sha, seconds=5.0, outcome="failed", cost=2.0)
+    assert worker.run(repo, home, _args(budget=8.0), launch=launcher,
+                      clock=clock.time, sleep=clock.sleep) == 0
+    out = capsys.readouterr().out
+    assert launcher.started == ["a-t01", "a-t02"]    # both retried; a-t03 is done for good
+    for tid, first in (("a-t01", note), ("a-t02", "the rework failed on the open PR")):
+        lines = _events(out, "retry", tid)
+        assert len(lines) == 1 and lines[0].endswith(f"(failed: {first[:140]})")
+        assert "second line" not in lines[0]         # the note's first line, and only 140 of it
+        assert _flag(launcher.args(tid), "--flow") == "default"        # a `factory run TASK` child
+        assert float(_flag(launcher.args(tid), "--max-cost")) == 5.0   # $8 budget less today's $3
+    assert open_db(home).spent_today() == 7.0        # the day counts the retries' $2 each too
+
+    # Both failed again, in runs that started today: a fresh worker starts neither again today.
+    clock2 = Clock()
+    launch2 = Launcher(board, clock2, sha=sha, seconds=5.0)
+    assert worker.run(repo, home, _args(budget=8.0), launch=launch2,
+                      clock=clock2.time, sleep=clock2.sleep) == 0
+    out2 = capsys.readouterr().out
+    assert launch2.started == []
+    assert _events(out2, "retry", "a-t01") == [] and _events(out2, "retry", "a-t02") == []
+
+
+def test_a_task_that_failed_today_waits_for_tomorrow(repo, home, board, capsys):
+    """A failed task whose latest run started today isn't started again that day, whoever ran it:
+    not one that failed this morning in a run someone started at a terminal, not one that failed
+    in a run the worker itself started. While they wait for the next UTC midnight the worker's
+    waiting line ends with the count of failed tasks waiting to retry, and once the day rolls
+    over — none of their runs started today anymore — it retries both."""
+    _plans(repo, alpha=_task("a-t01") + _task("a-t02"))
+    board.sync(contracts.load_all(repo))
+    # a-t01 failed this morning in a run someone started at a terminal (`factory run a-t01`).
+    rid = board.start_run("a-t01", "build", 1, model="openrouter:z-ai/glm-5.3")
+    board.claim("a-t01", os.getpid())
+    board.finish_run(rid, "failed")
+    board.update("a-t01", status="failed", note="the morning run failed")
+
+    clock = Clock(on_sleep=_halt_at(30.0))
+    launcher = Launcher(board, clock, sha=_sha(repo), seconds=5.0, outcome="failed")
+    with pytest.raises(Halted):      # without --until-idle the worker keeps waiting for tomorrow
+        worker.run(repo, home, _args(budget=50.0, until_idle=False), launch=launcher,
+                   clock=clock.time, sleep=clock.sleep)
+    out = capsys.readouterr().out
+    assert launcher.started == ["a-t02"]   # a-t01 already ran today; a-t02 isn't started twice
+    assert _events(out, "retry", "a-t01") == []
+    assert _events(out, "retry", "a-t02") == []
+    lines = _waiting_lines(out)
+    assert len(lines) == 1                  # the wait doesn't change, so it is named once
+    assert lines[0].endswith("2 failed task(s) retry after 00:00 UTC")
+
+    # After the next UTC midnight none of their runs started today anymore: both are startable.
+    yesterday = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat(timespec="seconds")
+    board.conn.execute("UPDATE runs SET started_at=?", (yesterday,))
+    board.conn.commit()
+    board.update("a-t01", started_at=yesterday)
+    board.update("a-t02", started_at=yesterday)
+    clock2 = Clock()
+    launch2 = Launcher(board, clock2, sha=_sha(repo), seconds=5.0)
+    assert worker.run(repo, home, _args(budget=50.0), launch=launch2,
+                      clock=clock2.time, sleep=clock2.sleep) == 0
+    out2 = capsys.readouterr().out
+    assert launch2.started == ["a-t01", "a-t02"]     # both retried once the day rolled over
+    for tid, first in (("a-t01", "the morning run failed"), ("a-t02", "a-t02 failed")):
+        retries = _events(out2, "retry", tid)
+        assert len(retries) == 1 and retries[0].endswith(f"(failed: {first})")
+    assert open_db(home).task("a-t02")["status"] == "pr_open"     # the retry rebuilt it to a PR
+
+
+def test_held_tasks_are_never_retried(repo, home, board, capsys):
+    """An abandoned task is never started, whatever its runs: not one whose only run started
+    yesterday — the very condition that would retry a failed task — not one that has never run,
+    not one that ran today. Held tasks don't count among the failed tasks waiting to retry."""
+    _plans(repo, alpha=_task("a-t01") + _task("a-t02") + _task("a-t03") + _task("a-t04"))
+    board.sync(contracts.load_all(repo))
+    yesterday = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat(timespec="seconds")
+
+    # a-t02 is held without ever having run; a-t01 is held with its only run from yesterday; a-t03
+    # is held with a run that started today; a-t04 failed in a run that started today, for contrast.
+    board.update("a-t02", status="abandoned", note="held for good")
+    for tid in ("a-t01", "a-t03", "a-t04"):
+        rid = board.start_run(tid, "build", 1, model="openrouter:z-ai/glm-5.3")
+        board.claim(tid, os.getpid())
+        board.finish_run(rid, "failed")
+    board.conn.execute("UPDATE runs SET started_at=? WHERE task_id=?", (yesterday, "a-t01"))
+    board.conn.commit()
+    board.update("a-t01", status="abandoned", note="held for good", started_at=yesterday)
+    board.update("a-t03", status="abandoned", note="held for good")
+    board.update("a-t04", status="failed", note="it failed this morning")
+
+    clock = Clock()
+    launcher = Launcher(board, clock, sha=_sha(repo), seconds=5.0)
+    assert worker.run(repo, home, _args(budget=50.0), launch=launcher,
+                      clock=clock.time, sleep=clock.sleep) == 0
+    out = capsys.readouterr().out
+    assert launcher.started == []                        # the hold holds, whatever the runs
+    for tid in ("a-t01", "a-t02", "a-t03"):
+        assert _events(out, "retry", tid) == []          # never started, so never logged as a retry
+    lines = _waiting_lines(out)
+    assert len(lines) == 1
+    assert lines[0].endswith("1 failed task(s) retry after 00:00 UTC")   # the held ones don't count
 
 
 def test_until_idle_exits_once_nothing_runs_or_can_start(repo, home, board, fake_gh, capsys):
