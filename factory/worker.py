@@ -15,7 +15,7 @@ from . import agents, contracts, gates, prices, scheduler
 from . import config as C
 from .config import Config
 from .db import ACTIVE, DB, now, open_db, pid_alive
-from .pipeline import Stopped
+from .pipeline import PipelineError, Stopped, git
 
 STARTABLE = ("queued", "conflict", "ci_failed", "changes_requested", "failed")
 WORKER_FILE = "worker.json"
@@ -138,6 +138,83 @@ def _refresh_board(root: Path, db: DB) -> None:
     _refresh(db)
 
 
+def _checkout_branch(root: Path) -> str:
+    """The branch checked out at root, or the empty string for a detached HEAD."""
+    return git(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+
+
+class _CheckoutUpdate:
+    """A fast-forward to origin's trunk, held until every live task run has finished."""
+
+    def __init__(self, root: Path, trunk: str):
+        self.root, self.trunk = root, trunk
+        self.pending: tuple[str, str, int] | None = None
+        self.reasons: set[str] = set()
+
+    def _not_updating(self, detail: str) -> None:
+        self.pending = None
+        reason = f"not updating {self.trunk}: {detail}"
+        if reason not in self.reasons:
+            scheduler.say(reason)
+            self.reasons.add(reason)
+
+    def poll(self, fetch: bool = True) -> None:
+        """Fetch the trunk and retain an update only when it is a clean fast-forward."""
+        self.pending = None
+        if fetch:
+            try:
+                git(self.root, "fetch", "-q", "origin", self.trunk)
+            except PipelineError as e:
+                error = " ".join(str(e).splitlines())
+                self._not_updating(f"can't reach origin ({error})")
+                return
+
+        branch = _checkout_branch(self.root) or "HEAD"
+        if branch != self.trunk:
+            self._not_updating(f"the checkout is on {branch}")
+            return
+        if git(self.root, "status", "--porcelain", "--untracked-files=no"):
+            self._not_updating("the checkout has changes to tracked files")
+            return
+
+        remote = f"origin/{self.trunk}"
+        local = int(git(self.root, "rev-list", "--count", f"{remote}..HEAD"))
+        if local:
+            self._not_updating(f"it has {local} commit(s) origin doesn't")
+            return
+        old = git(self.root, "rev-parse", "HEAD")
+        new = git(self.root, "rev-parse", remote)
+        ahead = int(git(self.root, "rev-list", "--count", f"{old}..{new}"))
+        if ahead:
+            self.pending = (old, new, ahead)
+
+    def merge(self) -> list[str]:
+        """Apply the retained fast-forward and return the paths it changed."""
+        old, new, ahead = self.pending
+        changed = git(self.root, "diff", "--name-only", old, new).splitlines()
+        git(self.root, "merge", "--ff-only", f"origin/{self.trunk}")
+        self.pending = None
+        scheduler.say(f"updated {self.trunk}: {old[:12]}..{new[:12]} ({ahead} commits)")
+        return changed
+
+
+def _live_task_runs(db: DB, running: dict) -> set[str]:
+    """Every task with a live child here or elsewhere, across the whole board."""
+    live = {task_id for task_id, proc in running.items() if proc.poll() is None}
+    live.update(row["id"] for row in db.tasks() if row["status"] in ACTIVE and pid_alive(row["pid"]))
+    return live
+
+
+def _factory_package_changed(root: Path, package_dir: Path, changed: list[str]) -> bool:
+    """Whether an update touched an editable factory package inside this checkout."""
+    try:
+        relative = package_dir.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    prefix = relative.as_posix().rstrip("/") + "/"
+    return any(path.startswith(prefix) for path in changed)
+
+
 def _tasks(db: DB, plans: list[Path]) -> list:
     selected = {p.stem for p in plans}
     rows = [row for row in db.tasks() if Path(row["plan"]).stem in selected]
@@ -243,8 +320,12 @@ def _stop_children(running: dict) -> None:
 
 
 def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.monotonic,
-        sleep=time.sleep) -> int:
+        sleep=time.sleep, execv=os.execv, package_dir: Path | None = None) -> int:
     """Run selected plans until idle or stopped; task children are the same as `factory run TASK --quiet`."""
+    trunk = a.base or _checkout_branch(root)
+    if not trunk:
+        print("the checkout has no branch checked out: check out the trunk or pass --base", file=sys.stderr)
+        return 1
     try:
         cfg = C.load(root)
         plans = selected_plans(root, cfg, a.plan)
@@ -253,8 +334,9 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
         return 1
 
     home.mkdir(parents=True, exist_ok=True)
+    # execv keeps the pid and worker.json, so the restarted image is not a second worker.
     current = live_worker(home)
-    if current is not None:
+    if current is not None and int(current["pid"]) != os.getpid():
         print(f"a worker is already running on this board (pid {current['pid']}); factory stop worker stops it",
               file=sys.stderr)
         return 1
@@ -270,25 +352,58 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
     started: set[str] = set()
     budget_blocked = False
     last_waiting: str | None = None
+    checkout = _CheckoutUpdate(root, trunk)
+    package_dir = package_dir or Path(__file__).parent
     previous_term = signal.getsignal(signal.SIGTERM)
+
+    def _load_board() -> None:
+        nonlocal plans
+        _refresh_board(root, db)
+        if not a.plan:
+            plans = selected_plans(root, cfg, [])
+
+    def _finish_update() -> bool:
+        """Merge and sync as soon as the board has drained; restart on new editable code."""
+        if checkout.pending is None or _live_task_runs(db, running):
+            return False
+        checkout.poll(fetch=False)       # nothing may have made the checkout unsafe while it drained
+        if checkout.pending is None:
+            return False
+        try:
+            changed = checkout.merge()
+        except PipelineError as e:
+            error = " ".join(str(e).splitlines())
+            checkout._not_updating(f"merge failed ({error})")
+            return False
+        _load_board()
+        if "pyproject.toml" in changed or "uv.lock" in changed:
+            scheduler.say("pyproject.toml or uv.lock changed: reinstall the factory if its dependencies changed")
+        if _factory_package_changed(root, package_dir, changed):
+            scheduler.say("restarting on the updated factory code")
+            execv(sys.argv[0], list(sys.argv))
+        return True
 
     def _stopped(signum, frame):
         raise Stopped("stopped by factory stop worker")
 
     signal.signal(signal.SIGTERM, _stopped)
     try:
-        _refresh_board(root, db)
+        checkout.poll()
+        if not _finish_update():
+            _load_board()
         next_poll = clock() + a.poll
         polled = False
         while True:
             if clock() >= next_poll:
-                _refresh_board(root, db)
-                if not a.plan:
-                    plans = selected_plans(root, cfg, [])
+                checkout.poll()
+                if not _finish_update():
+                    _load_board()
                 next_poll = clock() + a.poll
                 polled = True
 
             _reap(db, running, refused)
+            _finish_update()
+            draining = checkout.pending is not None
             rows = _tasks(db, plans)
             spent = db.spent_today()
             over_budget = spent >= float(a.budget)
@@ -297,7 +412,7 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
                               "starting nothing until 00:00 UTC")
             budget_blocked = over_budget
 
-            while len(running) < a.parallel and not over_budget:
+            while not draining and len(running) < a.parallel and not over_budget:
                 rows = _tasks(db, plans)
                 ready = [row for row in rows if _startable(db, cfg, row, refused, running)]
                 if not ready:
@@ -328,7 +443,14 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
             rows = _tasks(db, plans)
             can_start = any(_startable(db, cfg, row, refused, running) for row in rows)
             detail, external = _waiting_detail(db, rows, refused, running, started)
-            if over_budget:
+            if draining:
+                state = "draining"
+                last_waiting = None
+                ahead = checkout.pending[2]
+                live = len(_live_task_runs(db, running))
+                detail = (f"origin/{trunk} is {ahead} commit(s) ahead; updating once {live} "
+                          "task run(s) finish")
+            elif over_budget:
                 state = "budget"
                 last_waiting = None
                 detail = (f"budget reached: ${_money(spent)} of ${_money(float(a.budget))} today; "
@@ -346,7 +468,7 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
 
             waiting_for_pr = any(row["status"] == "pr_open" and row["pr_url"]
                                  and row["id"] not in started for row in rows)
-            if a.until_idle and not running and not can_start and not external:
+            if a.until_idle and not draining and not running and not can_start and not external:
                 if polled or not waiting_for_pr:
                     return 0
             remaining = max(0.001, next_poll - clock())
