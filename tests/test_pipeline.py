@@ -2110,6 +2110,59 @@ def test_tester_retry_discards_a_nested_scratch_repo(factory_repo, home, fake_gh
     assert git(factory_repo, "diff-tree", "--no-commit-id", "--name-only", "-r", runs[1]["sha"]) == "tests/test_greet.py"
 
 
+@pytest.mark.parametrize("final, run_check, outcome", [
+    (None, False, "unfinished (step limit)"),
+    ("Wrote the tests.", False, "fixture-check-failed"),
+    ("RESULT: BLOCKED the two fixtures are identical", False, "unfinished"),
+    ("FIXTURE_CHECK: touch unexecuted", False, "fixture-check-failed"),
+    ("FIXTURE_CHECK: python3 -m unittest discover -s tests -p missing.py", True, "fixture-check-failed"),
+])
+def test_unfinished_or_unchecked_tests_never_reach_the_builder(
+        factory_repo, home, fake_gh, monkeypatch, final, run_check, outcome):
+    _test_flow(factory_repo, planner=False, strict=True)
+    plays = scripts(review_verdicts=[])
+    write = call("write_file", path="tests/test_greet.py", content=TEST)
+    if final is None:
+        _flow_config(factory_repo, "flow: strict\ntest_paths: ['tests/**']\nmax_steps: {test: 1}\n")
+        plays["TESTER"] = [write]
+    elif run_check:
+        plays["TESTER"] = [write, call("run", command=final.removeprefix("FIXTURE_CHECK: ")), AIMessage(final)]
+    else:
+        plays["TESTER"] = [write, AIMessage(final)]
+    calls = _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 1
+    db = open_db(home)
+    assert [(r["outcome"], r["sha"]) for r in db.runs("demo-t01")] == [(outcome, None)] * 2
+    assert not any(role == "BUILDER" for role, _ in calls)
+    wt = home / "worktrees/demo-t01"
+    assert git(wt, "rev-parse", "HEAD") == db.task("demo-t01")["base_sha"]
+    assert git(wt, "status", "--porcelain") == ""
+
+
+def test_fixture_control_must_pass_on_final_test_files_before_lock(
+        factory_repo, home, fake_gh, monkeypatch):
+    _test_flow(factory_repo, planner=False, strict=True)
+    plays = scripts(review_verdicts=["APPROVE"])
+    write = call("write_file", path="tests/test_greet.py", content=TEST)
+    control = "grep -q 'class GreetingTest' tests/test_greet.py"
+    check = call("run", command=control)
+    report = AIMessage(f"Checked the fixture.\nFIXTURE_CHECK: {control}")
+    changed = call("edit_file", path="tests/test_greet.py", old="class GreetingTest", new="class OtherTest")
+    tries = iter([[write, check, changed, report], [write, check, report]])
+
+    def model(spec):
+        if spec == "fake:tester":
+            return ScriptedModel(plays={**plays, "TESTER": next(tries)})
+        return ScriptedModel(plays=plays)
+
+    monkeypatch.setattr(agents, "build_model", model)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    runs = [r for r in open_db(home).runs("demo-t01") if r["role"] == "test"]
+    assert [r["outcome"] for r in runs] == ["fixture-check-failed", "committed"]
+    assert runs[0]["sha"] is None and "must pass on the final tests" in runs[0]["report"]
+    assert git(factory_repo, "show", f"{runs[1]['sha']}:tests/test_greet.py") == TEST.strip()
+
+
 def test_a_flow_with_a_test_step_needs_test_paths(factory_repo, home, monkeypatch, capsys):
     _test_flow(factory_repo, paths=False)
     assert main(["run", "demo-t01", *SANDBOX]) == 1
@@ -2158,7 +2211,7 @@ def test_tests_that_pass_before_the_change_are_rejected(factory_repo, home, fake
     passing = TEST.replace(
         'self.assertTrue(Path("src/greet.txt").read_text().startswith("hello"))', 'self.assertTrue(True)')
     plays["TESTER"] = [call("write_file", path="tests/test_greet.py", content=passing),
-                       AIMessage("Wrote an always-passing test.")]
+                       AIMessage("Wrote an always-passing test.\nFIXTURE_CHECK: none")]
     calls = _use_model(monkeypatch, plays)
     assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 1
 
@@ -2283,7 +2336,7 @@ def test_the_builder_is_told_which_tests_are_locked(factory_repo, home, fake_gh,
         assert "# Acceptance tests (locked)" in message
         assert "`tests/test_greet.py`" in message
         assert "`python3 -m unittest tests.test_greet`" in message
-        assert "may gain lines, but no line the test step wrote may change or be removed" in message
+        assert "Every line already in these files at the test commit is locked" in message
         assert "RESULT: BLOCKED" in message
 
     test_run = next(r for r in db.runs("demo-t01") if r["role"] == "test")
@@ -2356,7 +2409,7 @@ def test_an_e2e_test_the_test_step_wrote_is_red(factory_repo, home, fake_gh, mon
                                "    - test\n    - build\n    - review\n    - verify\n")
     plays = scripts(review_verdicts=["APPROVE"])
     plays["TESTER"] = [call("write_file", path="crates/e2e/tests/greet.rs", content=E2E),
-                       AIMessage("Wrote the e2e acceptance test.")]
+                       AIMessage("Wrote the e2e acceptance test.\nFIXTURE_CHECK: none")]
     _use_model(monkeypatch, plays)
     assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
 
