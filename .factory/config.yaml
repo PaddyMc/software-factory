@@ -8,6 +8,16 @@ name: "software-factory"
 plans: ["docs/plans/**/*.md"]
 exclude: []
 
+# Factory PRs build on and target `dev`. `factory land` merges ready ones into it while its CI is green,
+# and `factory promote` opens the one dev → main PR, which a human merges with a merge commit.
+# The lander leaves high-risk contracts and changes to .factory/, .github/ or AGENTS.md to a human.
+trunk: dev
+land:
+  release: main
+  method: squash          # how the lander merges into dev, matching this repository's squash merges
+  max_holds: 2            # lander HOLDs sent back for rework before the PR waits for a human
+  require_checks: true    # a PR with no CI checks on its head waits
+
 # Paths a `test` step may write (globs); required by a flow that has one.
 # strict's tests are committed before the build, must fail first, and are locked by acceptance_untouched.
 test_paths: ["tests/**"]

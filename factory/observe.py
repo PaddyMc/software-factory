@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import shutil
 import time
@@ -38,6 +39,23 @@ def liveness(row) -> str:
     if row["status"] not in ACTIVE + ("queued",) or not row["pid"]:
         return ""
     return "" if pid_alive(row["pid"]) else "DEAD"
+
+
+def worker_line(db: DB, home: Path) -> str | None:
+    """The worker's current state and today's spend, or None without a readable worker.json."""
+    try:
+        data = json.loads((home / "worker.json").read_text())
+        pid = int(data["pid"])
+        updated = dt.datetime.fromisoformat(data["updated_at"]).astimezone(dt.timezone.utc)
+        if not pid_alive(pid):
+            return (f"worker: pid {pid} is gone (last update {updated:%H:%M} UTC); "
+                    "factory start starts a new one")
+        started = dt.datetime.fromisoformat(data["started_at"]).astimezone(dt.timezone.utc)
+        budget = float(data["budget"])
+        return (f"worker: pid {pid} since {started:%H:%M} UTC · {data['state']}"
+                f" · ${db.spent_today():.2f} of ${budget:.2f} today · {data['detail']}")
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, json.JSONDecodeError):
+        return None
 
 
 def failing_summary(note: str | None) -> str:
@@ -141,7 +159,10 @@ def render_top(db: DB, home: Path, width: int | None = None, events: int = 12, p
     total_cost = sum(r["cost_usd"] or 0 for r in rows)
     out = [f"factory · {len(active)} running · {len(prs)} PR open · {len(failed)} failed · "
            f"{len(ready)} ready · {len(queued) - len(ready)} waiting · {len(by(*DONE))} done · "
-           f"spent ${total_cost:.2f}", ""]
+           f"spent ${total_cost:.2f}"]
+    if worker := worker_line(db, home):
+        out.append(worker)
+    out.append("")
     groups = plan_groups(db, rows)
     live = lambda rs: any(r["status"] in ACTIVE + ("pr_open", "conflict", "ci_failed", "changes_requested", "failed")
                           for r in rs)
