@@ -117,12 +117,16 @@ def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
         print("contracts invalid:\n  " + "\n  ".join(errs), file=sys.stderr)
         return 1
     cfg = C.load(root)
-    flow = cfg.flows.get(a.flow or cfg.flow)
-    if flow is None:
-        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+    name = contracts.plan_name(rel)
+    try:
+        flow = cfg.flow_for(name, a.flow)
+    except C.ConfigError as e:
+        print(e, file=sys.stderr)
         return 1
     if _refuse_test_step_without_paths(flow, cfg):
         return 1
+    if a.flow is None and name in cfg.plan_flows:
+        a.flow = flow.name                         # children resolve the same flow as this plan run
     models = flow_models(root, flow, cfg, a.model)
     missing = missing_keys(models, os.environ)
     if missing:
@@ -133,7 +137,7 @@ def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
     _refresh(db)         # merged dependencies, dead runs, stacked PRs to move
     skip = tuple(x for x in a.skip_gates.split(",") if x)
     manual = {t.id: why for t in mine if (why := G.manual_reason(t, cfg)) and "verification" not in skip}
-    p = scheduler.Plan(name=contracts.plan_name(rel), tasks=[t.id for t in mine], parallel=a.parallel,
+    p = scheduler.Plan(name=name, tasks=[t.id for t in mine], parallel=a.parallel,
                        network_for=tuple(x for x in (a.network_for or "").split(",") if x),
                        child_args=_child_args(a), manual=manual)
     from .pipeline import Stopped
@@ -155,13 +159,14 @@ def cmd_run_one(a) -> int:
     root = repo_root()
     home = factory_home()
     cfg = C.load(root)
-    flow = cfg.flows.get(a.flow or cfg.flow)
-    if flow is None:
-        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+    task = contracts.find_task(root, a.task_id)
+    try:
+        flow = cfg.flow_for(contracts.plan_name(task.plan), a.flow)
+    except C.ConfigError as e:
+        print(e, file=sys.stderr)
         return 1
     if _refuse_test_step_without_paths(flow, cfg):
         return 1
-    task = contracts.find_task(root, a.task_id)
     errs = contracts.validate_tasks([task], contracts.load_all(root))
     if errs:
         print("contract invalid:\n  " + "\n  ".join(errs), file=sys.stderr)
@@ -895,8 +900,10 @@ def cmd_transcript(a) -> int:
 
 def cmd_sync(a) -> int:
     root = repo_root()
+    cfg = C.load(root)
+    plans = contracts.discover_plans(root, cfg)
     try:
-        tasks = contracts.load_all(root)
+        tasks = contracts.load_all(root, plans)
     except contracts.ContractError as e:
         print(f"FAIL {e}", file=sys.stderr)
         return 1
@@ -910,6 +917,9 @@ def cmd_sync(a) -> int:
         print(f"synced {len(tasks)} tasks from the plans: {len(added)} added, {len(updated)} updated")
         for t in orphaned:
             print(f"  note: {t} is in the db but no longer in any plan")
+        loaded = {p.stem for p in plans}
+        for name in sorted(set(cfg.plan_flows) - loaded):
+            print(f"warning: plan_flows names {name}, which matches no plan", file=sys.stderr)
         ready = [r["id"] for r in db.tasks() if r["status"] == "queued" and db.ready(r["id"])]
         print("ready to run: " + (", ".join(ready) if ready else "none"))
         print("run a whole plan: factory run <plan>   (e.g. factory run "
@@ -1310,6 +1320,9 @@ def cmd_bench_report(a) -> int:
     except R.ReportError as e:
         print(e, file=sys.stderr)
         return 1
+    if a.json:
+        print(json.dumps(R.report_data(run_dir.name, results), indent=2))
+        return 0
     print(R.header(results))
     print()
     print(R.summary(results))
@@ -1324,15 +1337,24 @@ def cmd_bench_report(a) -> int:
 def cmd_bench_compare(a) -> int:
     from .bench import report as R
 
+    def side(value: str):
+        run_id, separator, variant = value.partition(":")
+        run_dir = R.resolve(factory_home(), run_id)
+        return run_dir.name, variant if separator else None, R.load(run_dir)
+
     try:
-        a_dir = R.resolve(factory_home(), a.run_a)
-        a_results = R.load(a_dir)
-        b_dir = R.resolve(factory_home(), a.run_b)
-        b_results = R.load(b_dir)
+        a_id, a_variant, a_results = side(a.run_a)
+        b_id, b_variant, b_results = side(a.run_b)
+        if a.json:
+            data = R.compare_data(a_id, a_results, b_id, b_results,
+                                  a_variant=a_variant, b_variant=b_variant)
+        else:
+            data = R.compare(a.run_a, a_results, a.run_b, b_results,
+                             a_variant=a_variant, b_variant=b_variant)
     except R.ReportError as e:
         print(e, file=sys.stderr)
         return 1
-    print(R.compare(a.run_a, a_results, a.run_b, b_results))
+    print(json.dumps(data, indent=2) if a.json else data)
     return 0
 
 
@@ -1432,11 +1454,13 @@ def main(argv: list[str] | None = None) -> int:
     s = bench_sub.add_parser("report", help="one run's scores per variant and case (default: the newest run)")
     s.add_argument("run", nargs="?", metavar="RUN")
     s.add_argument("--cells", action="store_true", help="list every cell and its directory")
+    s.add_argument("--json", action="store_true", help="print statistics and comparisons as JSON")
     s.set_defaults(fn=cmd_bench_report)
 
     s = bench_sub.add_parser("compare", help="compare two runs' scores and setups")
     s.add_argument("run_a", metavar="RUN_A")
     s.add_argument("run_b", metavar="RUN_B")
+    s.add_argument("--json", action="store_true", help="print statistics and comparisons as JSON")
     s.set_defaults(fn=cmd_bench_compare)
 
     s = bench_sub.add_parser("list", help="list past runs, newest first")

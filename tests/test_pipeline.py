@@ -2544,3 +2544,151 @@ def test_show_filters_runs_by_step(factory_repo, home, fake_gh, monkeypatch, cap
     out = capsys.readouterr().out
     assert "## review #1 — APPROVE" in out and "step second-review" in out and "flow pair" in out
     assert "## build" not in out and "## pr" not in out
+
+
+# ---------------------------------------------------------- a flow per plan (plan_flows maps a plan to its flow)
+
+# The demo plan file is docs/plans/demo/demo.md, so its plan name is `demo`: what `factory run demo` takes.
+PAIR = ("plan_flows:\n  demo: pair\n"
+        "flows:\n  pair:\n    - build\n    - review\n    - {name: second-review, kind: review}\n")
+
+
+def test_a_task_runs_on_its_plans_flow_unless_flow_is_given(factory_repo, home, fake_gh, monkeypatch, capsys):
+    """Without --flow a task runs on the flow plan_flows gives its plan — a fresh run and every rework
+    (resolving a conflict, fixing CI, addressing a review) alike; --flow still overrides it."""
+    _flow_config(factory_repo, PAIR)
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE", "APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0    # no --flow: the plan's flow
+    db = open_db(home)
+    runs = [(r["flow"], r["role"], r["step"]) for r in db.runs("demo-t01")]
+    assert runs == [("pair", "build", "build"), ("pair", "review", "review"),
+                    ("pair", "review", "second-review"), ("pair", "verify", "gates"), ("pair", "pr", "pr")]
+    assert "**Flow** `pair`" in json.loads(fake_gh.read_text())["prs"]["factory/demo-t01"]["body"]
+
+    def fresh_runs():
+        return [r for r in open_db(home).runs("demo-t01") if r["id"] not in before]
+
+    # A conflicting PR is resolved on the plan's flow.
+    _push_to_main(factory_repo, "src/greet.txt", "hi there\n", "other work (#7)")
+    _github_says(fake_gh, "factory/demo-t01", mergeable="CONFLICTING")
+    capsys.readouterr()
+    assert main(["status", "--refresh"]) == 0
+    assert open_db(home).task("demo-t01")["status"] == "conflict"
+    before = {r["id"] for r in db.runs("demo-t01")}
+    plays = scripts(review_verdicts=["APPROVE", "APPROVE"])
+    plays["BUILDER"] = [call("read_file", path="src/greet.txt"),
+                        call("write_file", path="src/greet.txt", content="hi there\nhello\n"),
+                        AIMessage("Kept main's line and re-applied the greeting.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    new = fresh_runs()
+    assert {r["flow"] for r in new} == {"pair"} and "resolve" in {r["role"] for r in new}
+    assert open_db(home).task("demo-t01")["status"] == "pr_open"
+
+    # So is a CI failure fixed on the PR's branch.
+    old = open_db(home).task("demo-t01")["candidate_sha"]
+    _github_says(fake_gh, "factory/demo-t01", mergeable="MERGEABLE")
+    _ci_says(fake_gh, "factory/demo-t01", old, FMT, logs={"22": FMT_LOG})
+    capsys.readouterr()
+    assert main(["status", "--refresh"]) == 0
+    assert open_db(home).task("demo-t01")["status"] == "ci_failed"
+    before = {r["id"] for r in open_db(home).runs("demo-t01")}
+    plays = scripts(review_verdicts=["APPROVE", "APPROVE"])
+    plays["BUILDER"] = [call("write_file", path="src/greet.txt", content="hello, world\n"),
+                        AIMessage("Fixed the greeting CI expects.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    new = fresh_runs()
+    assert {r["flow"] for r in new} == {"pair"} and "ci" in {r["role"] for r in new}
+    assert open_db(home).task("demo-t01")["status"] == "pr_open"
+
+    # And so is a review that requests changes.
+    old = open_db(home).task("demo-t01")["candidate_sha"]
+    _reviews_say(fake_gh, "factory/demo-t01", old, _review(1, "alice", "CHANGES_REQUESTED", "Please be careful here."))
+    capsys.readouterr()
+    assert main(["status", "--refresh"]) == 0
+    assert open_db(home).task("demo-t01")["status"] == "changes_requested"
+    before = {r["id"] for r in open_db(home).runs("demo-t01")}
+    plays = scripts(review_verdicts=["APPROVE", "APPROVE"])
+    plays["BUILDER"] = [call("write_file", path="src/greet.txt", content="hello, world, with a note\n"),
+                        AIMessage("Addressed the review.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    new = fresh_runs()
+    assert {r["flow"] for r in new} == {"pair"} and "human_review" in {r["role"] for r in new}
+    assert open_db(home).task("demo-t01")["status"] == "pr_open"
+
+    # --flow overrides the plan's flow, as it does today.
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("write_file", path="crates/e2e/tests/second.rs", content=SECOND),
+                        call("write_file", path="docs/sessions/2026-10-09.md",
+                             content="## [12:00] demo-t01\n## [12:05] demo-t02\n"),
+                        AIMessage("Second thing.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t02", "--flow", "default", "--skip-gates", SKIP, *SANDBOX]) == 0
+    assert {r["flow"] for r in open_db(home).runs("demo-t02")} == {"default"}
+
+
+TESTED = ("plan_flows:\n  demo: tested\nflows:\n  tested:\n    - plan\n    - test\n"
+          "    - build\n    - review\n    - verify\n")
+
+
+def test_a_task_checks_its_plans_flow_for_test_paths_and_provider_keys(factory_repo, home, monkeypatch, capsys):
+    """The flow plan_flows names is checked up front, exactly as the config's `flow` would be."""
+    _flow_config(factory_repo, TESTED)                      # the config's `flow` stays `default`
+    assert main(["run", "demo-t01", *SANDBOX]) == 1
+    assert capsys.readouterr().err.strip() == "flow tested has a test step: set test_paths in .factory/config.yaml"
+    assert not (home / "worktrees/demo-t01").exists() and open_db(home).task("demo-t01") is None
+
+    (factory_repo / ".factory/agents/tester.md").write_text(
+        "---\nmodel: testonly:tester\nmax_steps: 20\n---\nYou are the TESTER for one task.\n")
+    _flow_config(factory_repo, "test_paths: ['tests/**']\n" + TESTED)
+    monkeypatch.setitem(agents.PROVIDER_KEYS, "testonly", "TESTONLY_API_KEY")
+    monkeypatch.delenv("TESTONLY_API_KEY", raising=False)
+    assert main(["run", "demo-t01", *SANDBOX]) == 1
+    err = capsys.readouterr().err
+    assert "set TESTONLY_API_KEY first" in err and "test=testonly:tester" in err
+    assert not (home / "worktrees/demo-t01").exists() and open_db(home).runs("demo-t01") == []
+
+
+def test_a_plan_run_gives_its_tasks_the_plans_flow(factory_repo, home, monkeypatch):
+    """`factory run PLAN` starts every task with --flow set to the plan's flow from plan_flows; with
+    --flow, every task gets that flow, as today."""
+    _flow_config(factory_repo, PAIR)
+    seen = []
+    monkeypatch.setattr("factory.scheduler.run", lambda db, plan, launch: seen.append(plan) or {})
+    assert main(["run", "demo", "--parallel", "2"]) == 0
+    plan = seen.pop()
+    assert plan.name == "demo" and plan.tasks == ["demo-t01", "demo-t02"] and plan.parallel == 2
+    assert plan.child_args[:2] == ["--flow", "pair"]          # every task it starts gets the plan's flow
+
+    assert main(["run", "demo", "--flow", "default"]) == 0
+    assert seen.pop().child_args[:2] == ["--flow", "default"]  # --flow wins for every task
+
+
+def test_a_plan_run_checks_the_plans_flow_for_test_paths_and_provider_keys(factory_repo, home, monkeypatch, capsys):
+    """Before starting anything, the plan run checks the flow plan_flows names, like a task run does."""
+    monkeypatch.setattr("factory.scheduler.run", lambda db, plan, launch: {})   # nothing may start
+    _flow_config(factory_repo, TESTED)
+    assert main(["run", "demo"]) == 1
+    assert capsys.readouterr().err.strip() == "flow tested has a test step: set test_paths in .factory/config.yaml"
+
+    (factory_repo / ".factory/agents/tester.md").write_text(
+        "---\nmodel: testonly:tester\nmax_steps: 20\n---\nYou are the TESTER for one task.\n")
+    _flow_config(factory_repo, "test_paths: ['tests/**']\n" + TESTED)
+    monkeypatch.setitem(agents.PROVIDER_KEYS, "testonly", "TESTONLY_API_KEY")
+    monkeypatch.delenv("TESTONLY_API_KEY", raising=False)
+    assert main(["run", "demo"]) == 1
+    assert "set TESTONLY_API_KEY first" in capsys.readouterr().err
+
+
+def test_sync_warns_about_plan_flows_that_match_no_plan(factory_repo, home, capsys):
+    """Every plan_flows key that matches no plan sync loaded is warned about; sync still exits 0."""
+    _flow_config(factory_repo, "plan_flows:\n  demo: strict\n  ghost: strict\n  missing: strict\n")
+    assert main(["sync"]) == 0
+    captured = capsys.readouterr()
+    said = captured.out + captured.err
+    assert "synced 2 tasks from the plans: 2 added, 0 updated" in captured.out
+    assert "warning: plan_flows names ghost, which matches no plan" in said
+    assert "warning: plan_flows names missing, which matches no plan" in said
+    assert "warning: plan_flows names demo" not in said          # `demo` is the plan it loaded

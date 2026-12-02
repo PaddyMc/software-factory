@@ -30,7 +30,9 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | 23. [Land factory PRs on a dev branch](docs/architecture.md#landing-on-the-trunk). Done: `factory land` lands ready PRs while the trunk is green; a stack no longer waits for one merge and one refresh at a time, and a human merges the promotion PR into `main` | — | — |
 | 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
-| 26 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
+| 26 | Nothing reviews a promotion as a whole: each task is reviewed alone, and `dev` goes into `main` on a list of tasks. Planned: [release-review](docs/plans/release-review.md) | medium | 23 (shipped) |
+| 27 | `factory land` waits on every blocked PR: a conflict, failing CI, a hold or a branch behind `dev` needs someone to run `factory run`. Planned: [land-fix](docs/plans/land-fix.md) | medium | 23 (shipped) |
+| 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
 
 ## 1. Act on human PR review comments
 
@@ -334,7 +336,15 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 
 A real PR-description task took 17.1 minutes under `default` and 46.5 under `strict` on one replay. Their builders took about the same time. The [agent-loop performance plan](docs/plans/agent-loop-perf.md) runs both flows with their configured role models on three historical workloads. Maintainers can compare two revisions on demand or from a timer. The verdict checks held-out correctness first, then repeated changes in task time. Role-level timings and spend explain the result. This uses the shipped bench and strict flow. No current plan depends on it.
 
-## 26. Agents lose the output `run` cuts
+## 26. Review the release
+
+`factory land` lands each factory PR on `dev` after its own review, and `factory promote` keeps one `dev` → `main` PR that lists them. Nothing reads the release as a whole: two tasks can disagree, or the docs can fall behind the code, and only the person merging can notice. The [release-review plan](docs/plans/release-review.md) adds a read-only *releaser*. It runs when you run `factory promote`, once per `dev` commit. It reads the whole diff from `main` to `dev`, and its release notes and findings open the promotion PR. Its verdict becomes a `release review` check that `main`'s branch protection can require, and that `factory land` ignores, so a HOLD never pauses landing. You still merge the promotion PR.
+
+## 27. Land fixes what blocks a merge
+
+`factory land` merges only PRs that are already mergeable. A conflict with `dev`, a failing check or a lander HOLD waits until someone runs `factory run`, and with `dev` requiring up-to-date branches every PR is behind after each landing. The [land-fix plan](docs/plans/land-fix.md) has land clear these itself. It replays the next PR to land onto `dev` without an agent. Conflicts, failing CI and holds get a quick built-in `fix` flow: a fixer makes the smallest change, the gates run, and a fix reviewer checks it. Land starts these in the background within cost and count caps, and lands the fixed PR after its CI and the lander. Human review requests still go to `factory run`.
+
+## 28. Agents lose the output `run` cuts
 
 **Gap.** An agent's `run` returns the last 200 lines of a command's output and says nothing about the rest. Each call gets an empty `/tmp`, so the agent can't save the output and read it later; it runs the command again. The first test failure or compiler error, printed near the top, is what the tail drops. `git_diff` cuts at 60,000 characters just as silently, and an agent can ask for any command timeout, longer than the gates get.
 
