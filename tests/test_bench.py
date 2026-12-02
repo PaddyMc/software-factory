@@ -59,7 +59,7 @@ BAD = _plays(BAD_CALC)
 STRICT_REPRO = "python3 -c 'from calc import add; assert add(2, 3) == 5'"
 STRICT_GOOD = {
     "TESTER": [call("write_file", path="tests/test_adder.py", content=VISIBLE_TEST), AIMessage(
-        "Wrote the locked acceptance test for calc.add.")],
+        "Wrote the locked acceptance test for calc.add.\nFIXTURE_CHECK: none")],
     "BUILDER": [
         call("write_file", path="calc/__init__.py", content=GOOD_CALC),
         call("run", command="python3 -m unittest -q"),

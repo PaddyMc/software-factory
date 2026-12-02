@@ -71,7 +71,7 @@ def test_the_tester_writes_only_under_test_paths(tmp_path):
     tools = {t.name: t for t in tools}
 
     assert list(tools) == ["read_file", "list_dir", "grep", "write_file", "edit_file", "run"]
-    assert log is None
+    assert log.commands == [] and log.written == []
     assert "demo-t01" in message and "tests/**" in message
     assert "uv run pytest -q tests/test_greet.py" in message
     assert "grep -q hello src/greet.txt" not in message
@@ -85,6 +85,7 @@ def test_the_tester_writes_only_under_test_paths(tmp_path):
     assert tools["edit_file"].invoke({"path": "tests/test_x.py", "old": "old", "new": "new"}) == \
         "edited tests/test_x.py"
     assert (tmp_path / "tests/test_x.py").read_text() == "new"
+    assert log.written == ["tests/test_x.py", "tests/test_x.py"]
 
 
 def test_the_tester_prompt_ships_and_can_be_overridden(repo, monkeypatch, capsys):
