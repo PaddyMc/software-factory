@@ -32,6 +32,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
 | 26 | Nothing reviews a promotion as a whole: each task is reviewed alone, and `dev` goes into `main` on a list of tasks. Planned: [release-review](docs/plans/release-review.md) | medium | 23 (shipped) |
 | 27 | `factory land` waits on every blocked PR: a conflict, failing CI, a hold or a branch behind `dev` needs someone to run `factory run`. Planned: [land-fix](docs/plans/land-fix.md) | medium | 23 (shipped) |
+| 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
 
 ## 1. Act on human PR review comments
 
@@ -342,3 +343,14 @@ A real PR-description task took 17.1 minutes under `default` and 46.5 under `str
 ## 27. Land fixes what blocks a merge
 
 `factory land` merges only PRs that are already mergeable. A conflict with `dev`, a failing check or a lander HOLD waits until someone runs `factory run`, and with `dev` requiring up-to-date branches every PR is behind after each landing. The [land-fix plan](docs/plans/land-fix.md) has land clear these itself. It replays the next PR to land onto `dev` without an agent. Conflicts, failing CI and holds get a quick built-in `fix` flow: a fixer makes the smallest change, the gates run, and a fix reviewer checks it. Land starts these in the background within cost and count caps, and lands the fixed PR after its CI and the lander. Human review requests still go to `factory run`.
+
+## 28. Agents lose the output `run` cuts
+
+**Gap.** An agent's `run` returns the last 200 lines of a command's output and says nothing about the rest. Each call gets an empty `/tmp`, so the agent can't save the output and read it later; it runs the command again. The first test failure or compiler error, printed near the top, is what the tail drops. `git_diff` cuts at 60,000 characters just as silently, and an agent can ask for any command timeout, longer than the gates get.
+
+On this repository's board (2026-11-30), 87 of 3,364 `run` calls were cut: 37 diffs and logs, 20 file dumps, 17 pytest runs. Agents reran a failing test to see its start, or paged one diff in three runs.
+
+**Plan.** [docs/plans/run-output.md](docs/plans/run-output.md) (planned 2026-12-01, task `run-output-t01`, ready now; `web-tools-t01` waits for it):
+- A cut result keeps the first 50 and last 150 lines, at most 20,000 characters, with one marker line saying what was left out.
+- The whole output is saved beside the run's transcript, where the agent can grep it or read a range; `git_diff` gets the same marker and saved file.
+- An agent's `run` timeout is clamped at 1,800 seconds, the gates' limit.
