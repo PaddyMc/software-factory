@@ -736,6 +736,7 @@ A live claim keeps a task from starting, in the worker and in plan runs; a stale
   - [plan-pages](plan-pages.md) `plan-pages-t01`…`t03` and `steer-t04` change `factory/web/views.py`.
   - The claim tasks t07 to t10 change `Pipeline.pr` and the run's failure path in `factory/pipeline.py`. [steer](steer.md), [security-review](security-review.md), [thought-timeline](thought-timeline.md), [web-tools](web-tools.md) and [wiki](wiki.md) change `factory/pipeline.py` too.
   - [land](land.md) tasks change `factory/stack.py`, and `land-t05` changes the refresh in `factory/cli.py`, `factory/db.py` and a rework kind in `factory/pipeline.py`, all of which t10 changes too.
+  - [compact-status](compact-status.md) `compact-status-t01` makes plain `factory status` list only running, PR, failed and ready tasks, by a row rule in `factory/observe.py`. A claimed queued task is none of these, so whichever of t10 and compact-status-t01 lands second keeps claimed tasks listed by extending that rule. `factory status -v` and `factory status PLAN` list them either way.
 
   The factory's conflict resolution handles these as it did for steer and security-review.
 - **Related:**
