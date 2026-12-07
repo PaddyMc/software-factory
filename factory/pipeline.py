@@ -423,7 +423,7 @@ class Pipeline:
         """Run the tester once, then prove at least one acceptance command is red at its commit."""
         out = self.roles.step(self.test_step, ctx)
         empty = ((), (), ())
-        if out.stopped:
+        if out.stopped and not out.wrapped_up:     # a cut-off tester's finished report goes on to the checks
             reason = f"The tester stopped at its {out.stopped} before finishing its acceptance checks."
             return out, "unfinished", reason, None, *empty
         blocked = re.search(r"^RESULT: BLOCKED\b(.*)\Z", out.text.rstrip(), re.M)
@@ -485,6 +485,30 @@ class Pipeline:
                 return f"The fixture check must pass on the final tests: {command}\n{result.output[-1000:]}"
         return ""
 
+    def _cut_off_tests(self) -> dict[str, bytes | None]:
+        """A try's changed files under test_paths, against the base: each one's bytes, or None when the try
+        deleted it. Directories, such as a nested scratch repository, and symlinks are left behind."""
+        git(self.wt, "add", "-A")
+        kept: dict[str, bytes | None] = {}
+        names = git(self.wt, "diff", "--cached", "--name-only", "--no-renames", "-z", self.base_sha)
+        for path in filter(None, names.split("\0")):
+            if not globs.matches_any(path, self.opts.config.test_paths):
+                continue
+            file = self.wt / path
+            if file.is_symlink() or file.is_dir():
+                continue
+            kept[path] = file.read_bytes() if file.is_file() else None
+        return kept
+
+    def _put_back(self, kept: dict[str, bytes | None]) -> None:
+        for path, data in kept.items():
+            file = self.wt / path
+            if data is None:
+                file.unlink(missing_ok=True)
+            else:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+
     def _restore_test_tree(self, sha: str) -> None:
         git(self.wt, "reset", "-q", "--hard", sha)
         # Git requires a second -f to remove untracked repositories created by test fixtures.
@@ -529,7 +553,8 @@ class Pipeline:
                                "so the build starts without locked tests.\n" + bullets(self.passing_before))
                 elif reason:
                     report += f"\n\n{reason}"
-                result.update(outcome=outcome, reason=reason, sha=sha, files=files, red=red, report=report)
+                result.update(outcome=outcome, reason=reason, sha=sha, files=files, red=red, report=report,
+                              cut_off=bool(out.stopped))
                 return out, outcome, report, sha
 
             self.role("test", "building", number, run, step=step.name)
@@ -540,7 +565,18 @@ class Pipeline:
             if result["outcome"] == NO_TESTS_NEEDED:
                 return {"test_step": step.name, "test_report": result["report"], "feedback": ""}
             feedback = result["reason"]
+            # A try cut off by its limit leaves its tests to the next try, which would otherwise spend most
+            # of its budget rereading what the first one read before writing anything.
+            kept = self._cut_off_tests() if result["cut_off"] and number < TEST_TRIES else {}
             self._restore_test_tree(self.base_sha)
+            if kept:
+                self._put_back(kept)
+                feedback += ("\n\nThe previous try ran out of model calls. Its test files are in the worktree, "
+                             "uncommitted: " + ", ".join(f"`{p}`" for p in sorted(kept)) + ". Continue from "
+                             "them instead of starting again: check them against the contract, finish them, run "
+                             "the test commands and your fixture check, and write your report.")
+                self._event(step.name, f"try {number} ran out of model calls: its test files carry into the "
+                                       f"next try ({', '.join(sorted(kept))})")
         return {"feedback": feedback, "test_failed": True}
 
     def _commit(self, out, message: str, wt: Path | None = None):

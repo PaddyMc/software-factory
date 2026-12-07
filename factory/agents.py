@@ -78,6 +78,7 @@ class Output:
     stopped: str | None = None               # why the loop ended early, e.g. "step limit"
     wants_tools: bool = False                # last model call asked for tools (so it was not finished)
     reasked: bool = False                    # review only: no VERDICT line, so the reviewer was asked once more
+    wrapped_up: bool = False                 # test only: cut off after writing tests, then finished its report
 
 
 class Roles(Protocol):
@@ -352,6 +353,13 @@ REASK = ("Your review ended without a VERDICT line. Reply with your report in th
          "ending with exactly one line: VERDICT: APPROVE or VERDICT: CHANGES.")
 LAND_REASK = ("Your review ended without a VERDICT line. Reply with your report in the format your instructions give,\n"
               "ending with exactly one line: VERDICT: MERGE or VERDICT: HOLD.")
+# The closing message of a test step that ran out of model calls after writing tests. Without it the try is
+# discarded before its tests are checked, however close they were (land-fix-t01's first try had every named
+# test red at step 103 of 110).
+TEST_WRAPUP = (f"You have used every model call this step allows, and you get at most {REASK_STEPS} more. Do not "
+               "write new tests or read more files. If you have not run your fixture check yet, run it now. Then "
+               "write your final report in the format your instructions give, with each FIXTURE_CHECK line, or "
+               "FIXTURE_CHECK: none. If your tests are not ready, end with RESULT: BLOCKED <reason>.")
 
 
 def repository_map(worktree: Path, spec_refs: tuple[str, ...]) -> str:
@@ -691,7 +699,16 @@ class LangChainRoles:
                            else not has_verdict(out.text))
         if step.kind in ("review", "land") and missing_verdict and not verdict_call_failed:
             reask = LAND_REASK if step.kind == "land" else REASK
+            out.reasked = True
             self._reask(ctx, tag, out, history, spec, tools, system, trimmer, steps, reask)
+        if step.kind == "test" and out.stopped == "step limit" and log is not None and log.written:
+            calls = out.steps
+            try:
+                self._reask(ctx, tag, out, history, spec, tools, system, trimmer, steps, TEST_WRAPUP,
+                            note="out of model calls after writing tests: asking for the final report")
+            except Exception as e:     # the try stays unfinished, as it was before the wrap-up
+                ctx.log(tag, f"⚠ wrap-up failed: {clip(f'{type(e).__name__}: {e}', 240)}")
+            out.wrapped_up = out.steps > calls and not out.wants_tools
         cost = f", ${out.cost_usd:.4f}" if out.cost_usd is not None else ""
         refused = f", {out.refused} tool calls refused" if out.refused else ""
         thinking_note = f" ({out.thinking} thinking)" if out.thinking else ""
@@ -723,10 +740,11 @@ class LangChainRoles:
         return reply
 
     def _reask(self, ctx: Ctx, tag: str, out: Output, history: list, spec: str, tools: list, system: str,
-               trimmer: TrimMiddleware | None, steps: int, reask: str = REASK) -> None:
-        """Ask a reviewer once more for its verdict, continuing the conversation with the same tools and prompt."""
-        out.reasked = True
-        ctx.log(tag, "⚠ no VERDICT line: asking once more")
+               trimmer: TrimMiddleware | None, steps: int, reask: str = REASK,
+               note: str = "no VERDICT line: asking once more") -> None:
+        """Ask once more, continuing the conversation with the same tools and prompt for at most REASK_STEPS
+        model calls: a reviewer for its verdict, or a cut-off tester for its final report."""
+        ctx.log(tag, f"⚠ {note}")
         ctx.record({"type": "reask", "content": reask})
         messages = _answered(history)
         history.append(HumanMessage(reask))

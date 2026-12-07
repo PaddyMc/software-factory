@@ -2139,6 +2139,78 @@ def test_unfinished_or_unchecked_tests_never_reach_the_builder(
     assert git(wt, "status", "--porcelain") == ""
 
 
+def _step_limited_tester(repo):
+    _test_flow(repo, planner=False, strict=True)
+    _flow_config(repo, "flow: strict\ntest_paths: ['tests/**']\nmax_steps: {test: 1}\n")
+
+
+def test_a_tester_cut_off_after_writing_tests_finishes_its_report_in_a_wrap_up_turn(
+        factory_repo, home, fake_gh, monkeypatch):
+    _step_limited_tester(factory_repo)
+    plays = scripts(review_verdicts=["APPROVE"])
+    report = "Wrote tests/test_greet.py for the greeting.\nFIXTURE_CHECK: none"
+    plays["TESTER"] = [call("write_file", path="tests/test_greet.py", content=TEST), AIMessage(report)]
+    calls = _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    assert db.task("demo-t01")["status"] == "pr_open"
+    tests = [r for r in db.runs("demo-t01") if r["role"] == "test"]
+    # The one allowed call wrote the tests; the wrap-up's call wrote the report, and the checks then ran.
+    assert [(r["attempt"], r["outcome"]) for r in tests] == [(1, "committed (step limit)")]
+    assert [c for c in calls if c[0] == "TESTER"] == [("TESTER", 0), ("TESTER", 1)]
+    assert tests[0]["report"].startswith(report) and "# Red check" in tests[0]["report"]
+    assert git(factory_repo, "show", f"{tests[0]['sha']}:tests/test_greet.py") == TEST.strip()
+    events = [json.loads(line) for line in open(tests[0]["transcript"])]
+    assert {"type": "reask", "content": agents.TEST_WRAPUP} in [
+        {k: e.get(k) for k in ("type", "content")} for e in events]
+
+
+def test_a_tester_cut_off_before_writing_gets_no_wrap_up(factory_repo, home, fake_gh, monkeypatch):
+    _step_limited_tester(factory_repo)
+    plays = scripts(review_verdicts=[])
+    plays["TESTER"] = [call("read_file", path="docs/plans/demo/demo.md"), AIMessage("FIXTURE_CHECK: none")]
+    calls = _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 1
+
+    runs = open_db(home).runs("demo-t01")
+    assert [r["outcome"] for r in runs] == ["unfinished (step limit)"] * 2
+    assert [c for c in calls if c[0] == "TESTER"] == [("TESTER", 0)] * 2     # one call per try, no wrap-up
+
+
+def test_a_cut_off_testers_files_carry_into_the_next_try(factory_repo, home, fake_gh, monkeypatch):
+    _step_limited_tester(factory_repo)
+    plays = scripts(review_verdicts=["APPROVE"])
+    # Try 1 writes the tests with its one call, then spends its wrap-up running a scratch command and never
+    # reports. Try 2 only reports: the tests it commits are the ones try 1 left.
+    first_try = [call("write_file", path="tests/test_greet.py", content=TEST),
+                 call("run", command="printf 'scratch\\n' > notes.txt")]
+    second_try = [AIMessage("The previous try's tests cover the greeting.\nFIXTURE_CHECK: none")]
+    tester_models = []
+
+    def model(spec):
+        if spec == "fake:tester":       # try 1's step, try 1's wrap-up, then try 2's step
+            tester_models.append(spec)
+            return ScriptedModel(plays={**plays, "TESTER": first_try if len(tester_models) <= 2 else second_try})
+        return ScriptedModel(plays=plays)
+
+    monkeypatch.setattr(agents, "build_model", model)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    assert db.task("demo-t01")["status"] == "pr_open"
+    tests = [r for r in db.runs("demo-t01") if r["role"] == "test"]
+    assert [r["outcome"] for r in tests] == ["unfinished (step limit)", "committed"]
+    message = next(json.loads(line)["content"] for line in open(tests[1]["transcript"])
+                   if json.loads(line)["type"] == "human")
+    assert "The previous try ran out of model calls" in message and "`tests/test_greet.py`" in message
+    # Only files under test_paths carry over: try 1's scratch notes.txt went with the reset.
+    sha = tests[1]["sha"]
+    assert git(factory_repo, "diff-tree", "--no-commit-id", "--name-only", "-r", sha) == "tests/test_greet.py"
+    assert git(factory_repo, "show", f"{sha}:tests/test_greet.py") == TEST.strip()
+    assert "carry into the next try (tests/test_greet.py)" in (home / "logs/demo-t01.log").read_text()
+
+
 def test_fixture_control_must_pass_on_final_test_files_before_lock(
         factory_repo, home, fake_gh, monkeypatch):
     _test_flow(factory_repo, planner=False, strict=True)
