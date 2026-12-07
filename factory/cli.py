@@ -804,6 +804,8 @@ def cmd_status(a) -> int:
     if a.json:
         print(json.dumps([dict(r) | {"detail": _detail(db, r)} for r in rows], indent=2))
         return 0
+    if worker := observe.worker_line(db, factory_home()):
+        print(worker)
     if not rows:
         print(f"no tasks in {a.plan}" if a.plan else "no tasks yet — `factory sync` loads every contract from the plans")
     for name, rs in observe.plan_groups(db, rows):
@@ -896,6 +898,20 @@ def cmd_transcript(a) -> int:
             print(observe.render_transcript(path, full=a.full))
         print()
     return 0
+
+
+def cmd_start(a) -> int:
+    """Run every selected plan as one persistent foreground board worker."""
+    from . import worker
+
+    root = repo_root()
+    try:
+        cfg = C.load(root)
+        worker.selected_plans(root, cfg, a.plan)
+    except (C.ConfigError, contracts.ContractError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    return worker.run(root, factory_home(), a)
 
 
 def cmd_sync(a) -> int:
@@ -1118,6 +1134,21 @@ def _stop_plan(db, home: Path, root: Path, plan: Path, wait: float) -> int:
 
 
 def cmd_stop(a) -> int:
+    if a.target == "worker":
+        from . import worker
+
+        home = factory_home()
+        current = worker.live_worker(home)
+        path = home / worker.WORKER_FILE
+        if current is None:
+            path.unlink(missing_ok=True)
+            print("nothing to stop: no worker is running")
+            return 0
+        _stop_pid(current["pid"], a.wait)
+        path.unlink(missing_ok=True)
+        print(f"stopped worker (pid {current['pid']})")
+        return 0
+
     db = _db()
     row = db.task(a.target)
     if row is not None:
@@ -1386,6 +1417,16 @@ def cmd_bench_cases(a) -> int:
     return 0
 
 
+def _budget(value: str) -> float:
+    try:
+        budget = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number") from None
+    if budget <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return budget
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="factory", description="plan -> build -> review -> verify -> PR, per task; "
                                                          "`factory run <plan>` runs a whole plan")
@@ -1430,6 +1471,25 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--notify", action="store_true", help="desktop notification (notify-send) when the run ends")
     s.add_argument("--flow", help="the agent flow to run (a key of `flows`; default: the config's `flow`)")
     s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("start", help="keep every selected plan moving as a foreground board worker")
+    s.add_argument("--budget", type=_budget, required=True, metavar="USD",
+                   help="required total spend per UTC day, in USD (greater than 0)")
+    s.add_argument("--plan", action="append", default=[], metavar="NAME",
+                   help="only this plan (a plan's file name without .md); repeatable")
+    s.add_argument("--parallel", type=int, default=3, metavar="N", help="max task runs at once (default: 3)")
+    s.add_argument("--poll", type=float, default=120, metavar="SECONDS",
+                   help="seconds between contract syncs and GitHub refreshes (default: 120)")
+    s.add_argument("--until-idle", action="store_true", help="exit 0 once nothing runs or can start")
+    s.add_argument("--base", help="base branch for the worktree and PR (default: trunk, else current branch)")
+    s.add_argument("--flow", help="the agent flow to run (a key of `flows`; default: each plan's flow)")
+    s.add_argument("--model", help="override every role's model, e.g. openrouter:z-ai/glm-5.3")
+    s.add_argument("--max-cost", type=float, help="abort a task once it has cost this many USD")
+    s.add_argument("--max-attempts", type=int, default=3, help="max build attempts (review/gate loops)")
+    s.add_argument("--network-for", help="comma list of task ids that get --network")
+    s.add_argument("--skip-gates", default="", help="comma list, e.g. e2e_tests (recorded in the PR body)")
+    s.add_argument("--no-sandbox", action="store_true", help="run commands without bubblewrap (unsafe)")
+    s.set_defaults(fn=cmd_start, network=False, no_pr=False, full_e2e=False, notify=False)
 
     s = sub.add_parser("bench", help="evaluate agent flows and models on fixture cases")
     bench_sub = s.add_subparsers(dest="bench_cmd", required=True)

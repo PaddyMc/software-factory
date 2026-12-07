@@ -422,9 +422,16 @@ class Pipeline:
     def _test_try(self, ctx: Ctx):
         """Run the tester once, then prove at least one acceptance command is red at its commit."""
         out = self.roles.step(self.test_step, ctx)
+        empty = ((), (), ())
+        if out.stopped:
+            reason = f"The tester stopped at its {out.stopped} before finishing its acceptance checks."
+            return out, "unfinished", reason, None, *empty
+        blocked = re.search(r"^RESULT: BLOCKED\b(.*)\Z", out.text.rstrip(), re.M)
+        if blocked:
+            reason = "The tester reported an unresolved acceptance check. " + blocked.group(1).strip()
+            return out, "unfinished", reason.rstrip(), None, *empty
         git(self.wt, "add", "-A")
         paths = git(self.wt, "diff", "--cached", "--name-only", self.base_sha).splitlines()
-        empty = ((), (), ())
         if not paths:
             if self.passing_before:
                 return out, NO_TESTS_NEEDED, "", None, *empty
@@ -436,6 +443,9 @@ class Pipeline:
             return out, "out-of-scope", reason, None, *empty
         git(self.wt, "commit", "-q", "-m", f"factory({self.task.id}): acceptance tests")
         sha = git(self.wt, "rev-parse", "HEAD")
+        problem = self._fixture_check_failure(out, sha)
+        if problem:
+            return out, "fixture-check-failed", problem, None, *empty
         red, passing = [], []
         for command in self._acceptance_commands(sha):
             result = self.sandbox.run(command)
@@ -450,8 +460,33 @@ class Pipeline:
             return out, "not-red", "the tests pass before the change", None, *empty
         return out, "committed", "", sha, tuple(paths), tuple(red), tuple(passing)
 
-    def _restore_test_base(self) -> None:
-        git(self.wt, "reset", "-q", "--hard", self.base_sha)
+    def _fixture_check_failure(self, out: agents.Output, sha: str) -> str:
+        """Check the tester's declared fixture controls independently of the expected red tests."""
+        checks = [line.removeprefix("FIXTURE_CHECK:").strip() for line in out.text.splitlines()
+                  if line.startswith("FIXTURE_CHECK:")]
+        if "none" in checks:
+            return "" if checks == ["none"] else "Report either fixture check commands or FIXTURE_CHECK: none."
+        if not checks:
+            return ("Missing FIXTURE_CHECK. Report the passing fixture setup command, or "
+                    "FIXTURE_CHECK: none if the tests create or transform no fixtures.")
+        ran = dict(out.log.commands)
+        for command in dict.fromkeys(checks):
+            # Only replay commands actually allowed and run by this tester in this try.
+            if command not in ran:
+                return f"Run the fixture check with the run tool before reporting it: {command!r}."
+            if ran[command] != 0:
+                return f"The tester's fixture check failed (exit {ran[command]}): {command}"
+            result = self.sandbox.run(command)
+            changed = git(self.wt, "diff", "--name-only", sha)
+            self._restore_test_tree(sha)
+            if changed:
+                return f"The fixture check changed committed files: {changed}. Use a temporary fixture: {command}"
+            if verification.classify(command, result.code, result.output) != verification.PASS:
+                return f"The fixture check must pass on the final tests: {command}\n{result.output[-1000:]}"
+        return ""
+
+    def _restore_test_tree(self, sha: str) -> None:
+        git(self.wt, "reset", "-q", "--hard", sha)
         # Git requires a second -f to remove untracked repositories created by test fixtures.
         git(self.wt, "clean", "-q", "-ffd")
 
@@ -462,7 +497,7 @@ class Pipeline:
         commands = self._acceptance_commands(self.base_sha)
         passing = all(verification.classify(c, (r := self.sandbox.run(c)).code, r.output) == verification.PASS
                       for c in commands)
-        self._restore_test_base()
+        self._restore_test_tree(self.base_sha)
         return tuple(commands) if commands and passing else ()
 
     def test(self, s: State) -> State:
@@ -492,6 +527,8 @@ class Pipeline:
                 elif outcome == NO_TESTS_NEEDED:
                     report += ("\n\n# Red check\n\nNo tests written: these commands already pass before the change, "
                                "so the build starts without locked tests.\n" + bullets(self.passing_before))
+                elif reason:
+                    report += f"\n\n{reason}"
                 result.update(outcome=outcome, reason=reason, sha=sha, files=files, red=red, report=report)
                 return out, outcome, report, sha
 
@@ -503,7 +540,7 @@ class Pipeline:
             if result["outcome"] == NO_TESTS_NEEDED:
                 return {"test_step": step.name, "test_report": result["report"], "feedback": ""}
             feedback = result["reason"]
-            self._restore_test_base()
+            self._restore_test_tree(self.base_sha)
         return {"feedback": feedback, "test_failed": True}
 
     def _commit(self, out, message: str, wt: Path | None = None):

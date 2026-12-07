@@ -33,6 +33,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 26 | Nothing reviews a promotion as a whole: each task is reviewed alone, and `dev` goes into `main` on a list of tasks. Planned: [release-review](docs/plans/release-review.md) | medium | 23 (shipped) |
 | 27 | `factory land` waits on every blocked PR: a conflict, failing CI, a hold or a branch behind `dev` needs someone to run `factory run`. Planned: [land-fix](docs/plans/land-fix.md) | medium | 23 (shipped) |
 | 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
+| 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
 
 ## 1. Act on human PR review comments
 
@@ -354,3 +355,13 @@ On this repository's board (2026-11-30), 87 of 3,364 `run` calls were cut: 37 di
 - A cut result keeps the first 50 and last 150 lines, at most 20,000 characters, with one marker line saying what was left out.
 - The whole output is saved beside the run's transcript, where the agent can grep it or read a range; `git_diff` gets the same marker and saved file.
 - An agent's `run` timeout is clamped at 1,800 seconds, the gates' limit.
+
+## 29. Flows are half code, half config
+
+**Gap.** `default` and `strict` are Python objects in `factory/flows.py` that `factory/config.py` adds to every config, and a config may not redefine them. This repository runs `flow: strict`, but its config doesn't show strict's steps, and a new repository runs a five-step `default` its config never mentions.
+
+**Plan.** [docs/plans/flows-config.md](docs/plans/flows-config.md) (planned 2026-12-01, task `flows-config-t01`, ready now; `security-review-t06` waits for it):
+- Every flow is read from `flows:`. A config without `flows:` runs one fallback, `default`: build, then review, then the gates.
+- `flow:` is required whenever `flows:` is set.
+- This repository's config writes out today's `default` and `strict`, and the template offers them to copy, so nothing here runs differently.
+- security-review's `secure` flow is offered in the template instead of being built in.

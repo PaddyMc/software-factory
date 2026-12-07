@@ -583,6 +583,11 @@ class LangChainRoles:
         ]
         if step.kind == "review" and step.prove:
             parts.insert(3, (proof_rules(), False))
+        if step.kind == "test":
+            parts.insert(3, ("For new tests, report each independent fixture setup check on its own line as "
+                             "FIXTURE_CHECK: <command> after running it. If the tests create or transform "
+                             "no fixtures, write FIXTURE_CHECK: none. If setup is unresolved, end with "
+                             "RESULT: BLOCKED <reason>.", False))
         system = "\n\n".join(text for text, _ in parts if text)
         version = prompt_version(text for text, per_task in parts if text and not per_task)
         tools, default_message, log = self._kit(step, ctx)
@@ -746,8 +751,7 @@ class LangChainRoles:
 
 
     def _kit(self, step: Step, ctx: Ctx) -> tuple[list, str, ToolLog | None]:
-        """A step kind's tools and task message (exactly what its role method builds today), plus the
-        build kind's ToolLog, attached to the Output after the run."""
+        """A step's tools and task message, plus the test or build tool log when needed."""
         guard = self._guard(ctx)
         cap = READ_CAP if "trim" in step.loop else None
         if step.kind == "plan":
@@ -769,7 +773,7 @@ class LangChainRoles:
                         "check this task's deliverable just to turn a command red.")
             if ctx.feedback:
                 msg += f"\n\n# Feedback to address first\n\n{ctx.feedback}"
-            return tools, msg, None
+            return tools, msg, log
         if step.kind == "build":
             log = ToolLog()
             tools = (read_tools(ctx.worktree, guard, cap) + write_tools(ctx.worktree, guard, log)
@@ -781,7 +785,8 @@ class LangChainRoles:
                     + _bullets(f"`{path}`" for path in ctx.test_files)
                     + "\n\nThese commands fail until the change is built and must pass at the candidate:\n"
                     + _bullets(f"`{command}`" for command in ctx.red_commands)
-                    + "\n\nThose files may gain lines, but no line the test step wrote may change or be removed. "
+                    + "\n\nYou may add lines. Every line already in these files at the test commit is locked, "
+                      "including lines that predate the test step. "
                       "The `acceptance_untouched` gate fails a candidate that changes or removes one.\n\n"
                       "If a test contradicts the contract, do not edit it. Report the contradiction in your final "
                       "message with `RESULT: BLOCKED` and the reason."
