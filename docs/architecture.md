@@ -370,7 +370,7 @@ An open `pr_open` PR is **ready** only when all of these hold:
 - its contract is not `risk: high` and it changes no `.factory/` or `.github/` file and none of the configured `guidance` files; and
 - its lander holds have not exceeded `land.max_holds`.
 
-A dry run, or a watch event when the reason changes, explains why a PR is not ready. **Waits** means the factory can make progress later: the PR is stacked, GitHub has not computed mergeability, it conflicts with the trunk, its CI is running or failed, its head has no required checks, or its board status is not `pr_open`. **Human** means a person must decide: the PR targets another branch, someone else pushed its head, or its holds exceeded the cap.
+A dry run, or a watch event when the reason changes, explains why a PR is not ready. **Waits** means the factory can make progress later: the PR is stacked, GitHub has not computed mergeability, it conflicts with the trunk, its CI is running or failed, its head has no required checks, it is behind the trunk, or its board status is not `pr_open`. Land starts fixes for conflicts, failed CI and its own HOLDs as described below. **Human** means a person must decide: the PR targets another branch, a human review requests changes, someone else pushed its head, or either automatic-rework cap has been reached.
 
 `risk: high` contracts and PRs changing `.factory/`, `.github/` or a `guidance` file are **human-only**. The lander still reviews the head and posts its report, but the factory never merges the PR. A human merges or closes it. Other factory PRs are ready for the lander only after the readiness checks above.
 
@@ -392,7 +392,32 @@ After a merge, the factory refreshes the board, records the landing and **restac
 
 ### Holds and their cap
 
-A lander `HOLD` comments on the PR and marks it `changes_requested`; `factory run TASK` addresses the findings just as it addresses a human review. `land.max_holds` (default **2**) caps these automatic rework requests per fresh build. The next hold leaves the PR open for a human, with a `held N times by the lander` note: merge it, close it, or use `factory run TASK --force` to start a fresh build. A new candidate answering an earlier hold is reviewed at its own head; the cap prevents an unbounded hold/rework loop.
+A lander `HOLD` comments on the PR and marks it `changes_requested`; the fix flow below, or a manual `factory run TASK`, addresses the findings just as it addresses a human review. `land.max_holds` (default **2**) caps these automatic rework requests per fresh build. The next hold leaves the PR open for a human, with a `held N times by the lander` note: merge it, close it, or use `factory run TASK --force` to start a fresh build. A new candidate answering an earlier hold is reviewed at its own head; the cap prevents an unbounded hold/rework loop.
+
+### Fixes
+
+After landing everything ready in a pass, `factory land` clears the remaining factory-made blockers itself. It starts a **background fix** for each selected task with a **conflict with the trunk**, **failing CI**, or a **lander HOLD**. A review request from a human still goes to a maintainer, and so does a PR someone else's push changed. Land also waits for a human at either cap: `land.max_fixes` (default **2**) is the number of land-started fixes per fresh build, and the HOLD after `land.max_holds` (default **2**) is not turned into another rework request. The note `fixed N times by factory land` identifies the first cap; `held N times by the lander` identifies the second. Fix the PR by hand, run `factory run TASK` to address its blocker, or start a fresh build with `factory run TASK --force`, which resets both counts.
+
+**A PR that is only behind the trunk needs no agent.** Land replays at most one otherwise-ready behind PR per pass, before it reviews the rest: it rebases the candidate onto the fetched trunk, runs no model or agent step, and pushes the rebased branch with a lease on its old head. If the old head's newest lander verdict was `MERGE` and the rebase is patch-identical, that verdict carries to the new head. The fresh head still needs its own CI and gates, and a later pass merges only after those pass; a carried `MERGE` is not permission to skip them. If the commits do not apply, the PR becomes `conflict` and can enter the ordinary fix flow. The one-replay rule stops one pass from merging a queue of heads that CI and the lander have not seen.
+
+The quick fix is the third built-in flow:
+
+```yaml
+fix:
+  - {name: fixer, kind: build, loop: [map, trim, nudge]}
+  - gates
+  - {name: fix-review, kind: review, loop: [trim]}
+```
+
+1. The **fixer** gets the existing conflict, CI or HOLD brief and makes the smallest change that removes it. Its shipped prompt is `factory/prompts/fixer.md`, overridable by `.factory/agents/fixer.md`; inspect the effective prompt with `factory prompt fixer --flow fix`. The default limit is **60 model calls**, with the repository map, context trimming and repetition nudges. The pipeline commits what it leaves; the agent never pushes. Its prompt tells it not to edit tests; a conflict resolution must keep both sides.
+2. The **gates** run the contract's verification, unit tests, applicable e2e tests and other configured checks. Failure returns its output to the fixer; the same failure twice ends the run without spending a third attempt.
+3. The **fix reviewer** checks only the new diff against the original blocker. Its shipped prompt is `factory/prompts/fix-review.md`, overridable by `.factory/agents/fix-review.md`; inspect it with `factory prompt fix-review --flow fix`. It has **40 model calls** by default and context trimming. `CHANGES` sends one feedback round to the fixer, for **two attempts in total**. There is no verifier or PR-summary model call.
+
+The flow reuses the open PR, its branch and its base rather than starting a fresh build or opening another PR. Its push is force-with-lease on the old candidate; another push stops it. `factory run TASK --flow fix` accepts only `conflict`, `ci_failed` and `changes_requested`; it refuses `queued`, `failed` and `pr_open` with `the fix flow reworks an open PR: TASK is STATUS`. Use `factory show TASK --step fixer`, `--step gates` and `--step fix-review` to read the three reports. When the fix lands on the PR, fresh CI, head gates and a new lander review still decide whether it merges.
+
+Each land-started fix is a child running `factory run TASK --flow fix --max-cost land.fix_max_cost`, with the relevant run flags inherited. The default **`land.fix_max_cost` is 3 USD per run**; the fixer and fix reviewer spend from the same configured provider accounts as other runs. Children are selected in plan order, and **`land.fix_parallel` (default 2)** caps how many one land process runs at once; it is a concurrency limit, not another reason to stop fixing. A task whose own process is still running is skipped rather than given a second child.
+
+Fix children start detached in their own sessions. The one-shot command starts the selected fixes and returns without waiting for them; `--watch` also reaps finished children and logs their final statuses. The next refresh sees their new PR heads, and the normal landing gates apply again. Neither a fix child nor its model can merge a PR.
 
 ### Watching and promotion
 
@@ -502,7 +527,7 @@ No agent can commit, push, call `gh`, run `factory`, or touch the database. The 
 
 ## Agent flows
 
-A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the default for runs. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. The built-in `default` flow — plan, build, review, gates, verify — is today's pipeline and can't be redefined. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
+A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the default for runs. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. The three built-in flows are **`default`**, **`strict`** and **`fix`**, and none can be redefined. `default` — plan, build, review, gates, verify — is today's pipeline; `strict` adds the stricter test, loop and proof behaviours; `fix` is the short fixer → gates → fix-review loop for an existing blocked PR, described under [Fixes](#fixes). A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
 
 ```mermaid
 flowchart TD
@@ -576,7 +601,7 @@ task spends more of its budget up front.
 
 ### The strict flow
 
-Beside `default`, `strict` is the second built-in flow; neither can be redefined. Choose it with `flow: strict` or `factory run TASK --flow strict`. It combines every stricter behaviour and has no planner:
+`strict` is the second built-in flow. Choose it with `flow: strict` or `factory run TASK --flow strict`. It combines every stricter behaviour and has no planner:
 
 ```yaml
 strict:                                        # built in, like `default`; it can't be redefined
