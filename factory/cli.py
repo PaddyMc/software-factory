@@ -165,6 +165,7 @@ def cmd_run_one(a) -> int:
     except C.ConfigError as e:
         print(e, file=sys.stderr)
         return 1
+    fix_flow = flow.name == "fix"
     if _refuse_test_step_without_paths(flow, cfg):
         return 1
     errs = contracts.validate_tasks([task], contracts.load_all(root))
@@ -184,6 +185,9 @@ def cmd_run_one(a) -> int:
     db = _db()
     db.upsert_task(task)
     row = db.task(task.id)
+    if fix_flow and row["status"] not in ("conflict", "ci_failed", "changes_requested"):
+        print(f"the fix flow reworks an open PR: {task.id} is {row['status']}", file=sys.stderr)
+        return 2
     if row["status"] in ACTIVE + ("pr_open", "merged") and not a.force:
         print(f"{task.id} is {row['status']}; use --force to run again", file=sys.stderr)
         return 1
@@ -202,9 +206,9 @@ def cmd_run_one(a) -> int:
                 remove_worktree(candidate, root)
     resolution = rework = None
     try:
-        if row["status"] == "conflict" and not a.force:    # resolve the open PR's conflicts; --force rebuilds it
+        if row["status"] == "conflict" and (not a.force or fix_flow):  # --force rebuilds only other flows
             wt, base_sha, pr_base, trunk, stacked, resolution = _replay(db, root, home, row)
-        elif row["status"] == "ci_failed" and not a.force:  # fix the open PR's failing CI; --force rebuilds it
+        elif row["status"] == "ci_failed" and (not a.force or fix_flow):  # --force rebuilds only other flows
             from .stack import restack
             if (moved := restack(db, root, home, task.id)) and (now := db.task(task.id)["status"]) != "ci_failed":
                 # The failure may have been its dependency's: CI judges the new head first.
@@ -219,7 +223,7 @@ def cmd_run_one(a) -> int:
             wt, rework = fix
             base_sha, pr_base = row["base_sha"], row["base_ref"]
             stacked = [d for d in (row["stacked_on"] or "").split(",") if d and db.task(d)["status"] != "merged"]
-        elif row["status"] == "changes_requested" and not a.force:  # address the reviews; --force rebuilds it
+        elif row["status"] == "changes_requested" and (not a.force or fix_flow):  # --force rebuilds other flows
             from .stack import restack
             if (moved := restack(db, root, home, task.id)) and (now := db.task(task.id)["status"]) != "changes_requested":
                 # A dependency merged or moved; if that ended in a conflict, resolve it instead of reworking.

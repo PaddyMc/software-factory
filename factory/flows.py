@@ -20,7 +20,7 @@ KINDS = ("plan", "test", "build", "review", "verify", "gates")
 LOOP = ("trim", "map", "nudge", "resume")
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 RESERVED = ("resolve", "ci", "pr", "human_review", "planner", "tester", "builder", "reviewer", "verifier",
-            "select", "selector", "land", "lander")
+            "select", "selector", "land", "lander", "fixer", "fix-review")
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,13 @@ STRICT = Flow("strict", (
     Step("gates", "gates"),
     Step("review", "review", prove=True, loop=("trim",)),
     Step("verify", "verify"),
+))
+
+# A rework of an existing PR: one small fix, the gates, then a review of that fix. No verifier.
+FIX = Flow("fix", (
+    Step("fixer", "build", max_steps=60, loop=("map", "trim", "nudge")),
+    Step("gates", "gates"),
+    Step("fix-review", "review", max_steps=40, loop=("trim",)),
 ))
 
 
@@ -113,7 +120,7 @@ def validate(flow: str, steps: tuple[Step, ...]) -> None:
     """The rules a flow's steps must satisfy; every error names the flow and the offending step."""
     if not NAME_RE.match(flow):
         raise ConfigError(f"flows.{flow}: flow names must match {NAME_RE.pattern}")
-    if flow in ("default", "strict"):
+    if flow in ("default", "strict", "fix"):
         raise ConfigError(f"flows.{flow}: the built-in `{flow}` flow cannot be redefined")
     seen: set[str] = set()
     for s in steps:

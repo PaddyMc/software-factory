@@ -32,8 +32,8 @@ class ConfigError(ValueError):
 
 
 def _default_flows() -> dict[str, Flow]:
-    from .flows import DEFAULT, STRICT            # lazy: flows.py imports ConfigError from this module
-    return {"default": DEFAULT, "strict": STRICT}
+    from .flows import DEFAULT, FIX, STRICT       # lazy: flows.py imports ConfigError from this module
+    return {"default": DEFAULT, "strict": STRICT, "fix": FIX}
 
 
 @dataclass(frozen=True)
@@ -201,7 +201,7 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
                                 require_checks=require_checks)
     from . import flows as F                                  # lazy: flows.py imports ConfigError from this module
     defined = F.parse_flows(d["flows"]) if d.get("flows") is not None else {}
-    kw["flows"] = {**defined, "default": F.DEFAULT, "strict": F.STRICT}  # the built-in flows always exist
+    kw["flows"] = {**defined, "default": F.DEFAULT, "strict": F.STRICT, "fix": F.FIX}  # built-ins always exist
     kw["flow"] = str(d.get("flow") or "default")
     if kw["flow"] not in kw["flows"]:
         raise ConfigError(f"flow: unknown flow {kw['flow']} (flows: {', '.join(sorted(kw['flows']))})")
