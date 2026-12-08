@@ -617,7 +617,8 @@ class Pipeline:
         self.db.update(self.task.id, attempts=1)
         ctx = self.ctx({**s, "plan": plan, "attempt": 1}, resolution=r.brief)
         self.role("resolve", "building", 1,
-                  lambda: self._commit(self.roles.resolve(ctx, self.build_steps[0]), message))
+                  lambda: self._commit(self.roles.resolve(ctx, self.build_steps[0]), message),
+                  step="fixer" if self.opts.flow.name == "fix" else "resolve")
         sha = git(self.wt, "rev-parse", "HEAD")
         if sha == self.base_sha:
             return {"plan": plan, "attempt": 1, "sha": sha, "verdict": "CHANGES",

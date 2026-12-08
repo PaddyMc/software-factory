@@ -330,7 +330,7 @@ def test_a_conflict_fix_runs_the_fixer_gates_and_fix_review_and_pushes_the_pr(fa
 
     rework = [r for r in db.runs("demo-t01") if r["flow"] == "fix"]
     assert [(r["role"], r["step"], r["outcome"]) for r in rework] == [
-        ("resolve", "resolve", "committed"),                            # the fixer, on the conflict brief
+        ("resolve", "fixer", "committed"),                             # the fixer, on the conflict brief
         ("verify", "gates", "pass"),                                    # then the gates
         ("review", "fix-review", "APPROVE"),                            # then fix-review: no verifier
         ("pr", "pr", "opened"),
