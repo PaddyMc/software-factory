@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import socket
 import subprocess
@@ -12,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import prbody
+from . import github, prbody
 
 
 RECENT_CLAIM_SECONDS = 1800
@@ -70,8 +71,8 @@ def _error(result: subprocess.CompletedProcess) -> str:
 
 
 def _remote_head(root: Path, remote: str, branch: str) -> str | None:
-    result = subprocess.run(["git", "ls-remote", remote, f"refs/heads/{branch}"], cwd=root,
-                            capture_output=True, text=True)
+    result = subprocess.run(["git", *github.git_options(os.environ), "ls-remote", remote,
+                             f"refs/heads/{branch}"], cwd=root, capture_output=True, text=True)
     if result.returncode:
         raise ClaimError(f"can't push the claim: {_error(result)}")
     out = result.stdout.split()
@@ -91,8 +92,8 @@ def _recent_claim(root: Path, remote: str, branch: str, head: str, task_id: str)
     present = subprocess.run(["git", "cat-file", "-e", f"{head}^{{commit}}"], cwd=root,
                              capture_output=True).returncode == 0
     if not present:
-        result = subprocess.run(["git", "fetch", "-q", remote, f"refs/heads/{branch}"], cwd=root,
-                                capture_output=True, text=True)
+        result = subprocess.run(["git", *github.git_options(os.environ), "fetch", "-q", remote,
+                                 f"refs/heads/{branch}"], cwd=root, capture_output=True, text=True)
         if result.returncode:
             raise ClaimError(f"can't inspect {branch}: {_error(result)}")
     message = subprocess.check_output(["git", "show", "-s", "--format=%B", head], cwd=root,
@@ -107,8 +108,9 @@ def _recent_claim(root: Path, remote: str, branch: str, head: str, task_id: str)
 
 
 def _delete(root: Path, remote: str, branch: str, sha: str) -> None:
-    subprocess.run(["git", "push", "-q", f"--force-with-lease=refs/heads/{branch}:{sha}", remote,
-                    f":refs/heads/{branch}"], cwd=root, capture_output=True, text=True)
+    subprocess.run(["git", *github.git_options(os.environ), "push", "-q",
+                    f"--force-with-lease=refs/heads/{branch}:{sha}", remote, f":refs/heads/{branch}"],
+                   cwd=root, capture_output=True, text=True)
 
 
 def _hhmm(value: object) -> str:
@@ -157,8 +159,8 @@ def create(root: Path, home: Path, task, base_ref: str, base_sha: str, remote: s
         if _open_pr(root, branch) is None and not _recent_claim(root, remote, branch, head, task.id):
             expected = head
     lease = f"--force-with-lease=refs/heads/{branch}:{expected}"
-    pushed = subprocess.run(["git", "push", "-q", lease, remote, f"{sha}:refs/heads/{branch}"], cwd=root,
-                            capture_output=True, text=True)
+    pushed = subprocess.run(["git", *github.git_options(os.environ), "push", "-q", lease, remote,
+                             f"{sha}:refs/heads/{branch}"], cwd=root, capture_output=True, text=True)
     if pushed.returncode:
         current = _remote_head(root, remote, branch)
         if current is not None and (not expected or current != expected):
@@ -171,7 +173,8 @@ def create(root: Path, home: Path, task, base_ref: str, base_sha: str, remote: s
     if draft.returncode:
         message = _error(draft)
         _delete(root, remote, branch, sha)
-        if "draft" in message.lower():
+        refusal = message.lower()
+        if "draft pull requests are not supported" in refusal or "draft pull requests are disabled" in refusal:
             print(f"warning: GitHub refused a draft PR ({message}); running without a claim", file=sys.stderr)
             return None
         raise ClaimError(f"can't open the claim draft: {message}")
