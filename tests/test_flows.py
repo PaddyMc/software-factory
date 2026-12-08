@@ -15,7 +15,7 @@ from fake_model import ScriptedModel
 
 def test_without_flows_the_default_flow_is_todays_pipeline():
     cfg = C.parse({})
-    assert cfg.flow == "default" and cfg.flows == {"default": F.DEFAULT, "strict": F.STRICT}
+    assert cfg.flow == "default" and cfg.flows == {"default": F.DEFAULT, "strict": F.STRICT, "fix": F.FIX}
     assert [s.kind for s in F.DEFAULT.steps] == ["plan", "build", "review", "gates", "verify"]
     assert all(s.name == s.kind and s.model is None and s.max_steps is None for s in F.DEFAULT.steps)
 
@@ -154,7 +154,7 @@ def test_default_cannot_be_redefined_and_flow_must_name_a_flow():
     with pytest.raises(C.ConfigError, match="unknown flow nope"):
         C.parse({"flow": "nope", "flows": {"lean": ["build", "review"]}})
     cfg = C.parse({"flow": "lean", "flows": {"lean": ["build", "review"]}})
-    assert cfg.flow == "lean" and set(cfg.flows) == {"lean", "default", "strict"}
+    assert cfg.flow == "lean" and set(cfg.flows) == {"lean", "default", "strict", "fix"}
 
 
 def test_factory_config_prints_the_flows(repo, monkeypatch, capsys):

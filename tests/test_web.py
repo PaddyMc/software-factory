@@ -1488,7 +1488,8 @@ def test_run_form_lists_what_will_run_and_previews_the_command(home, repo, monke
             '<input id="attempts" name="max_attempts" inputmode="numeric" value="3">',
             '<span class="hint">How often review or the gates may send it back.</span>',
             '<label for="flow">Agent flow</label>',
-            '<select id="flow" name="flow"><option selected>default</option><option>strict</option></select>',
+            '<select id="flow" name="flow"><option selected>default</option><option>fix</option>'
+            '<option>strict</option></select>',
             '<span class="hint">From .factory/config.yaml.</span>'):
         assert field in body
     assert ('<div class="cmd" data-preview><code>factory run form --max-cost 5.00 --parallel 3 '

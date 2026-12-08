@@ -142,7 +142,7 @@ def test_plan_flows_name_a_known_flow_for_a_plan():
     # a flow that is neither defined nor built in is refused, the flows listed in sorted order
     with pytest.raises(C.ConfigError) as e:
         C.parse({"flows": {"zeal": ["build", "review"]}, "plan_flows": {"demo": "nope"}})
-    assert str(e.value) == "plan_flows.demo: unknown flow nope (flows: default, strict, zeal)"
+    assert str(e.value) == "plan_flows.demo: unknown flow nope (flows: default, fix, strict, zeal)"
 
     for bad in (["demo"], "demo", {"demo": None}, {"demo": ["strict"]}, {"demo": 3}):
         with pytest.raises(C.ConfigError, match="plan_flows must map plan names to flow names"):
@@ -156,7 +156,7 @@ def test_plan_flows_name_a_known_flow_for_a_plan():
     assert cfg.flow_for("demo", "lean") is cfg.flows["lean"]  # the override wins
     with pytest.raises(C.ConfigError) as e:
         cfg.flow_for("demo", "nope")
-    assert str(e.value) == "unknown flow nope (flows: default, lean, strict)"
+    assert str(e.value) == "unknown flow nope (flows: default, fix, lean, strict)"
 
 
 def test_factory_config_shows_plan_flows(repo, home, monkeypatch, capsys):
