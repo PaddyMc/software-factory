@@ -199,6 +199,32 @@ def load_cases(dirs=None) -> list[Case]:
     return sorted(found.values(), key=lambda case: case.id)
 
 
+def case_split(case: Case) -> str:
+    """Return the suite manifest's split, with unlisted cases on the dev split."""
+    path = case.dir.parent / "suite.yaml"
+    if not path.is_file():
+        return "dev"
+    try:
+        manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as e:
+        raise CaseError(f"{case.id}: cannot read suite.yaml: {e}") from None
+    if manifest is None:
+        return "dev"
+    if not isinstance(manifest, dict):
+        raise CaseError(f"{case.id}: suite.yaml must contain a mapping")
+
+    entry = manifest.get(case.id)
+    entries = manifest.get("cases")
+    if entry is None and isinstance(entries, dict):
+        entry = entries.get(case.id)
+    if entry is None and isinstance(entries, list):
+        entry = next((item for item in entries if isinstance(item, dict)
+                      and case.id in (item.get("id"), item.get("case"), item.get("name"))), None)
+    if not isinstance(entry, dict):
+        return "dev"
+    return str(entry.get("split") or "dev")
+
+
 def materialize(case: Case, dest: Path) -> str:
     """Create the case's starting repository and return its deterministic base commit."""
     dest = Path(dest)

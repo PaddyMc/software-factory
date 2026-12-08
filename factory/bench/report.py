@@ -237,10 +237,18 @@ def header(results: dict) -> str:
     cases = results.get("cases", {})
     variants = results.get("variants", {})
     repeat = _repeat(results)
-    total = sum(float(cell.get("cost_usd") or 0.0) for cell in results.get("cells", []))
+    cells = results.get("cells", [])
+    total = sum(float(cell.get("cost_usd") or 0.0) for cell in cells if not cell.get("reused_from"))
     budget = "" if run.get("max_cost") is None else f" of ${float(run['max_cost']):.2f}"
     lines = [f"bench {run.get('id') or '-'} · {len(cases)} cases · {len(variants)} variants × {repeat} · "
              f"${total:.2f}{budget} · factory {run.get('factory') or '-'}"]
+    reused = [cell for cell in cells if cell.get("reused_from")]
+    baseline = run.get("baseline")
+    if baseline or reused:
+        sources = ", ".join(sorted({cell["reused_from"] for cell in reused}))
+        source = baseline or sources or "unknown"
+        noun = "cell" if len(reused) == 1 else "cells"
+        lines.append(f"reused {len(reused)} {noun} from {source}")
     if not run.get("sandbox", True):
         lines.append("unsandboxed: agents could read the hidden tests")
     _, missing = _expanded(results)
@@ -519,7 +527,7 @@ def list_row(run_id: str, results: dict) -> str:
     variants = results.get("variants", {})
     cells = results.get("cells", [])
     total = len(cases) * len(variants) * _repeat(results)
-    cost = sum(float(cell.get("cost_usd") or 0.0) for cell in cells)
+    cost = sum(float(cell.get("cost_usd") or 0.0) for cell in cells if not cell.get("reused_from"))
     return (f"{run_id}  {run.get('started_at') or '-'}  {len(cases)} cases  {len(variants)} variants  "
             f"{len(cells)}/{total} cells  ${cost:.2f}")
 
