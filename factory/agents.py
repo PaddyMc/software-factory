@@ -26,7 +26,7 @@ from .config import Config
 from .contracts import Task
 from .flows import Flow, Step
 from .log import NullLog, clip
-from .tools import DENIED_COMMANDS, READ_CAP, PathGuard, ToolLog, diff_tool, read_tools, run_tool, write_tools
+from .tools import READ_CAP, PathGuard, ToolLog, denied_pattern, diff_tool, read_tools, run_tool, write_tools
 
 OVERRIDE_DIR = ".factory/agents"                 # per-repository prompt overrides, in the main checkout
 ROLE_FILES = {"plan": "planner", "test": "tester", "build": "builder", "review": "reviewer", "verify": "verifier",
@@ -182,10 +182,14 @@ def _repo_guidance(worktree: Path, files: tuple[str, ...]) -> str:
     return ""
 
 
-def project_rules(cfg: Config) -> str:
-    """What the gates will check beyond the contract, generated from .factory/config.yaml."""
+def project_rules(cfg: Config, tester: bool = False) -> str:
+    """What the gates will check beyond the contract, generated from .factory/config.yaml. The tester's
+    version leaves the session log to the builder: it may write only under test_paths."""
     rules = []
-    if cfg.session_log:
+    if cfg.session_log and tester:
+        rules.append(f"The builder writes this task's session log entry under `{cfg.session_log.rstrip('/')}/`, "
+                     "even when an acceptance criterion names it. Don't write one: the factory discards it.")
+    elif cfg.session_log:
         rules.append(f"Add a session log entry as a NEW file `{cfg.session_log.rstrip('/')}/<today>-<task id>.md` "
                      "(what changed, files, commands run). Don't edit other log files: one file per task keeps "
                      "parallel tasks from conflicting. The session_log gate fails without it.")
@@ -233,10 +237,9 @@ def has_scope_finding(text: str) -> bool:
 
 def run_repros(commands: list[str], sandbox, denied: tuple[str, ...] = ()) -> list[tuple[str, str, str]]:
     """Run each REPRO independently, returning (command, result, output tail) for the Proof section."""
-    patterns = DENIED_COMMANDS + tuple(denied)
     results = []
     for command in commands[:PROVE_MAX]:
-        pattern = next((pat for pat in patterns if re.search(pat, command)), None)
+        pattern = denied_pattern(command, tuple(denied))
         if pattern is not None:
             results.append((command, "denied", f"command matches denied pattern {pattern!r}"))
             continue
@@ -585,7 +588,7 @@ class LangChainRoles:
         parts = [                                    # (text, per_task): per-task parts stay out of the version
             (instructions.strip(), False),
             (contract_block(ctx.task), True),
-            (project_rules(self.cfg), False),
+            (project_rules(self.cfg, tester=step.kind == "test"), False),
             (f"Today: {dt.date.today().isoformat()}. Worktree root is the tools' working directory.", True),
             (_repo_guidance(ctx.worktree, self.cfg.guidance), False),
         ]

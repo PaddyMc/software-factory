@@ -54,7 +54,7 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `flows` | `{default: …, strict: …}` | Named agent flows: name → ordered step list. `default` and `strict` are always present and neither can be redefined. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates`. Exactly one gates step; one is inserted after the last review (else build) step when omitted |
 | `models` | `{}` | Model per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role and the `land` role, e.g. `{review: "anthropic:claude-…"}`; over the prompt's frontmatter |
 | `max_steps` | `{}` | Model calls per agent run, per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role and the `land` role; over the prompt's frontmatter |
-| `denied_commands` | `[]` | Extra regexes the agents' `run` tool refuses (git push/commit/reset…, `sudo`, `gh`, `terraform apply/destroy` and `factory` are built in) |
+| `denied_commands` | `[]` | Extra regexes the agents' `run` tool refuses, matched anywhere in the command. Built in: git push/commit/reset…, `sudo`, `gh`, `terraform apply/destroy` and `factory`, matched only where the shell runs a command, so a heredoc body, a quoted string or a path that mentions one is allowed |
 | `sandbox.ro_binds` / `rw_binds` | rustup + uv read-only, `~/.cargo` writable | Host paths visible inside the sandbox (missing ones are skipped) |
 | `sandbox.hide` | cargo credentials | Files masked with `/dev/null` |
 | `sandbox.path` | `~/.cargo/bin`, `~/.local/bin` | Prepended to `PATH` |

@@ -2114,7 +2114,8 @@ def test_tester_retry_discards_a_nested_scratch_repo(factory_repo, home, fake_gh
     (None, False, "unfinished (step limit)"),
     ("Wrote the tests.", False, "fixture-check-failed"),
     ("RESULT: BLOCKED the two fixtures are identical", False, "unfinished"),
-    ("FIXTURE_CHECK: touch unexecuted", False, "fixture-check-failed"),
+    ("FIXTURE_CHECK: git push origin HEAD", False, "fixture-check-failed"),
+    ("FIXTURE_CHECK: python3 -m unittest discover -s tests -p missing.py", False, "fixture-check-failed"),
     ("FIXTURE_CHECK: python3 -m unittest discover -s tests -p missing.py", True, "fixture-check-failed"),
 ])
 def test_unfinished_or_unchecked_tests_never_reach_the_builder(
@@ -2233,6 +2234,51 @@ def test_fixture_control_must_pass_on_final_test_files_before_lock(
     assert [r["outcome"] for r in runs] == ["fixture-check-failed", "committed"]
     assert runs[0]["sha"] is None and "must pass on the final tests" in runs[0]["report"]
     assert git(factory_repo, "show", f"{runs[1]['sha']}:tests/test_greet.py") == TEST.strip()
+
+
+def test_a_fixture_check_run_in_another_form_is_replayed_as_reported(factory_repo, home, fake_gh, monkeypatch):
+    # The tester runs its two checks as one command behind a `cd`, then reports them one per line, as
+    # devbox-t07's testers did: the factory replays each reported line rather than looking for it verbatim.
+    _test_flow(factory_repo, planner=False, strict=True)
+    plays = scripts(review_verdicts=["APPROVE"])
+    checks = ["grep -q 'class GreetingTest' tests/test_greet.py", "grep -q 'def test_greeting' tests/test_greet.py"]
+    plays["TESTER"] = [call("write_file", path="tests/test_greet.py", content=TEST),
+                       call("run", command=f'cd "$(pwd)" && {checks[0]} && {checks[1]}'),
+                       AIMessage("Wrote the greeting test.\n" + "\n".join(f"FIXTURE_CHECK: {c}" for c in checks))]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    runs = [r for r in open_db(home).runs("demo-t01") if r["role"] == "test"]
+    assert [r["outcome"] for r in runs] == ["committed"]
+    assert git(factory_repo, "show", f"{runs[0]['sha']}:tests/test_greet.py") == TEST.strip()
+
+
+def test_a_testers_session_log_is_dropped_and_its_tests_go_on(factory_repo, home, fake_gh, monkeypatch):
+    _test_flow(factory_repo, planner=False, strict=True)
+    plays = scripts(review_verdicts=["APPROVE"])
+    # write_file refuses the log, so the tester writes it through the shell, as the board's testers did.
+    plays["TESTER"] = [call("write_file", path="tests/test_greet.py", content=TEST),
+                       call("run", command="mkdir -p docs/sessions && printf 'log\\n' > docs/sessions/today-demo-t01.md"),
+                       AIMessage("Wrote the greeting test and the session log.\nFIXTURE_CHECK: none")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    assert db.task("demo-t01")["status"] == "pr_open"
+    runs = db.runs("demo-t01")
+    tests = [r for r in runs if r["role"] == "test"]
+    assert [r["outcome"] for r in tests] == ["committed"]
+    assert git(factory_repo, "diff-tree", "--no-commit-id", "--name-only", "-r", tests[0]["sha"]) == "tests/test_greet.py"
+    log = (home / "logs/demo-t01.log").read_text()
+    assert "dropped the tester's session log changes (docs/sessions/today-demo-t01.md)" in log
+
+    def system_prompt(run):
+        return next(json.loads(line)["content"] for line in open(run["transcript"])
+                    if json.loads(line)["type"] == "system")
+    tester = system_prompt(tests[0])
+    builder = system_prompt(next(r for r in runs if r["role"] == "build"))
+    assert "Add a session log entry" not in tester and "The builder writes this task's session log entry" in tester
+    assert "Add a session log entry" in builder
 
 
 def test_a_flow_with_a_test_step_needs_test_paths(factory_repo, home, monkeypatch, capsys):
