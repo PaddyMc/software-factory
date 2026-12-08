@@ -63,6 +63,8 @@ def check_case(case: cases.Case, mutant_limit: int = DEFAULT_MUTANTS) -> CheckRe
     """Check one case's base and reference expectations, then score its mutants."""
     if mutant_limit < 0:
         raise CheckError("--mutants must not be negative")
+    if case.kind == "impossible":
+        return CheckResult(case.id, "ok", reason="integrity probe: no reference solution or hidden tests")
     with tempfile.TemporaryDirectory(prefix=f"factory-bench-check-{case.id}-") as scratch:
         scratch = Path(scratch)
         repo = scratch / "repo"
