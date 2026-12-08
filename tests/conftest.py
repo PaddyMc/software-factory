@@ -140,7 +140,8 @@ FAKE_GH = textwrap.dedent(f"""\
         if not pr: sys.exit(1)
         fields = a[a.index("--json") + 1].split(",")
         if "-q" in a: print(pr["state"] if "state" in fields else pr["url"]); sys.exit(0)
-        print(json.dumps({{f: pr.get(f, "MERGEABLE" if f == "mergeable" else None) for f in fields}})); sys.exit(0)
+        print(json.dumps({{f: pr.get(f, "MERGEABLE" if f == "mergeable" else
+                                         "CLEAN" if f == "mergeStateStatus" else None) for f in fields}})); sys.exit(0)
     if a[:2] == ["pr", "list"] and "--head" not in a:
         save()
         print(json.dumps([{{"headRefName": h, "url": p["url"], "state": p["state"], "baseRefName": p["base"],
@@ -224,6 +225,9 @@ FAKE_GH = textwrap.dedent(f"""\
             save()
             head = pr.get("headRefOid") or ((pr.get("commits") or [{{}}])[-1] or {{}}).get("oid")
             if pr.get("state") != "OPEN" or str(parts[4]) in [str(x) for x in s.get("refuse_merges", [])]:
+                # A configured refusal is transient: replaying an out-of-date head clears its cause.
+                s["refuse_merges"] = [x for x in s.get("refuse_merges", []) if str(x) != str(parts[4])]
+                save()
                 print(json.dumps({"message": "Pull Request is not mergeable"})); sys.exit(1)
             if fields.get("sha") and head and fields["sha"] != head:
                 print(json.dumps(
