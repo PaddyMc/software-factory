@@ -220,10 +220,8 @@ def test_a_new_pr_is_titled_with_the_verifiers_title(factory_repo, home, fake_gh
     assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
 
     title = "demo-t01: Adds the greeting"
-    state = json.loads(fake_gh.read_text())
-    assert state["prs"]["factory/demo-t01"]["title"] == title
-    create = next(c for c in state["calls"] if c[:2] == ["pr", "create"])
-    assert create[create.index("--title") + 1] == title
+    # the claim opens the PR as a draft titled with the goal; the PR's final title is the verifier's
+    assert json.loads(fake_gh.read_text())["prs"]["factory/demo-t01"]["title"] == title
 
 
 def test_without_a_summary_title_the_pr_is_titled_with_the_goal(factory_repo, home, fake_gh, monkeypatch):
@@ -396,9 +394,12 @@ def test_gate_failures_never_open_a_pr(factory_repo, home, fake_gh, monkeypatch)
     _use_model(monkeypatch, scripts(review_verdicts=[], greeting="bye"))   # verification grep fails every time
     assert main(["run", "demo-t01", "--skip-gates", SKIP, "--max-attempts", "2", *SANDBOX]) == 1
     row = open_db(home).task("demo-t01")
-    assert row["status"] == "failed" and row["pr_url"] is None and "verification" in row["note"]
-    assert not fake_gh.exists() or "factory/demo-t01" not in json.loads(fake_gh.read_text())["prs"]
-    assert git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01") == ""
+    assert row["status"] == "failed" and "verification" in row["note"]
+    pr = (json.loads(fake_gh.read_text())["prs"].get("factory/demo-t01", {})
+          if fake_gh.exists() else {})
+    assert pr.get("isDraft", True)                     # a claim's draft at most, never a ready PR
+    head = git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()
+    assert head and head[0] != row["candidate_sha"]     # the claim commit, never the failed run's candidate
 
 
 def test_rerun_replaces_a_finished_run_and_dependencies_need_a_pr(factory_repo, home, monkeypatch, capsys):
@@ -543,7 +544,7 @@ def test_max_cost_aborts_a_run(factory_repo, home, fake_gh, monkeypatch):
     with pytest.raises(Exception, match="cost limit exceeded"):
         main(["run", "demo-t01", "--skip-gates", SKIP, "--max-cost", "1.0", *SANDBOX])
     row = open_db(home).task("demo-t01")
-    assert row["status"] == "failed" and "cost limit exceeded" in row["note"] and row["pr_url"] is None
+    assert row["status"] == "failed" and "cost limit exceeded" in row["note"]
 
 
 def test_run_target_is_a_task_or_a_plan(factory_repo, home, monkeypatch, capsys):
@@ -2075,7 +2076,7 @@ def test_a_test_step_that_writes_outside_test_paths_is_retried_then_fails_the_ta
 
     db = open_db(home)
     row = db.task("demo-t01")
-    assert row["status"] == "failed" and row["attempts"] == 0 and row["pr_url"] is None
+    assert row["status"] == "failed" and row["attempts"] == 0
     assert "outside test_paths" in row["note"] and "src/greet.txt" in row["note"]
     runs = [(r["role"], r["step"], r["attempt"], r["outcome"]) for r in db.runs("demo-t01")]
     assert runs == [("test", "test", 1, "out-of-scope"), ("test", "test", 2, "out-of-scope")]
@@ -2088,7 +2089,8 @@ def test_a_test_step_that_writes_outside_test_paths_is_retried_then_fails_the_ta
     wt = home / "worktrees/demo-t01"
     assert git(wt, "rev-parse", "HEAD") == row["base_sha"]
     assert git(wt, "status", "--porcelain") == ""
-    assert not fake_gh.exists() or "factory/demo-t01" not in json.loads(fake_gh.read_text())["prs"]
+    pr = (json.loads(fake_gh.read_text())["prs"].get("factory/demo-t01", {}) if fake_gh.exists() else {})
+    assert pr.get("isDraft", True)                     # a claim's draft at most, never opened for review
 
 
 def test_tester_retry_discards_a_nested_scratch_repo(factory_repo, home, fake_gh, monkeypatch):
@@ -2335,7 +2337,7 @@ def test_tests_that_pass_before_the_change_are_rejected(factory_repo, home, fake
 
     db = open_db(home)
     row = db.task("demo-t01")
-    assert row["status"] == "failed" and row["pr_url"] is None
+    assert row["status"] == "failed"
     assert "the test step gave up after 2 tries" in row["note"]
     assert "the tests pass before the change" in row["note"]
     runs = [(r["role"], r["attempt"], r["outcome"]) for r in db.runs("demo-t01")]
@@ -2484,12 +2486,13 @@ def test_a_builder_that_edits_a_locked_test_fails_the_gate(factory_repo, home, f
 
     db = open_db(home)
     row = db.task("demo-t01")
-    assert row["status"] == "failed" and row["pr_url"] is None
+    assert row["status"] == "failed"
     assert "acceptance_untouched" in row["note"] and "tests/test_greet.py" in row["note"]
     gates = next(r for r in db.runs("demo-t01") if r["step"] == "gates")
     assert "acceptance_untouched" in gates["report"]
     assert "tests/test_greet.py: 1 lines removed" in gates["report"]
-    assert not fake_gh.exists() or "factory/demo-t01" not in json.loads(fake_gh.read_text())["prs"]
+    pr = (json.loads(fake_gh.read_text())["prs"].get("factory/demo-t01", {}) if fake_gh.exists() else {})
+    assert pr.get("isDraft", True)                     # a claim's draft at most, never opened for review
 
 
 def test_a_task_without_test_commands_skips_the_test_step(factory_repo, home, fake_gh, monkeypatch):

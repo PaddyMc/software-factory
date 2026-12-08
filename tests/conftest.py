@@ -97,6 +97,11 @@ FAKE_GH = textwrap.dedent(f"""\
     a = sys.argv[1:]
     s["calls"].append(a)
     def save(): json.dump(s, open(state, "w"))
+    def pr_field(pr, head, f):
+        # one PR field as gh names it, so a listing reports isDraft and body when they're asked for
+        if f == "headRefName": return head
+        if f == "baseRefName": return pr.get("base")
+        return pr.get(f)
     def merge_in_origin(s, pr, branch, num, method):
         # GitHub's merge: the PR's head merged into its base in the test's bare origin, with the
         # method, so a merged PR really changes the branch it targeted. The merge commit is returned.
@@ -127,11 +132,15 @@ FAKE_GH = textwrap.dedent(f"""\
                                   text=True).stdout.strip()
     if a[:2] == ["repo", "view"]:    # the repo the api paths resolve {{owner}}/{{repo}} against
         save(); print(json.dumps({{"nameWithOwner": s.get("nameWithOwner", "demo/demo")}})); sys.exit(0)
+    if a[:2] == ["pr", "create"] and "--draft" in a and s.get("refuse_draft_prs"):
+        # GitHub refusing a draft PR, with the message a test puts on the state file
+        save(); print(s["refuse_draft_prs"], file=sys.stderr); sys.exit(1)
     if a[:2] == ["pr", "create"]:
         head = a[a.index("--head") + 1]
         url = f"https://github.test/pr/{{len(s['prs']) + 1}}"
         s["prs"][head] = {{"url": url, "state": "OPEN", "base": a[a.index("--base") + 1],
-                          "title": a[a.index("--title") + 1], "body": a[a.index("--body") + 1]}}
+                          "title": a[a.index("--title") + 1], "body": a[a.index("--body") + 1],
+                          "isDraft": "--draft" in a}}
         save(); print(url); sys.exit(0)
     if a[:2] == ["pr", "view"]:
         key = a[2]
@@ -143,15 +152,22 @@ FAKE_GH = textwrap.dedent(f"""\
         print(json.dumps({{f: pr.get(f, "MERGEABLE" if f == "mergeable" else None) for f in fields}})); sys.exit(0)
     if a[:2] == ["pr", "list"] and "--head" not in a:
         save()
-        print(json.dumps([{{"headRefName": h, "url": p["url"], "state": p["state"], "baseRefName": p["base"],
-                           "mergedAt": p.get("mergedAt"), "mergeCommit": p.get("mergeCommit")}}
-                          for h, p in s["prs"].items()]))
+        fields = (a[a.index("--json") + 1].split(",") if "--json" in a else
+                  ["headRefName", "url", "state", "baseRefName", "mergedAt", "mergeCommit"])
+        print(json.dumps([{{f: pr_field(p, h, f) for f in fields}} for h, p in s["prs"].items()]))
         sys.exit(0)
     if a[:2] == ["pr", "list"]:
-        pr = s["prs"].get(a[a.index("--head") + 1])
+        head = a[a.index("--head") + 1]
+        pr = s["prs"].get(head)
         save()
-        if pr and pr["state"] == "OPEN": print(pr["url"])
-        sys.exit(0)
+        if not pr or pr["state"] != "OPEN":
+            sys.exit(0)
+        if "-q" in a:            # the jq expression extracts the url, as the PR step asks for it today
+            print(pr["url"]); sys.exit(0)
+        if "--json" in a:        # the open PR's fields, as a claim's lookups ask for them
+            fields = a[a.index("--json") + 1].split(",")
+            print(json.dumps([{{f: pr_field(pr, head, f) for f in fields}}])); sys.exit(0)
+        print(pr["url"]); sys.exit(0)
     if a[:2] == ["pr", "edit"]:
         save(); sys.exit(0)
     if a[:2] == ["pr", "comment"]:    # a comment posted through the gh cli instead of the api
@@ -160,6 +176,20 @@ FAKE_GH = textwrap.dedent(f"""\
         if pr is not None:
             pr.setdefault("issue_comments", []).append({{"body": body, "user": {{"login": "you"}}}})
         save(); sys.exit(0)
+    if a[:2] == ["api", "graphql"]:
+        # GraphQL's draft state mutations: markPullRequestReadyForReview makes the PR the query
+        # names ready for review, convertPullRequestToDraft makes it a draft again. The query
+        # names its PR by number: its url (…/pr/N), a pulls/N path, or a PR_<N> id.
+        import re
+        text = " ".join(a[2:])
+        ready, draft = "markPullRequestReadyForReview" in text, "convertPullRequestToDraft" in text
+        ids = re.findall(r"(?:pulls?|pr)/(\\d+)|PR_(\\d+)", text)
+        num = next((x or y for x, y in ids), None)
+        if num is not None and (ready or draft):
+            for pr in s["prs"].values():
+                if pr["url"].endswith("/" + num):
+                    pr["isDraft"] = not ready
+        save(); print(json.dumps({{"data": {{}}}})); sys.exit(0)
     if a[:1] == ["api"] and a[1].endswith("/logs"):    # api repos/{{owner}}/{{repo}}/actions/jobs/N/logs
         log = s.get("logs", {{}}).get(a[1].split("/")[-2])
         save()
@@ -171,6 +201,7 @@ FAKE_GH = textwrap.dedent(f"""\
             for pr in s["prs"].values():
                 if pr["url"].endswith("/" + num):
                     pr.update(a[i + 1].split("=", 1) for i, x in enumerate(a) if x == "-f")
+                    if "state" in pr: pr["state"] = str(pr["state"]).upper()
             save(); sys.exit(0)
         path = a[2] if a[1] == "--paginate" else a[1]
         if any(path.endswith(suf) for suf in s.get("broken", [])):
