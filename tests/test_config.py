@@ -76,6 +76,14 @@ def test_project_rules_describe_the_configured_gates():
     assert "`make test`" in rules
 
 
+def test_the_testers_rules_leave_the_session_log_to_the_builder():
+    cfg = C.parse({"session_log": "docs/sessions"})
+    tester = project_rules(cfg, tester=True)
+    assert "Add a session log entry" not in tester
+    assert "The builder writes this task's session log entry under `docs/sessions/`" in tester
+    assert "Add a session log entry" in project_rules(cfg)
+
+
 def test_trunk_and_land_are_read_with_their_defaults():
     cfg = C.parse({})
     assert cfg.trunk is None and cfg.land is None

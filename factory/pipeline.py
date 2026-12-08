@@ -29,7 +29,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from . import agents, flows, globs
+from . import agents, flows, globs, tools
 from . import gates as G
 from . import github
 from . import prbody
@@ -432,6 +432,14 @@ class Pipeline:
             return out, "unfinished", reason.rstrip(), None, *empty
         git(self.wt, "add", "-A")
         paths = git(self.wt, "diff", "--cached", "--name-only", self.base_sha).splitlines()
+        logs = self._session_log_paths(paths)
+        if logs:
+            # The builder writes the session log, so a tester's entry is dropped and the try goes on without it.
+            git(self.wt, "restore", f"--source={self.base_sha}", "--staged", "--worktree", "--",
+                *(f":(literal){p}" for p in logs))
+            self._event(self.test_step.name, f"dropped the tester's session log changes ({', '.join(logs)}): "
+                                             "the builder writes the session log")
+            paths = [p for p in paths if p not in logs]
         if not paths:
             if self.passing_before:
                 return out, NO_TESTS_NEEDED, "", None, *empty
@@ -460,6 +468,14 @@ class Pipeline:
             return out, "not-red", "the tests pass before the change", None, *empty
         return out, "committed", "", sha, tuple(paths), tuple(red), tuple(passing)
 
+    def _session_log_paths(self, paths: list[str]) -> list[str]:
+        """The changed paths under the configured session log directory that test_paths don't allow."""
+        log_dir = (self.opts.config.session_log or "").strip("/")
+        if not log_dir:
+            return []
+        return [p for p in paths if p.startswith(log_dir + "/")
+                and not globs.matches_any(p, self.opts.config.test_paths)]
+
     def _fixture_check_failure(self, out: agents.Output, sha: str) -> str:
         """Check the tester's declared fixture controls independently of the expected red tests."""
         checks = [line.removeprefix("FIXTURE_CHECK:").strip() for line in out.text.splitlines()
@@ -469,13 +485,12 @@ class Pipeline:
         if not checks:
             return ("Missing FIXTURE_CHECK. Report the passing fixture setup command, or "
                     "FIXTURE_CHECK: none if the tests create or transform no fixtures.")
-        ran = dict(out.log.commands)
         for command in dict.fromkeys(checks):
-            # Only replay commands actually allowed and run by this tester in this try.
-            if command not in ran:
-                return f"Run the fixture check with the run tool before reporting it: {command!r}."
-            if ran[command] != 0:
-                return f"The tester's fixture check failed (exit {ran[command]}): {command}"
+            # The replay is the proof, so a check the tester ran in another form (two checks in one pytest
+            # call, a `cd` before it, over several lines) still counts. It runs only what the run tool allows.
+            pattern = tools.denied_pattern(command, self.opts.config.denied_commands)
+            if pattern is not None:
+                return f"The fixture check runs a command the run tool refuses ({pattern!r}): {command}"
             result = self.sandbox.run(command)
             changed = git(self.wt, "diff", "--name-only", sha)
             self._restore_test_tree(sha)
