@@ -38,6 +38,9 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `land.release` | `main` | The promotion PR's base, which must differ from `trunk`; only a human merges into this release branch |
 | `land.method` | `squash` | Merge method for the trunk: `squash`, `merge` or `rebase` |
 | `land.max_holds` | `2` | Lander HOLDs returned for automatic rework per fresh build; the next hold waits for a human |
+| `land.max_fixes` | `2` | Background fixes `factory land` may start for a task per fresh build, across conflicts, failing CI and lander HOLDs. At this count the task waits for a human; a fresh build resets it |
+| `land.fix_max_cost` | `3` | Dollar budget passed to each land-started fix as `--max-cost`; it covers both agent calls and all of that run's attempts |
+| `land.fix_parallel` | `2` | Maximum background fix children one `factory land` process runs at once. Additional eligible tasks are considered on a later pass when a slot is free; this is a concurrency limit, not a per-task fix cap |
 | `land.require_checks` | `true` | Require at least one finished, passing CI check on a PR head before it can be ready. Trunk checks are always required |
 | `guidance` | `["AGENTS.md", "CLAUDE.md"]` | Repository guidance: the first file that exists is appended to every agent's prompt |
 | `session_log` | — | Directory: every task must add its own `<dir>/<today>-<task id>.md` (`session_log` gate) |
@@ -50,8 +53,8 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `lockfiles` | common lockfiles | Files the `diff` gate notes when they change |
 | `dependency_sources` | cargo registry and git sources, rustup toolchains | Directories the agents' file tools may also read, by absolute path (never write) |
 | `test_paths` | `[]` | Globs where a `test` step may write, in the syntax of `plans` and `exclude`; required by a flow with a test step (`factory run` refuses without it) |
-| `flow` | `default` | The flow `factory run` uses: a name from `flows` (the built-ins are `default`, today's pipeline, and `strict`); `factory run --flow` overrides it per run |
-| `flows` | `{default: …, strict: …}` | Named agent flows: name → ordered step list. `default` and `strict` are always present and neither can be redefined. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates`. Exactly one gates step; one is inserted after the last review (else build) step when omitted |
+| `flow` | `default` | The flow `factory run` uses: a name from `flows` (the built-ins are `default`, today's pipeline, `strict`, and the open-PR rework flow `fix`); `factory run --flow` overrides it per run |
+| `flows` | `{default: …, strict: …, fix: …}` | Named agent flows: name → ordered step list. `default`, `strict` and `fix` are always present and none can be redefined. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates`. Exactly one gates step; one is inserted after the last review (else build) step when omitted |
 | `models` | `{}` | Model per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role and the `land` role, e.g. `{review: "anthropic:claude-…"}`; over the prompt's frontmatter |
 | `max_steps` | `{}` | Model calls per agent run, per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role and the `land` role; over the prompt's frontmatter |
 | `denied_commands` | `[]` | Extra regexes the agents' `run` tool refuses, matched anywhere in the command. Built in: git push/commit/reset…, `sudo`, `gh`, `terraform apply/destroy` and `factory`, matched only where the shell runs a command, so a heredoc body, a quoted string or a path that mentions one is allowed |
@@ -126,6 +129,10 @@ strict:
 ```
 
 Choose it with `flow: strict` or `factory run TASK --flow strict`; see [The strict flow](architecture.md#the-strict-flow) for the red check, lock and proof rules. To price one behaviour alone, the `default-trim` example above adds only `trim` to default's build step: bench it against `default` with `factory bench run --flow default --flow default-trim --repeat 3 --max-cost USD`.
+
+The third built-in, **`fix`**, is the short loop `fixer → gates → fix-review`. `factory run TASK --flow fix` reworks the existing PR of a `conflict`, `ci_failed` or `changes_requested` task, keeping its branch and base; it refuses a fresh-build or unblocked status. The fixer uses its shipped build prompt, repository map, trimming and nudges (60 model calls by default), the project gates run, and the fix reviewer uses its own shipped review prompt and trimming (40 calls by default). CHANGES returns to the fixer once, for two attempts; there is no verify step. See [Fixes](architecture.md#fixes) for the push lease and landing rules.
+
+Print the exact prompts and their effective model and limits with `factory prompt fixer --flow fix` and `factory prompt fix-review --flow fix`. Repository overrides are `.factory/agents/fixer.md` and `.factory/agents/fix-review.md`; the flow and both step names are reserved. With `land:` configured, `factory land` starts this flow in the background for its own conflicts, failed CI and HOLDs, bounded by `land.max_fixes`, `land.fix_max_cost` and `land.fix_parallel`. A PR that merely trails the trunk is replayed without an agent instead.
 
 **A Rust workspace** with a dedicated e2e crate (`my-e2e`); changes to the core crates run the whole e2e suite:
 
@@ -251,6 +258,14 @@ Use `factory init --no-skills` to skip the skills, and `factory init --force` to
 | `factory clean TASK` | Remove a task's worktree |
 | `factory abandon TASK` | Mark a task abandoned (a hold: plan runs skip it) |
 | `factory check-output --cmd C --exit N LOG` | Classify a test log (for CI) |
+
+After a pass lands the ready PRs, `factory land` starts fixes for the selected tasks' conflicts, failed CI and lander HOLDs. It runs at most `land.fix_parallel` children at once, each as `factory run TASK --flow fix --max-cost land.fix_max_cost`, and stops starting them for a task at `land.max_fixes` per fresh build. Human review requests, someone else's push and a HOLD beyond `land.max_holds` remain human work. A one-shot land leaves the detached children running; `--watch` reaps them and logs their results. The children use the same model-provider environment and `OPENROUTER_API_KEY` as other runs.
+
+`factory land --dry-run` previews these decisions without launching a fix or replaying a branch. Its fix-specific lines are:
+
+- `TASK would fix: BLOCKER PR_URL` for a conflict, failed CI or a lander HOLD below both caps;
+- `TASK waits: behind TRUNK (land replays it)` for an otherwise-ready PR whose clean replay will be attempted by a real pass, one per pass and without an agent; and
+- `TASK waits for a human: fixed N times by factory land PR_URL` when `land.max_fixes` has been reached.
 
 Useful `run` flags:
 
@@ -491,10 +506,13 @@ Each keeps their own board; GitHub is what they share. `factory sync && factory 
 | `land: is not configured in .factory/config.yaml` | `factory land` and `factory promote` are opt-in. Set `trunk:` to the integration branch and add a `land:` block with a distinct `release:`; see [Configure a project](#configure-a-project) |
 | `land.release must differ from trunk` | Landing would otherwise merge unattended into the release branch. Keep the trunk and `land.release` as different branches, such as `dev` and `main` |
 | `factory land is already running on this board` | Another one-shot land or watcher owns this board's `land.pid` (a dry run takes no lock). Let it finish or stop that process; use a separate `$FACTORY_HOME` for an independent board. A stale pid from a dead process is reclaimed automatically |
-| `held N times by the lander` | The HOLD count exceeded `land.max_holds`, so automatic rework stopped. Read `factory show TASK --role land --step review`, then merge or close the PR, or run `factory run TASK --force` for a fresh build. Before the cap, `factory run TASK` addresses the findings |
+| `fixed N times by factory land` | The task reached `land.max_fixes` for this fresh build, so land no longer starts a fixer for it. Read `factory show TASK --step fixer` and `factory show TASK --step fix-review`, then fix the PR by hand or run `factory run TASK`; use `factory run TASK --force` for a fresh build and reset fix/HOLD counts. `land.fix_max_cost` limits one fix's spend and `land.fix_parallel` only limits concurrency; neither raises this count cap |
+| `held N times by the lander` | The HOLD count exceeded `land.max_holds`, so automatic rework stopped. Read `factory show TASK --role land --step review`, then merge or close the PR, or run `factory run TASK --force` for a fresh build. Before the cap, land starts the fix flow itself, or `factory run TASK` addresses the findings manually |
+| `behind TRUNK and its commits conflict with it` | Land's no-agent replay could not apply the PR's commits to the current trunk, so the PR is now `conflict`. Below `land.max_fixes`, the same pass starts the fix flow to preserve both sides; read it with `factory show TASK --step fixer`. At the cap, resolve the conflict by hand or run `factory run TASK` |
 | `TRUNK is red at SHA` | A check on the trunk head failed or was cancelled, so nothing lands. Inspect and fix the failed check, re-run it when appropriate, and wait for every check on the trunk's current head to pass |
 | `TRUNK has no checks at SHA yet` | The lander is waiting for CI on that trunk head. Ensure CI runs on pushes to the trunk; after a landing, wait for the new head's checks rather than bypassing this gate |
 | `RELEASE has N commits TRUNK lacks: merge RELEASE into TRUNK so the promotion stays a clean merge` | The release branch has a non-merge commit absent from the trunk, such as a hotfix. Merge the release branch into the trunk. Until then, `factory promote` prints the warning. When the trunk also has commits to promote, it opens or updates the ordinary promotion PR with the warning at the top of its body. Otherwise it reports `nothing to promote`. |
+| `the fix flow reworks an open PR: TASK is STATUS` | `--flow fix` accepts only `conflict`, `ci_failed` and `changes_requested`, where it can reuse the existing PR and its blocker. It refuses `queued` and `failed` (no open PR to rework) and `pr_open` (nothing blocks it), as well as other statuses. Use the normal flow for a fresh build; land chooses `fix` only for its three automatic-fix blockers |
 | `unknown flow NAME (flows: default, …)` | The `flow` or `--flow` value matches no flow in `flows`. `factory config` prints the defined names; use one or add it under `flows:` |
 | `flows.<name>.<step>: build steps come first (after any plan or test step) and are contiguous` (or `at most one plan step`, `the plan step must be first`, `at most one test step`, `the test step must be directly before the first build step`, `at most one verify step`, `the verify step must be last`, `at least one build step is required`, `at most one gates step`) | The steps must follow `[plan]? [test]? build+ (review \| gates)* [verify]?`. Reorder them; see [Agent flows](architecture.md#agent-flows) |
 | `flows.<name>.<step>: 'candidates' needs one build step followed by the gates` | The flow's candidates build must be its only build step, with the gates step directly after it. Remove other build steps or move `gates`; see [Build candidates](architecture.md#build-candidates) |
