@@ -734,3 +734,137 @@ def test_the_docs_describe_landing_and_promotion():
     # ------------------------------------------------------------------ the session log
     assert sorted((repo / "docs/sessions").glob("*-land-t09.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-land-t09.md)"
+
+
+# Land fixes (land-fix-t04): the quick `fix` flow with its fixer and fix reviewer, the behind-the-trunk
+# replay, and the fixes land starts in the background with their caps — in the architecture's `Landing
+# on the trunk` and its Agent flows list of built-ins, in the reference's land keys, flows, prompts,
+# dry-run lines and errors, in the README's `Run the lander`, in both copies of the factory-ops skill,
+# and in NEXT.md's item 27.
+
+
+def test_the_docs_describe_land_fixes():
+    """The docs describe land fixes. The architecture's `Landing on the trunk` gains a `### Fixes`
+    subsection: what land fixes itself (a conflict, behind the trunk, failing CI, a lander HOLD), what
+    waits for a human (a human review request, someone else's push, either cap), the behind replay with
+    no agent and the MERGE it carries over, the `fix` flow's steps and prompts, the background children
+    and the three caps; its Agent flows section lists `fix` as a third built-in flow. The reference
+    documents the three new land keys with their defaults, the `fix` flow, `factory prompt fixer` and
+    `factory prompt fix-review`, the new --dry-run lines, and the three new errors. The README's `Run
+    the lander` says land fixes conflicts, failing CI and holds itself within those caps, spending from
+    the same OPENROUTER_API_KEY. The factory-ops skill, shipped and installed here, has a request row
+    for a PR land keeps fixing or has stopped fixing. NEXT.md marks item 27 done."""
+    repo = PACKAGE.parent
+
+    # --------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    landing = _section(arch, "## Landing on the trunk")
+    assert "\n### Fixes\n" in landing, \
+        "`Landing on the trunk` has no `### Fixes` subsection"
+    fixes = _section(landing, "### Fixes")
+
+    # What land fixes itself: a conflict with the trunk, behind the trunk, failing CI, a lander HOLD.
+    assert re.search(r"conflict", fixes, re.I), "the Fixes section doesn't cover conflicts"
+    assert re.search(r"behind", fixes, re.I), \
+        "the Fixes section doesn't cover a PR behind the trunk"
+    assert re.search(r"failing (CI|check)", fixes, re.I), "the Fixes section doesn't cover failing CI"
+    assert "HOLD" in fixes, "the Fixes section doesn't cover lander HOLDs"
+
+    # What still waits for a human: a review a person requested, someone else's push, either cap.
+    assert re.search(r"human['’]?s? (review|request)|review request|request for changes", fixes, re.I), \
+        "the Fixes section doesn't keep a human review request for a human"
+    assert re.search(r"someone else|pushed to", fixes, re.I), \
+        "the Fixes section doesn't keep a PR someone else pushed to for a human"
+    assert re.search(r"cap", fixes, re.I) and "max_holds" in fixes, \
+        "the Fixes section doesn't say a task at either cap (land.max_fixes or land.max_holds) waits for a human"
+
+    # The behind replay, with no agent, and the MERGE it carries over.
+    assert re.search(r"replay", fixes, re.I), "the Fixes section doesn't cover the behind replay"
+    assert re.search(r"no agent|without an agent", fixes, re.I), \
+        "the Fixes section doesn't say the replay needs no agent"
+    assert "MERGE" in fixes, \
+        "the Fixes section doesn't say an unchanged replay carries the lander's MERGE over"
+
+    # The fix flow's steps, and their prompts.
+    assert "fixer" in fixes and "fix-review" in fixes and re.search(r"gates", fixes, re.I), \
+        "the Fixes section doesn't give the fix flow's steps: fixer, gates, fix-review"
+    assert re.search(r"prompt", fixes, re.I), \
+        "the Fixes section doesn't cover the fix steps' prompts"
+
+    # The fixes land starts in the background, and their caps.
+    assert re.search(r"background", fixes, re.I) and re.search(r"child", fixes, re.I), \
+        "the Fixes section doesn't cover the fixes land starts in the background"
+    assert "--flow fix" in fixes, \
+        "the Fixes section doesn't name the child `factory run TASK --flow fix`"
+    for key in ("land.max_fixes", "land.fix_max_cost", "land.fix_parallel"):
+        assert key in fixes, f"the Fixes section doesn't cover `{key}`"
+
+    # The Agent flows section lists `fix` as a third built-in flow.
+    sentences = re.split(r"(?<=[.!?])\s+", _section(arch, "## Agent flows"))
+    assert any("built-in" in s and "`fix`" in s for s in sentences), \
+        "the Agent flows section doesn't list `fix` as a built-in flow"
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    keys = _table(_section(ref, "## Configure a project"))
+    for key, default in (("land.max_fixes", "2"), ("land.fix_max_cost", "3"), ("land.fix_parallel", "2")):
+        assert default in _row(keys, key).split("|")[2], \
+            f"the config table has no `{key}` row with its default {default}"
+    assert "`fix`" in _row(keys, "flow"), "the `flow` row doesn't list the built-in `fix` flow"
+    assert "`fix`" in _row(keys, "flows"), "the `flows` row doesn't list the built-in `fix` flow"
+    assert "factory prompt fixer" in ref, "the reference doesn't cover `factory prompt fixer`"
+    assert "factory prompt fix-review" in ref, "the reference doesn't cover `factory prompt fix-review`"
+
+    # The new --dry-run lines: a behind PR land replays, a blocked PR land would fix, and a task at the cap.
+    assert "land replays it" in ref, \
+        "the reference doesn't describe the behind --dry-run line (`behind TRUNK (land replays it)`)"
+    assert "would fix" in ref, \
+        "the reference doesn't describe the `would fix` --dry-run line"
+    assert "waits for a human" in ref, \
+        "the reference doesn't describe the `waits for a human: fixed N times by factory land` --dry-run line"
+
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any(re.search(r"fixed \S+ times by factory land", row) for row in trouble), \
+        "no troubleshooting row for `fixed N times by factory land`"
+    assert any(re.search(r"behind \S+ and its commits conflict with it", row) for row in trouble), \
+        "no troubleshooting row for `behind TRUNK and its commits conflict with it`"
+    assert any("the fix flow reworks an open PR" in row for row in trouble), \
+        "no troubleshooting row for `the fix flow reworks an open PR`"
+
+    # ------------------------------------------------------------------------- README.md
+    readme = _section((repo / "README.md").read_text(), "### Run the lander")
+    assert re.search(r"land fix", readme, re.I), \
+        "`Run the lander` doesn't say land itself fixes what blocks a PR"
+    assert re.search(r"conflict", readme, re.I), \
+        "`Run the lander` doesn't say land fixes conflicts"
+    assert re.search(r"failing (CI|check)", readme, re.I), \
+        "`Run the lander` doesn't say land fixes failing CI"
+    assert re.search(r"hold", readme, re.I), \
+        "`Run the lander` doesn't say land fixes holds"
+    assert re.search(r"cap", readme, re.I), \
+        "`Run the lander` doesn't bound land's fixes by the caps"
+    assert "OPENROUTER_API_KEY" in readme, \
+        "`Run the lander` doesn't say the fixes spend from the same OPENROUTER_API_KEY"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    fixing = [row for row in requests if "factory show TASK --step fixer" in row]
+    assert fixing, "no request row reads a fix with `factory show TASK --step fixer`"
+    row = fixing[0]
+    ask = row.split("|")[1]
+    assert re.search(r"land", ask, re.I) and re.search(r"fix", ask, re.I), \
+        "no request row for a PR land keeps fixing or has stopped fixing"
+    assert re.search(r"cap|land\.(max_fixes|fix_max_cost|fix_parallel)", row, re.I), \
+        "the fixing request row doesn't give the caps"
+
+    # -------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    rows = [line for line in nxt.splitlines()
+            if line.startswith("|") and ("blocked" in line or re.match(r"\| (?:✓ \| )?27[. |]", line))]
+    assert rows, "NEXT.md's table has no item 27 row (land fixes what blocks a merge)"
+    assert rows[0].startswith("| ✓ |"), "item 27 isn't marked done in NEXT.md's table"
+    assert re.search(r"architecture\.md#(landing-on-the-trunk|fixes)", rows[0]), \
+        "the done item doesn't link docs/architecture.md#landing-on-the-trunk"
