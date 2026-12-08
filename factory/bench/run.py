@@ -142,6 +142,13 @@ def variant_steps(root: Path, flow: Flow, cfg: C.Config, model_override: str | N
     return steps
 
 
+def variant_fingerprint(steps: list[dict], max_attempts: int, factory: str) -> str:
+    """Identify the resolved variant definition that produced a set of cells."""
+    definition = {"steps": steps, "max_attempts": max_attempts, "factory": factory}
+    encoded = json.dumps(definition, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:12]
+
+
 def _model_entries(root: Path, cfg: C.Config, selected: list[Variant]) -> list[tuple[str, str]]:
     return [(f"{variant.id}.{step}", spec)
             for variant in selected
@@ -247,6 +254,95 @@ def _version() -> str:
         return importlib.metadata.version("software-factory")
     except importlib.metadata.PackageNotFoundError:
         return "0.1.0"
+
+
+def _variant_records(root: Path, cfg: C.Config, selected: list[Variant],
+                     max_attempts: int, factory: str) -> dict:
+    records = {}
+    for variant in selected:
+        steps = variant_steps(root, variant.flow, cfg, variant.model)
+        records[variant.id] = {
+            "flow": variant.flow_name,
+            "model": variant.model,
+            "steps": steps,
+            "fingerprint": variant_fingerprint(steps, max_attempts, factory),
+        }
+    return records
+
+
+def _load_baseline(run_id: str | None) -> tuple[str | None, dict | None]:
+    if run_id is None:
+        return None, None
+    try:
+        run_dir = report.resolve(factory_home(), run_id)
+        return run_dir.name, report.load(run_dir)
+    except report.ReportError as e:
+        raise BenchError(str(e)) from None
+
+
+def _baseline_fingerprints(results: dict) -> dict[str, str]:
+    """Read fingerprints, deriving them for compatible runs that predate the field."""
+    run = results.get("run", {})
+    factory = run.get("factory")
+    max_attempts = run.get("max_attempts")
+    fingerprints = {}
+    for variant_id, record in results.get("variants", {}).items():
+        fingerprint = record.get("fingerprint")
+        if fingerprint is None and factory is not None and max_attempts is not None:
+            steps = record.get("steps")
+            if steps is not None:
+                fingerprint = variant_fingerprint(steps, max_attempts, factory)
+        if fingerprint is not None:
+            fingerprints[variant_id] = fingerprint
+    return fingerprints
+
+
+def _reused_cells(baseline_id: str, baseline: dict, variant_records: dict,
+                  case_records: dict, repeat: int) -> dict[tuple[str, str, int], dict]:
+    """Index reusable baseline records by definition, case and requested repeat."""
+    fingerprints = _baseline_fingerprints(baseline)
+    available: dict[tuple[str, str, int], list[dict]] = {}
+    for cell in baseline.get("cells", []):
+        fingerprint = fingerprints.get(cell.get("variant"))
+        if fingerprint is None:
+            continue
+        key = (fingerprint, cell.get("case"), cell.get("repeat"))
+        available.setdefault(key, []).append(cell)
+
+    reused = {}
+    baseline_cases = baseline.get("cases", {})
+    for variant_id, variant in variant_records.items():
+        for case_id, case in case_records.items():
+            if baseline_cases.get(case_id, {}).get("fixture_sha") != case["fixture_sha"]:
+                continue
+            for number in range(1, repeat + 1):
+                key = (variant["fingerprint"], case_id, number)
+                matches = available.get(key, [])
+                if not matches:
+                    continue
+                # Prefer the same id when several baseline variants share a definition.
+                cell = next((cell for cell in matches if cell.get("variant") == variant_id), matches[0])
+                reused[variant_id, case_id, number] = {**cell, "reused_from": baseline_id}
+    return reused
+
+
+def _reuse_reasons(baseline_id: str, baseline: dict, variant_records: dict,
+                   case_records: dict) -> list[str]:
+    """Explain each changed variant or case once, rather than once per cell."""
+    old_fingerprints = set(_baseline_fingerprints(baseline).values())
+    old_cases = baseline.get("cases", {})
+    lines = [
+        f"baseline {baseline_id}: variant {variant_id} reuses nothing: "
+        "fingerprint differs from every baseline variant"
+        for variant_id, variant in variant_records.items()
+        if variant["fingerprint"] not in old_fingerprints
+    ]
+    lines += [
+        f"baseline {baseline_id}: case {case_id} reuses nothing: fixture_sha changed"
+        for case_id, case in case_records.items()
+        if old_cases.get(case_id, {}).get("fixture_sha") != case["fixture_sha"]
+    ]
+    return lines
 
 
 def write_results(run_dir: Path, results: dict) -> None:
@@ -492,7 +588,9 @@ def _slug(variant_id: str) -> str:
 
 
 def _dry_run(root: Path, cfg: C.Config, selected_cases: list[cases.Case],
-             selected_variants: list[Variant], repeat: int) -> int:
+             selected_variants: list[Variant], repeat: int,
+             reused: dict[tuple[str, str, int], dict] | None = None) -> int:
+    reused = reused or {}
     count = len(selected_cases) * len(selected_variants) * repeat
     print(f"bench dry-run: {len(selected_cases)} cases × {len(selected_variants)} variants × "
           f"{repeat} = {count} cells")
@@ -506,7 +604,9 @@ def _dry_run(root: Path, cfg: C.Config, selected_cases: list[cases.Case],
     for variant in selected_variants:
         for case in selected_cases:
             for number in range(1, repeat + 1):
-                print(f"{variant.id} · {case.id} #{number}")
+                record = reused.get((variant.id, case.id, number))
+                suffix = f" (reused from {record['reused_from']})" if record is not None else ""
+                print(f"{variant.id} · {case.id} #{number}{suffix}")
     return 0
 
 
@@ -519,7 +619,9 @@ def _cell_line(index: int, total: int, record: dict, suffix: str = "") -> None:
 
 def _run_sequential(root: Path, run_dir: Path, results: dict, selected_cases: list[cases.Case],
                     selected_variants: list[Variant], repeat: int, total: int, max_cost: float,
-                    max_attempts: int, sandbox_on: bool) -> None:
+                    max_attempts: int, sandbox_on: bool,
+                    reused: dict[tuple[str, str, int], dict] | None = None) -> None:
+    reused = reused or {}
     spent = 0.0
     index = 0
     interrupted = False
@@ -531,6 +633,12 @@ def _run_sequential(root: Path, run_dir: Path, results: dict, selected_cases: li
                 break
             for number in range(1, repeat + 1):
                 index += 1
+                record = reused.get((variant.id, case.id, number))
+                if record is not None:
+                    results["cells"].append(record)
+                    write_results(run_dir, results)
+                    _cell_line(index, total, record, f" (reused from {record['reused_from']})")
+                    continue
                 if spent >= max_cost:
                     record = _empty_record(variant, case, number, "skipped", None)
                 else:
@@ -596,7 +704,9 @@ def _crash_record(proc: subprocess.Popen, cell: Cell, started: float) -> dict:
 def _run_parallel(root: Path, run_dir: Path, results: dict, selected_cases: list[cases.Case],
                   selected_variants: list[Variant], repeat: int, total: int, max_cost: float,
                   max_attempts: int, sandbox_on: bool, parallel: int,
-                  launch: Callable[[Cell], subprocess.Popen]) -> None:
+                  launch: Callable[[Cell], subprocess.Popen],
+                  reused: dict[tuple[str, str, int], dict] | None = None) -> None:
+    reused = reused or {}
     pending = []
     index = 0
     for variant in selected_variants:
@@ -611,10 +721,11 @@ def _run_parallel(root: Path, run_dir: Path, results: dict, selected_cases: list
 
     def finished(cell: Cell, record: dict, suffix: str = "") -> None:
         nonlocal spent
-        record.update(variant=cell.variant.id, case=cell.case.id, repeat=cell.number)
-        if record.get("dir") is not None and results["cases"][cell.case.id]["base"] is None:
-            results["cases"][cell.case.id]["base"] = _materialized_base(cell.directory)
-        spent += float(record["cost_usd"] or 0.0)
+        if "reused_from" not in record:
+            record.update(variant=cell.variant.id, case=cell.case.id, repeat=cell.number)
+            if record.get("dir") is not None and results["cases"][cell.case.id]["base"] is None:
+                results["cases"][cell.case.id]["base"] = _materialized_base(cell.directory)
+            spent += float(record["cost_usd"] or 0.0)
         results["cells"].append(record)
         write_results(run_dir, results)
         _cell_line(cell.index, total, record, suffix)
@@ -637,13 +748,22 @@ def _run_parallel(root: Path, run_dir: Path, results: dict, selected_cases: list
                                    for cell, _ in running.values())
             if pending and recorded >= max_cost:
                 for cell in pending:
-                    finished(cell, _empty_record(cell.variant, cell.case, cell.number, "skipped", None))
+                    record = reused.get((cell.variant.id, cell.case.id, cell.number))
+                    if record is None:
+                        record = _empty_record(cell.variant, cell.case, cell.number, "skipped", None)
+                        finished(cell, record)
+                    else:
+                        finished(cell, record, f" (reused from {record['reused_from']})")
                 pending.clear()
 
             # Cells started together share the remaining budget; their live cost is
             # included on the next poll, once each pipeline has updated its db.
             while pending and len(running) < parallel and recorded < max_cost:
                 next_cell = pending.pop(0)
+                record = reused.get((next_cell.variant.id, next_cell.case.id, next_cell.number))
+                if record is not None:
+                    finished(next_cell, record, f" (reused from {record['reused_from']})")
+                    continue
                 cell = dataclasses.replace(next_cell, cost_limit=max_cost - recorded)
                 started = time.monotonic()
                 try:
@@ -690,7 +810,7 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
               flow_names: list[str] | None = None, models: list[str] | None = None,
               repeat: int = 1, max_cost: float | None = None, max_attempts: int = 3,
               dry_run: bool = False, no_sandbox: bool = False, parallel: int = 1,
-              require_solved: bool = False) -> int:
+              require_solved: bool = False, split: str = "all", baseline: str | None = None) -> int:
     """Run the selected case × variant × repeat cells within one total budget."""
     if max_cost is None and not dry_run:
         raise BenchError("--max-cost is required (bench runs spend real money); pass --dry-run to preview")
@@ -702,6 +822,8 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
         raise BenchError("--parallel must be at least 1")
     if max_cost is not None and max_cost < 0:
         raise BenchError("--max-cost must not be negative")
+    if split not in ("dev", "holdout", "all"):
+        raise BenchError("--split must be dev, holdout or all")
     root = Path(root)
     try:
         cfg = C.load(root)
@@ -715,14 +837,42 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
         if case_id not in by_id:
             raise BenchError(f"unknown case {case_id} (cases: {', '.join(sorted(by_id))})")
     wanted = set(case_ids or [])
-    selected_cases = [case for case in loaded if not wanted or case.id in wanted]
+    try:
+        selected_cases = [
+            case for case in loaded
+            if (not wanted or case.id in wanted) and (split == "all" or cases.case_split(case) == split)
+        ]
+    except cases.CaseError as e:
+        raise BenchError(str(e)) from None
+
+    baseline_id, baseline_results = _load_baseline(baseline)
+    reused: dict[tuple[str, str, int], dict] = {}
+    reasons: list[str] = []
     if dry_run:
+        if baseline_results is not None:
+            factory = _version()
+            case_records = {case.id: {"fixture_sha": fixture_sha(case)} for case in selected_cases}
+            variant_records = _variant_records(root, cfg, selected_variants, max_attempts, factory)
+            reused = _reused_cells(baseline_id, baseline_results, variant_records, case_records, repeat)
+            reasons = _reuse_reasons(baseline_id, baseline_results, variant_records, case_records)
         _check_test_paths(selected_cases, selected_variants)
-        return _dry_run(root, cfg, selected_cases, selected_variants, repeat)
+        for line in reasons:
+            print(line)
+        return _dry_run(root, cfg, selected_cases, selected_variants, repeat, reused)
 
     sandbox_on = not no_sandbox
     preflight(root, cfg, selected_cases, selected_variants, sandbox_on)
     _warn_unpriced(root, cfg, selected_variants)
+
+    factory = _version()
+    case_records = {
+        case.id: {"kind": case.kind, "base": None, "fixture_sha": fixture_sha(case)}
+        for case in selected_cases
+    }
+    variant_records = _variant_records(root, cfg, selected_variants, max_attempts, factory)
+    if baseline_results is not None:
+        reused = _reused_cells(baseline_id, baseline_results, variant_records, case_records, repeat)
+        reasons = _reuse_reasons(baseline_id, baseline_results, variant_records, case_records)
 
     started = dt.datetime.now(dt.timezone.utc)
     run_id = started.strftime("%Y%m%d-%H%M%S")
@@ -734,34 +884,33 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
             "id": run_id,
             "started_at": started.isoformat(timespec="seconds"),
             "ended_at": None,
-            "factory": _version(),
+            "factory": factory,
             "sandbox": sandbox_on,
             "max_cost": max_cost,
             "max_attempts": max_attempts,
             "repeat": repeat,
+            "split": split,
+            "baseline": baseline_id,
         },
-        "cases": {case.id: {"kind": case.kind, "base": None, "fixture_sha": fixture_sha(case)}
-                  for case in selected_cases},
-        "variants": {variant.id: {
-            "flow": variant.flow_name,
-            "model": variant.model,
-            "steps": variant_steps(root, variant.flow, cfg, variant.model),
-        } for variant in selected_variants},
+        "cases": case_records,
+        "variants": variant_records,
         "cells": [],
     }
     run_dir.mkdir(parents=True, exist_ok=False)
     total = len(selected_cases) * len(selected_variants) * repeat
     print(f"bench {run_id}: {len(selected_cases)} cases × {len(selected_variants)} variants × "
           f"{repeat} = {total} cells, budget ${max_cost:.2f}", flush=True)
+    for line in reasons:
+        print(line)
     write_results(run_dir, results)
 
     if parallel <= 1:
         _run_sequential(root, run_dir, results, selected_cases, selected_variants, repeat, total,
-                        max_cost, max_attempts, sandbox_on)
+                        max_cost, max_attempts, sandbox_on, reused)
     else:
         launch = default_launch(root, cases_dir=cases_dir, max_attempts=max_attempts, sandbox_on=sandbox_on)
         _run_parallel(root, run_dir, results, selected_cases, selected_variants, repeat, total,
-                      max_cost, max_attempts, sandbox_on, parallel, launch)
+                      max_cost, max_attempts, sandbox_on, parallel, launch, reused)
 
     results["run"]["ended_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     write_results(run_dir, results)
