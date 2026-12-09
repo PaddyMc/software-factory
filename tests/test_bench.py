@@ -194,6 +194,7 @@ def _args(*extra, max_cost="5", cases=BENCH_CASES, sandbox=True):
 
 def bench_run_dir(home: Path) -> Path:
     runs = list((home / "bench").iterdir())
+    runs = [path for path in runs if path.is_dir()]
     assert len(runs) == 1
     return runs[0]
 
@@ -538,6 +539,7 @@ def test_parallel_cells_run_at_once_and_all_finish(bench_repo, home, tmp_path, m
     _scripted(monkeypatch, {"scripted:good": GOOD})
     assert main(_args("--model", "scripted:good", "--repeat", "4")) == 0
     run_dirs = sorted((home / "bench").iterdir())
+    run_dirs = [path for path in run_dirs if path.is_dir()]
     assert len(run_dirs) == 2 and run_dirs[0] == parallel_dir
     sequential = json.loads((run_dirs[1] / "results.json").read_text())
 
@@ -1842,6 +1844,7 @@ def test_every_run_appends_to_the_ledger(bench_repo, home, tmp_path, monkeypatch
                          note="screening: the lean flow", cost_per_cell=0.05)
 
     # the text listing is newest first and carries the note
+    capsys.readouterr()
     assert main(["bench", "ledger"]) == 0
     out = capsys.readouterr().out
     assert out.index(b["run"]["id"]) < out.index(a["run"]["id"]), "the entries list newest first"
@@ -2137,6 +2140,7 @@ def test_cells_record_why_they_failed(bench_repo, home, tmp_path, monkeypatch, c
     written = _write_run(crash, "20260707-070000", {"adder": "0" * 64}, {"default": _steps()},
                          written_cells, repeat=len(taxonomy))
 
+    capsys.readouterr()
     assert main(["bench", "report", written.name, "--cells"]) == 0
     out = capsys.readouterr().out
     for index, (failure, _, _) in enumerate(taxonomy, 1):
