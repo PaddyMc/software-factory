@@ -9,6 +9,7 @@ and changes nothing: no refresh, no comment, no merge, no model, the board untou
 
 import json
 import re
+import subprocess
 
 import pytest
 
@@ -45,10 +46,12 @@ GREEN = [_check("tests"), _check("fmt")]
 
 
 def _pr(base=TRUNK, head=HEAD, mergeable="MERGEABLE", rollup=GREEN, files=("src/greet.txt",),
-        state="OPEN"):
-    """The PR as `gh pr view` reports it: state, mergeability, head, checks, base, changed files."""
+        state="OPEN", merge_state="CLEAN"):
+    """The PR as `gh pr view` reports it: state, mergeability, head, checks, base, changed files
+    and GitHub's mergeStateStatus (land-fix-t02)."""
     return {"state": state, "mergeable": mergeable, "headRefOid": head, "statusCheckRollup": list(rollup),
-            "baseRefName": base, "files": [{"path": p} for p in files]}
+            "baseRefName": base, "files": [{"path": p} for p in files],
+            "mergeStateStatus": merge_state}
 
 
 def _row(home, tid="demo-t01", **fields):
@@ -79,6 +82,15 @@ def test_a_pr_on_the_trunk_with_green_checks_is_ready(tmp_path):
         note = f"{status}: fixed by a run"
         assert land.readiness(_row(tmp_path / status, status=status, note=note), task, _pr(), _cfg()) == \
             ("waits", f"{status}: {note}")
+
+    # GitHub says the head is behind the trunk: the one thing left between an otherwise-ready PR
+    # and its landing, which land replays onto the trunk (land-fix-t02)
+    verdict, reason = land.readiness(row, task, _pr(merge_state="BEHIND"), _cfg())
+    assert verdict == "waits" and reason.startswith(f"behind {TRUNK}")
+    # ... and only then: a PR whose checks fail still waits on them, behind or not
+    assert land.readiness(row, task, _pr(merge_state="BEHIND",
+                                         rollup=[_check("fmt", "FAILURE")]), _cfg()) == \
+        ("waits", "CI failed (factory / fmt)")
 
 
 def test_stacked_prs_wait_for_their_dependency(tmp_path):
@@ -171,6 +183,10 @@ def test_risk_high_and_steering_paths_wait_for_a_human(tmp_path):
     assert land.readiness(_row(tmp_path / "d", "demo-t02"), high,
                           _pr(rollup=[_check("fmt", "FAILURE")]), _cfg()) == \
         ("waits", "CI failed (factory / fmt)")
+
+    # a behind trunk doesn't outrank the human decision a high-risk contract needs (land-fix-t02)
+    assert land.readiness(_row(tmp_path / "e", "demo-t02"), high, _pr(merge_state="BEHIND"), _cfg()) == \
+        ("human", "risk: high")
 
 
 # ------------------------------------------------------------------------ factory land --dry-run
@@ -337,6 +353,43 @@ def test_land_refuses_without_land_config(repo, home, fake_gh, monkeypatch, caps
     assert main(["land", "--dry-run", "--plan", "demo"]) == 0
     text = capsys.readouterr()
     assert "no open factory PRs" in text.out + text.err
+
+
+def test_a_behind_pr_waits_for_the_replay_land_makes(land_repo, home, fake_gh, capsys):
+    """A PR GitHub reports as BEHIND waits for the replay land makes, not for a human: readiness
+    says so only when nothing else blocks the PR, the dry run prints it as such, and the fake gh
+    reports a PR's mergeStateStatus from its state file, CLEAN when it doesn't say (land-fix-t02)."""
+    def view(field):
+        p = subprocess.run(["gh", "pr", "view", "https://github.test/pr/1", "--json", field],
+                           cwd=land_repo, capture_output=True, text=True)
+        assert p.returncode == 0 and p.stdout.strip(), p.stderr
+        return json.loads(p.stdout)[field]
+
+    # the fake gh reports a PR's mergeStateStatus from its state file, CLEAN by default
+    assert view("mergeStateStatus") == "CLEAN"
+    state = _github(fake_gh)
+    state["prs"]["factory/alpha-t02"]["mergeStateStatus"] = "BEHIND"   # ready but for this
+    state["prs"]["factory/alpha-t01"]["mergeStateStatus"] = "BEHIND"   # and blocked by more
+    fake_gh.write_text(json.dumps(state))
+    assert view("mergeStateStatus") == "BEHIND"
+
+    # readiness: behind the trunk, and only for a PR that would otherwise be ready
+    cfg = C.load(land_repo)
+    tasks = {t.id: t for t in parse_text(plan_text(ALPHA), "docs/plans/alpha/alpha.md")}
+    prs = _github(fake_gh)["prs"]
+    verdict, reason = land.readiness(open_db(home).task("alpha-t02"), tasks["alpha-t02"],
+                                     prs["factory/alpha-t02"], cfg)
+    assert verdict == "waits" and reason.startswith(f"behind {TRUNK}")
+    assert land.readiness(open_db(home).task("alpha-t01"), tasks["alpha-t01"],
+                          prs["factory/alpha-t01"], cfg) == ("human", "changes .factory/config.yaml")
+
+    # the dry run prints it as waiting for the replay, and prints the other blockers as before
+    assert main(["land", "--dry-run"]) == 0
+    out = capsys.readouterr()
+    lines = _pr_lines(out.out + out.err)
+    _shape(lines[0], "alpha-t02", f"waits: behind {TRUNK} (land replays it)", "https://github.test/pr/1")
+    _shape(lines[1], "alpha-t01", "waits for a human: changes .factory/config.yaml",
+           "https://github.test/pr/2")
 
 
 # -------------------------------------------------------------------------- real land passes
@@ -730,6 +783,209 @@ def test_land_takes_a_stack_to_the_trunk_bottom_up(live_land, home, fake_gh, mon
     assert git(live_land, "show", "origin/main:src/demo-t02.txt").strip() == "demo-t02"
     assert not list((home / "review").glob("*"))
     assert not list((home / "restack").glob("*"))
+
+
+# ------------------------------------------------------- behind the trunk, replayed by land (land-fix-t02)
+
+
+def _behind(fake_gh, tid, status="BEHIND"):
+    """GitHub's mergeStateStatus for a PR, as its state file reports it."""
+    state = _github(fake_gh)
+    state["prs"][f"factory/{tid}"]["mergeStateStatus"] = status
+    fake_gh.write_text(json.dumps(state))
+
+
+def _sync_replay_head(fake_gh, tid, head, rollup=GREEN):
+    """GitHub after a replay push: the PR's head is the new sha, CI has run on it green, and the
+    branch is up to date with the trunk again (mergeStateStatus CLEAN)."""
+    state = _github(fake_gh)
+    state["prs"][f"factory/{tid}"].update(
+        {"headRefOid": head, "commits": [{"oid": head}], "statusCheckRollup": list(rollup),
+         "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"})
+    fake_gh.write_text(json.dumps(state))
+
+
+def _advance_trunk(repo, message="the trunk moves on"):
+    """Move the trunk one commit and push it, so PRs built on its old head are behind it."""
+    git(repo, "checkout", "-q", "main")
+    path = repo / "src" / "trunk.txt"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("a change the PRs don't touch\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", message)
+    git(repo, "push", "-q", "origin", "main")
+    return git(repo, "rev-parse", "origin/main")
+
+
+def _pushed(monkeypatch):
+    """Every git push's arguments, recorded around the real call: land's replay push among them."""
+    pushes = []
+    real = subprocess.run
+
+    def run_recording(args=None, *rest, **kwargs):
+        done = real(args, *rest, **kwargs)
+        if args and args[:1] == ["git"] and "push" in args:
+            pushes.append(list(args))
+        return done
+
+    monkeypatch.setattr(subprocess, "run", run_recording)
+    return pushes
+
+
+def _leased(pushes):
+    """The force pushes, and so the lease each one carries."""
+    return [p for p in pushes if any(a.startswith("--force-with-lease=refs/heads/") for a in p)]
+
+
+def test_land_replays_the_next_behind_pr_onto_the_trunk(live_land, home, fake_gh, monkeypatch):
+    """A pass replays only the first behind PR in plan order onto the trunk, with no agent: its
+    commits are replayed leased on its old head, the board records the new head as the candidate
+    and the trunk's sha as its base, the PR gets one comment, and everything else — the other
+    behind PRs, and the replayed PR's own landing, whose CI runs on the new head — waits for
+    later passes."""
+    first, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    second, _ = _live_pr(live_land, home, fake_gh, "demo-t02")
+    pushes = _pushed(monkeypatch)
+    calls = _scripted_lander(monkeypatch, "MERGE")
+    gate_calls = []
+
+    def passing_gates(task, worktree, base, sha, sandbox, cfg):
+        gate_calls.append((task.id, sha))
+        return [land.G.Gate("unit_tests", True, "all tests passed")]
+
+    monkeypatch.setattr(land.G, "run_gates", passing_gates)
+
+    trunk = _advance_trunk(live_land)      # both PRs are behind the trunk now, as GitHub reports them
+    _behind(fake_gh, "demo-t01")
+    _behind(fake_gh, "demo-t02")
+
+    assert main(["land", "--no-sandbox"]) == 0      # one pass: only the first behind PR is replayed
+    db = open_db(home)
+    new = db.task("demo-t01")["candidate_sha"]
+    assert new != first and db.task("demo-t01")["base_sha"] == trunk
+    assert _tip(live_land, "factory/demo-t01") == new
+    assert git(live_land, "rev-parse", f"{new}^") == trunk      # replayed onto the trunk's head
+    assert git(live_land, "show", f"{new}:src/demo-t01.txt").strip() == "demo-t01"
+    comments = [c["body"] for c in _github(fake_gh)["prs"]["factory/demo-t01"]["issue_comments"]]
+    assert len(comments) == 1
+    assert re.fullmatch(rf"Replayed onto main at {_at(trunk)} by factory land: no conflicts", comments[0])
+    # it lands on a later pass, once CI has run on the new head: nothing merged, nothing reviewed
+    assert _github(fake_gh)["prs"]["factory/demo-t01"]["state"] == "OPEN"
+    assert not calls
+    assert not [c for c in _github(fake_gh)["calls"] if "PUT" in c]
+
+    # the push carried a lease on the old head, and only the first behind PR got one
+    leased = _leased(pushes)
+    assert len(leased) == 1
+    assert f"--force-with-lease=refs/heads/factory/demo-t01:{first}" in leased[0]
+
+    # the second behind PR waits for a later pass: nothing about it changed
+    assert _tip(live_land, "factory/demo-t02") == second
+    assert db.task("demo-t02")["candidate_sha"] == second
+    assert _github(fake_gh)["prs"]["factory/demo-t02"]["issue_comments"] == []
+
+    # with CI green on the new head, a later pass gates and reviews it there and lands it — and the
+    # other behind PR, still behind the trunk as it now is, gets its replay in that later pass
+    _sync_replay_head(fake_gh, "demo-t01", new)
+    assert main(["land", "--no-sandbox"]) == 0
+    assert gate_calls == [("demo-t01", new)]        # the gates ran at the new head
+    assert [c["head"] for c in calls] == [new]      # and the lander reviewed it there, once
+    assert _github(fake_gh)["prs"]["factory/demo-t01"]["state"] == "MERGED"
+    assert open_db(home).task("demo-t01")["status"] == "merged"
+    landed = _tip(live_land, "main")
+    assert git(live_land, "show", f"{landed}:src/demo-t01.txt").strip() == "demo-t01"
+    row = open_db(home).task("demo-t02")
+    assert row["candidate_sha"] != second and row["base_sha"] == landed
+    assert _tip(live_land, "factory/demo-t02") == row["candidate_sha"]
+    assert git(live_land, "rev-parse", f"{row['candidate_sha']}^") == landed
+    replays = [c["body"] for c in _github(fake_gh)["prs"]["factory/demo-t02"]["issue_comments"]
+               if c["body"].startswith("Replayed onto")]
+    assert len(replays) == 1
+    assert re.fullmatch(rf"Replayed onto main at {_at(landed)} by factory land: no conflicts", replays[0])
+
+
+def test_an_unchanged_replay_keeps_the_lander_merge(live_land, home, fake_gh, monkeypatch):
+    """A merge GitHub refuses because the head branch is out of date is treated as BEHIND on the
+    next pass: the pass replays the commits onto the moved trunk, and since they are the same
+    change (an equal patch-id), the MERGE the lander gave at the old head counts for the new head —
+    no new lander review runs, and the gates run at the new head before the merge."""
+    head, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    _passing_gates(home, "demo-t01", head)
+    calls = _scripted_lander(monkeypatch, "MERGE")
+    trunk = _advance_trunk(live_land)          # the head is out of date with the trunk
+    state = _github(fake_gh)
+    state["refuse_merges"] = [1]               # GitHub refuses the merge: the branch is behind
+    fake_gh.write_text(json.dumps(state))
+
+    assert main(["land", "--no-sandbox"]) == 1        # the refusal is reported; the MERGE is kept
+    assert [c["head"] for c in calls] == [head]       # reviewed once, at the old head
+    assert _github(fake_gh)["prs"]["factory/demo-t01"]["state"] == "OPEN"
+
+    _behind(fake_gh, "demo-t01")               # GitHub now reports the refused PR as behind
+    gate_calls = []
+
+    def passing_gates(task, worktree, base, sha, sandbox, cfg):
+        gate_calls.append(sha)
+        return [land.G.Gate("unit_tests", True, "all tests passed")]
+
+    monkeypatch.setattr(land.G, "run_gates", passing_gates)
+
+    assert main(["land", "--no-sandbox"]) == 0         # the next pass replays it onto the trunk
+    db = open_db(home)
+    row = db.task("demo-t01")
+    new = row["candidate_sha"]
+    assert new != head and row["base_sha"] == trunk
+    assert _tip(live_land, "factory/demo-t01") == new
+    assert git(live_land, "rev-parse", f"{new}^") == trunk
+    comments = [c["body"] for c in _github(fake_gh)["prs"]["factory/demo-t01"]["issue_comments"]
+                if c["body"].startswith("Replayed onto")]
+    assert len(comments) == 1
+    assert re.fullmatch(rf"Replayed onto main at {_at(trunk)} by factory land: no conflicts", comments[0])
+    assert _github(fake_gh)["prs"]["factory/demo-t01"]["state"] == "OPEN"   # merged on a later pass
+
+    # the replayed commits are the same change: the old head's MERGE counts at the new head, so no
+    # new lander review runs, and the gates run at the new head before the merge
+    _sync_replay_head(fake_gh, "demo-t01", new)
+    assert main(["land", "--no-sandbox"]) == 0
+    assert [c["head"] for c in calls] == [head]       # still the one review, at the old head
+    assert gate_calls == [new]                        # the gates ran at the new head, once
+    assert _github(fake_gh)["prs"]["factory/demo-t01"]["state"] == "MERGED"
+    merged = open_db(home).conn.execute(
+        "SELECT * FROM runs WHERE role='land' AND step='merge'").fetchall()
+    assert len(merged) == 1 and merged[0]["sha"] == new
+
+
+def test_a_replay_that_does_not_apply_becomes_a_conflict(live_land, home, fake_gh, monkeypatch):
+    """A behind PR whose commits don't apply onto the trunk is pushed nowhere: the task becomes a
+    conflict with a note saying who fixes it, and nothing else happens — no comment about a
+    replay, no review, no merge."""
+    head, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    calls = _scripted_lander(monkeypatch, "MERGE")
+
+    # the trunk moves, changing the same file the PR changes: the replay cannot apply
+    git(live_land, "checkout", "-q", "main")
+    (live_land / "src").mkdir(exist_ok=True)
+    (live_land / "src" / "demo-t01.txt").write_text("changed on the trunk\n")
+    git(live_land, "add", "-A")
+    git(live_land, "commit", "-q", "-m", "the trunk changes the same file")
+    git(live_land, "push", "-q", "origin", "main")
+    _behind(fake_gh, "demo-t01")
+
+    assert main(["land", "--no-sandbox"]) == 0
+
+    db = open_db(home)
+    row = db.task("demo-t01")
+    assert row["status"] == "conflict"
+    assert row["note"] == ("behind main and its commits conflict with it: "
+                           "factory land fixes it, or factory run demo-t01")
+    # nothing was pushed: the branch keeps the head the factory built, and nothing merged
+    assert _tip(live_land, "factory/demo-t01") == head
+    assert row["candidate_sha"] == head
+    pr = _github(fake_gh)["prs"]["factory/demo-t01"]
+    assert pr["state"] == "OPEN"
+    assert not [c for c in pr["issue_comments"] if c["body"].startswith("Replayed onto")]
+    assert not calls
+    assert not [c for c in _github(fake_gh)["calls"] if "PUT" in c]
 
 
 # ------------------------------------------------------------------- a green trunk (land-t07)

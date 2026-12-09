@@ -410,7 +410,7 @@ def _pr_state(url: str) -> dict:
     GitHub computes `mergeable` lazily: UNKNOWN now is usually known by the next refresh."""
     # The head comes from `commits`: older gh (2.4, Ubuntu's) has no `headRefOid` field and rejects the call.
     p = subprocess.run(["gh", "pr", "view", url, "--json",
-                        "state,mergeable,commits,statusCheckRollup,baseRefName,files,title,body"],
+                        "state,mergeable,mergeStateStatus,commits,statusCheckRollup,baseRefName,files,title,body"],
                        capture_output=True, text=True)
     try:
         pr = json.loads(p.stdout) if p.returncode == 0 else {}
@@ -759,6 +759,8 @@ def cmd_land(a) -> int:
             if pr.get("state") != "OPEN":
                 continue
             verdict, reason = land.readiness(row, task, pr, cfg)
+            if verdict == "waits" and reason == f"behind {cfg.trunk}":
+                reason = f"{reason} (land replays it)"
             detail = "ready" if verdict == "ready" else \
                 f"waits: {reason}" if verdict == "waits" else f"waits for a human: {reason}"
             print(f"{task.id:<30} {detail} {row['pr_url']}")

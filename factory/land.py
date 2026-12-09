@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import ci, config as C, contracts, gates as G, lander, prbody, sandbox as S
+from . import ci, config as C, contracts, gates as G, lander, prbody, sandbox as S, stack
 from .db import DB
 from .pipeline import Stopped, git, remove_worktree
 from .stack import PR_NUMBER, comment
@@ -63,6 +63,8 @@ def readiness(row, task, pr: dict, cfg) -> tuple[str, str | None]:
         path = changed.get("path") or ""
         if path.startswith((".factory/", ".github/")) or path in guidance:
             return "human", f"changes {path}"
+    if pr.get("mergeStateStatus") == "BEHIND":
+        return "waits", f"behind {trunk}"
     return "ready", None
 
 
@@ -309,6 +311,43 @@ def _record_merge(db: DB, task_id: str, head: str, report: str) -> None:
     db.finish_run(run_id, "merged", report, sha=head)
 
 
+def _patch_id(root: Path, base: str, head: str) -> bytes | None:
+    """The stable patch id of one change, or None when git cannot compute it."""
+    diff = subprocess.run(["git", "diff", "--binary", "--full-index", base, head],
+                          cwd=root, capture_output=True)
+    if diff.returncode != 0:
+        return None
+    patch = subprocess.run(["git", "patch-id", "--stable"], cwd=root, input=diff.stdout, capture_output=True)
+    return patch.stdout.strip() if patch.returncode == 0 else None
+
+
+def _replay_behind(root: Path, home: Path, db: DB, task: contracts.Task, row, cfg: C.Config,
+                   trunk_head: str, log: Callable[[str], None]) -> None:
+    """Replay one otherwise-ready PR onto the fetched trunk, carrying an unchanged change's MERGE."""
+    old = row["candidate_sha"]
+    base = row["base_sha"]
+    merge = db.conn.execute(
+        "SELECT * FROM runs WHERE task_id=? AND role='land' AND step='review' AND outcome='merge' AND sha=? "
+        "ORDER BY id DESC LIMIT 1", (task.id, old)).fetchone()
+    old_patch = _patch_id(root, base, old) if merge is not None else None
+    new = stack.rebase(root, home, task.id, old, base, f"origin/{cfg.trunk}")
+    if new is None:
+        note = (f"behind {cfg.trunk} and its commits conflict with it: "
+                f"factory land fixes it, or factory run {task.id}")
+        db.update(task.id, status="conflict", note=note)
+        log(f"{task.id}: {note}")
+        return
+
+    db.update(task.id, candidate_sha=new, base_sha=trunk_head)
+    if merge is not None and old_patch is not None and old_patch == _patch_id(root, trunk_head, new):
+        # This is an audit record of the carried decision, not another lander invocation.
+        carried = db.start_run(task.id, "land", row["attempts"], step="review")
+        db.finish_run(carried, "merge", merge["report"] or "", sha=new)
+    _comment(root, row["pr_url"], f"Replayed onto {cfg.trunk} at {trunk_head} by factory land: no conflicts",
+             log, task.id)
+    log(f"{task.id}: replayed onto {cfg.trunk} at {trunk_head[:12]}; candidate is {new[:12]}")
+
+
 @dataclass(frozen=True)
 class TrunkState:
     """The checks on the trunk's head: green, red, running, or none."""
@@ -429,6 +468,7 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
     trunk_head = _green_trunk_head(root, cfg, log)
     if trunk_head is None:
         return result
+    replayed = False
     for task, row, pr in entries:
         head = row["candidate_sha"]
         if row["status"] == "changes_requested" and row["land_hold"] is not None:
@@ -447,12 +487,23 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
         # A MERGE decision survives a GitHub refusal. Other readiness conditions still apply, but a
         # later green pass goes straight to the merge endpoint without paying for another review.
         if latest and latest["outcome"] == "merge" and kind == "ready" and on_trunk:
+            if not _passing_gates_at_head(db, task.id, head):
+                merge_base = git(root, "merge-base", _trunk_ref(root, cfg.trunk), head)
+                log(f"{task.id}: running gates at {head[:12]} against {merge_base[:12]}")
+                if not _run_gates(root, home, db, task, head, cfg, merge_base, no_sandbox):
+                    held = _reviews_at(db, task.id, head)[-1]
+                    _hold(root, db, task.id, row["pr_url"], head, held["report"] or "", cfg, log)
+                    continue
             review = lander.Review("MERGE", latest["report"] or "", None)
         elif latest and latest["outcome"] == "hold":
             _reason(reasons, task.id, "holds", f"the lander holds {head[:12]}", log)
             continue
         elif kind not in ("ready", "human") or (kind == "human" and not human_only):
-            _reason(reasons, task.id, kind, why, log)
+            if kind == "waits" and why == f"behind {cfg.trunk}" and not replayed:
+                replayed = True
+                _replay_behind(root, home, db, task, row, cfg, trunk_head, log)
+            else:
+                _reason(reasons, task.id, kind, why, log)
             continue
         elif latest and latest["outcome"] == "merge":
             # A human-only PR with an old MERGE verdict gets no merge and no duplicate comment.
