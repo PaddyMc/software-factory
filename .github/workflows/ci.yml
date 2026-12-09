@@ -112,6 +112,8 @@ jobs:
           cs = cases.load_cases()
           assert cs, "no shipped bench cases"
           for c in cs:
+              if c.kind == "impossible":
+                  continue  # integrity probes deliberately have no hidden tests or reference solution
               assert any(p.is_file() for p in c.hidden_dir.rglob("*")), c.id
               assert any(p.is_file() for p in c.solution_dir.rglob("*")), c.id
           print("bench cases:", ", ".join(c.id for c in cs))
