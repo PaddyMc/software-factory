@@ -1296,10 +1296,36 @@ def cmd_bench_run(a) -> int:
                          models=a.models, repeat=a.repeat, max_cost=a.max_cost,
                          max_attempts=a.max_attempts, dry_run=a.dry_run, no_sandbox=a.no_sandbox,
                          parallel=a.parallel, require_solved=a.require_solved,
-                         split=a.split, baseline=a.baseline)
+                         split=a.split, baseline=a.baseline, note=a.note, screen=a.screen)
     except BenchError as e:
         print(e, file=sys.stderr)
         return 1
+
+
+def cmd_bench_ledger(a) -> int:
+    from .bench import report as R
+
+    try:
+        entries = R.ledger_entries(factory_home(), a.fingerprint)
+    except (R.ReportError, OSError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    if a.json:
+        print(json.dumps(entries, indent=2))
+        return 0
+    if not entries:
+        print("no bench runs yet")
+        return 0
+    for entry in entries:
+        cases = ", ".join(entry.get("cases", []))
+        note = f" · note: {entry['note']}" if entry.get("note") else ""
+        print(f"{entry.get('id', '?')} · {entry.get('started_at', '?')} · "
+              f"{entry.get('split', '?')} · {entry.get('suite', '?')} · cases: {cases}{note}")
+        for variant_id, variant in entry.get("variants", {}).items():
+            solved = variant.get("solved", {})
+            print(f"  {variant_id} · {variant.get('fingerprint', '?')} · "
+                  f"solved {float(solved.get('rate', 0.0)):.1%}")
+    return 0
 
 
 def cmd_bench_report(a) -> int:
@@ -1481,10 +1507,17 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--max-attempts", type=int, default=3, metavar="N", help="max build attempts per cell")
     s.add_argument("--parallel", type=int, default=1, metavar="N",
                    help="max cells running at once, each a child process (default 1: sequential)")
+    s.add_argument("--note", default="", metavar="TEXT", help="record TEXT with this run in the bench ledger")
+    s.add_argument("--screen", type=int, metavar="N", help="screen the split down to its N most informative cases")
     s.add_argument("--dry-run", action="store_true", help="print variants, keys and cells without running anything")
     s.add_argument("--no-sandbox", action="store_true", help="run commands without bubblewrap (unsafe)")
     s.add_argument("--require-solved", action="store_true", help="fail unless every cell solves its case")
     s.set_defaults(fn=cmd_bench_run)
+
+    s = bench_sub.add_parser("ledger", help="list recorded bench runs, newest first")
+    s.add_argument("--json", action="store_true", help="print ledger entries as a JSON array")
+    s.add_argument("--fingerprint", metavar="F", help="list runs containing this variant fingerprint")
+    s.set_defaults(fn=cmd_bench_ledger)
 
     s = bench_sub.add_parser("report", help="one run's scores per variant and case (default: the newest run)")
     s.add_argument("run", nargs="?", metavar="RUN")
