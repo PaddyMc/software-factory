@@ -2558,7 +2558,7 @@ def test_the_flow_flag_overrides_the_configured_flow(factory_repo, home, fake_gh
 def test_an_unknown_flow_is_refused_before_any_work(factory_repo, home, monkeypatch, capsys):
     assert main(["run", "demo-t01", "--flow", "nope", *SANDBOX]) == 1
     err = capsys.readouterr().err
-    assert "unknown flow nope (flows: default, strict)" in err
+    assert "unknown flow nope (flows: default, fix, strict)" in err
     assert not (home / "worktrees/demo-t01").exists()
     assert open_db(home).task("demo-t01") is None and open_db(home).runs("demo-t01") == []
 

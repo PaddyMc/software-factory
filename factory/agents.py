@@ -120,9 +120,12 @@ def prompt_source(root: Path, role: str):
 
 
 def step_prompt_source(root: Path, step: Step):
-    """A custom step's own prompt (.factory/agents/<name>.md) when it exists, else its kind's prompt."""
+    """A step's own repository or shipped prompt when it has one, else its kind's prompt."""
     if step.name != step.kind:
         own = root / OVERRIDE_DIR / f"{step.name}.md"
+        if own.is_file():
+            return own
+        own = resources.files("factory") / "prompts" / f"{step.name}.md"
         if own.is_file():
             return own
     return prompt_source(root, step.kind)
