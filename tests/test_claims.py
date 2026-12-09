@@ -5,17 +5,27 @@ has the value the run expects, so of two racing runs exactly one wins. The recor
 the draft PR it opens, whose body carries the claim block; a run that passes its gates pushes its
 candidate over the claim commit and the draft becomes the task's ready PR. A run that loses the
 claim builds nothing and exits 75 (devbox.md#claims, #the-lock, #the-claim-block).
+
+A run that rebuilds on an open PR claims that PR the same way (devbox-t08, devbox.md#reworks): a
+conflict resolution, a CI fix, a review rework or a `--force` rebuild pushes an empty claim commit
+on the PR's head, leased on that head, turns the PR into a draft with the claim block above its
+body, and builds from the head as it was. Its push is leased on the claim commit, so the PR's
+commits never include it, and the PR is made ready again.
 """
 
 import json
 import re
+import subprocess
+
+from langchain_core.messages import AIMessage
 
 from factory import agents, claims
 from factory.cli import main
 from factory.db import open_db
 from conftest import git
-from fake_model import ScriptedModel, scripts
-from test_pipeline import SANDBOX, SKIP, _use_model, factory_repo
+from fake_model import ScriptedModel, call, scripts
+from test_pipeline import (FMT, FMT_LOG, SANDBOX, SKIP, _ci_says, _github_says, _push_to_main, _review,
+                           _reviews_say, _use_model, factory_repo)
 
 BRANCH = "refs/heads/factory/demo-t01"
 LEASE = "--force-with-lease=refs/heads/factory/demo-t01"      # the lease every claiming push carries
@@ -90,6 +100,49 @@ def _claim_sha(pushes):
             if arg.endswith(":" + BRANCH) and not arg.startswith(":"):
                 return arg.split(":")[0]
     raise AssertionError("no claim push in git's trace")
+
+
+def _claimed_pushes(pushes):
+    """Every claiming push as (the commit its refspec pushes, the head its lease expects), in the
+    order the run made them: the claim's push on the PR's head, and the pushes that replace it."""
+    out = []
+    for p in pushes():
+        lease = next((a for a in p if a.startswith(LEASE + ":")), None)
+        if lease is None:
+            continue
+        spec = next((a for a in p if a.endswith(":" + BRANCH) and not a.startswith(":")
+                     and not a.startswith("-")), "")
+        out.append((spec.split(":")[0] if spec else None, lease[len(LEASE) + 1:]))
+    return out
+
+
+def _watch_the_rework_claim(monkeypatch, repo, fake_gh, calls=()):
+    """Record the branch's head, the PR and the model calls when the run creates its worktree — via
+    create_worktree (a ci or review rework, or a --force rebuild) or replay_worktree (a conflict
+    resolution) — by which time the whole rework claim must already be in place. Like
+    _watch_the_claim, looking changes nothing; a run that never reaches its worktree leaves {}."""
+    from factory import pipeline
+    seen = {}
+    real_create, real_replay = pipeline.create_worktree, pipeline.replay_worktree
+
+    def record(task_id, base):
+        if "head" not in seen:
+            seen["head"] = git(repo, "ls-remote", "origin", f"refs/heads/factory/{task_id}").split()[0]
+            seen["pr"] = json.loads(fake_gh.read_text())["prs"][f"factory/{task_id}"]
+            seen["base"] = base
+            seen["calls"] = list(calls)
+
+    def create(root, home, task_id, base_ref, merge=()):
+        record(task_id, base_ref)
+        return real_create(root, home, task_id, base_ref, merge)
+
+    def replay(root, home, task_id, old_base, candidate, onto, label):
+        record(task_id, onto)
+        return real_replay(root, home, task_id, old_base, candidate, onto, label)
+
+    monkeypatch.setattr(pipeline, "create_worktree", create)
+    monkeypatch.setattr(pipeline, "replay_worktree", replay)
+    return seen
 
 
 def test_the_board_id_is_made_once_and_kept(tmp_path):
@@ -332,25 +385,321 @@ def test_a_draft_that_fails_to_open_for_another_reason_fails_the_run(factory_rep
     assert git(factory_repo, "ls-remote", "origin", BRANCH) == ""   # the claim branch is deleted, leased
 
 
-def test_no_pr_runs_and_open_prs_take_no_new_claim(factory_repo, home, fake_gh, monkeypatch):
-    # A run on a task's open PR (--force on a task whose PR is open) takes no claim: the PR stays
-    # the task's PR and no draft is opened, nothing converted, nothing made ready.
+def test_a_no_pr_run_takes_no_claim(factory_repo, home, fake_gh, monkeypatch):
+    """devbox-t07, unchanged by devbox-t08: a `--no-pr` run claims nothing and makes no gh call at
+    all. (A `--force` run on a task whose PR is open now claims that PR, as
+    test_a_forced_rebuild_claims_the_open_pr covers.)"""
     _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
     assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
     assert open_db(home).task("demo-t01")["pr_url"] == "https://github.test/pr/1"
-    before = len(_state(fake_gh)["calls"])
 
-    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
-    assert main(["run", "demo-t01", "--skip-gates", SKIP, "--force", *SANDBOX]) == 0
-    added = _state(fake_gh)["calls"][before:]
-    assert not any(c[:2] == ["pr", "create"] for c in added)          # no draft is opened
-    assert not any(c[:2] == ["api", "graphql"] for c in added)        # nothing is made ready
-    row = open_db(home).task("demo-t01")
-    assert row["status"] == "pr_open" and row["pr_url"] == "https://github.test/pr/1"
-
-    # A --no-pr run takes no claim either, and makes no gh call at all.
+    # A --no-pr run takes no claim, and makes no gh call at all.
     before = len(_state(fake_gh)["calls"])
     _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
     assert main(["run", "demo-t01", "--skip-gates", SKIP, "--force", "--no-pr", *SANDBOX]) == 0
     assert _state(fake_gh)["calls"][before:] == []
     assert open_db(home).task("demo-t01")["note"] == "gates passed; --no-pr"
+
+
+# ------------------------------------------- reworks claim the open PR they rebuild (devbox-t08)
+
+
+def test_a_ci_rework_claims_its_pr_as_a_draft_first(factory_repo, home, fake_gh, monkeypatch, tmp_path):
+    """devbox-t08: before its worktree is created or any agent runs, a CI rework claims its open PR:
+    an empty claim commit whose parent is the PR's head, pushed leased on that head, and the PR
+    turned into a draft whose body starts with a `ci` claim block above the body it already had
+    (devbox.md#reworks, #the-claim-block)."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    db = open_db(home)
+    old = db.task("demo-t01")["candidate_sha"]
+    body_before = _state(fake_gh)["prs"]["factory/demo-t01"]["body"]
+    _ci_says(fake_gh, "factory/demo-t01", old, FMT, logs={"22": FMT_LOG})
+    assert main(["status", "--refresh"]) == 0
+    assert db.task("demo-t01")["status"] == "ci_failed"
+
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("write_file", path="src/greet.txt", content="hello, world\n"),
+                        AIMessage("Fixed the greeting CI expects.\nRESULT: DONE")]
+    calls = _use_model(monkeypatch, plays)
+    seen = _watch_the_rework_claim(monkeypatch, factory_repo, fake_gh, calls)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    # The claim commit: empty, its parent the PR's head the task's candidate names, with the claim
+    # message and trailers a fresh claim's commit carries.
+    claim = seen["head"]
+    assert claim != old and git(factory_repo, "rev-parse", f"{claim}^") == old
+    assert git(factory_repo, "rev-parse", f"{claim}^{{tree}}") == git(factory_repo, "rev-parse", f"{old}^{{tree}}")
+    message = git(factory_repo, "log", "-1", "--format=%B", claim)
+    assert message.splitlines()[0] == "factory: claim demo-t01 [skip ci]"
+    assert f"Factory-Board: {claims.board_id(home)}" in message and "Factory-Host: " in message
+    # It was pushed leased on the head the PR had, and nothing else was pushed before the rework's
+    # own candidate, leased on the claim commit.
+    new = db.task("demo-t01")["candidate_sha"]
+    assert _claimed_pushes(pushes) == [(claim, old), (new, claim)]
+    # By the time the worktree was created no agent had run, and the PR was already a draft whose
+    # body started with a `ci` claim block above its unchanged body.
+    assert seen["calls"] == [] and seen["base"] == old
+    pr = seen["pr"]
+    assert pr["state"] == "OPEN" and pr["isDraft"] is True
+    block = claims.parse(pr["body"].splitlines()[0])
+    assert block and block["kind"] == "ci" and block["board"] == claims.board_id(home) and block["host"]
+    assert pr["body"] != body_before and pr["body"].endswith(body_before)
+    assert any(c[:2] == ["api", "graphql"] and "convertPullRequestToDraft" in " ".join(c)
+               for c in _state(fake_gh)["calls"])
+    # And the rework built from the head as it was, never from the claim: its candidate sits on the
+    # old head, so the claim commit is not one of the PR's commits.
+    assert new != old and git(factory_repo, "rev-parse", f"{new}^") == old
+    assert claim not in git(factory_repo, "rev-list", f"{old}..{new}").splitlines()
+
+
+def test_a_rework_that_loses_the_claim_changes_nothing(factory_repo, home, fake_gh, monkeypatch, capsys,
+                                                       tmp_path):
+    """devbox-t08: a rework whose claim push is rejected creates no worktree, runs no agent, and
+    leaves the PR, the task's status and its candidate exactly as they were. It notes the board that
+    holds the PR, or where its head moved to, prints the note and exits 75 (devbox.md#the-lock)."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    db = open_db(home)
+    old = db.task("demo-t01")["candidate_sha"]
+    _ci_says(fake_gh, "factory/demo-t01", old, FMT, logs={"22": FMT_LOG})
+    assert main(["status", "--refresh"]) == 0
+    body_before = _state(fake_gh)["prs"]["factory/demo-t01"]["body"]
+
+    # Another board claims the PR first: its own empty claim commit on the same head, and its claim
+    # block above the body in a draft PR.
+    foreign = git(factory_repo, "commit-tree", f"{old}^{{tree}}", "-p", old, "-m",
+                  "factory: claim demo-t01 [skip ci]\n\nFactory-Board: 0123456789ab\nFactory-Host: devbox-b")
+    git(factory_repo, "push", "-q", "origin", f"{foreign}:{BRANCH}")
+    state = json.loads(fake_gh.read_text())
+    state["prs"]["factory/demo-t01"].update(
+        isDraft=True, body=_block(host="devbox-b", board="0123456789ab") + "\n" + body_before)
+    fake_gh.write_text(json.dumps(state))
+    held = dict(state["prs"]["factory/demo-t01"])
+
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+    calls = _use_model(monkeypatch, plays)
+    seen = _watch_the_rework_claim(monkeypatch, factory_repo, fake_gh, calls)
+    capsys.readouterr()
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 75
+
+    row = db.task("demo-t01")
+    note = "claimed by devbox-b since 09:05 UTC: https://github.test/pr/1"
+    assert row["status"] == "ci_failed" and row["candidate_sha"] == old
+    assert row["pr_url"] == "https://github.test/pr/1" and row["note"] == note
+    assert note in capsys.readouterr().err
+    assert calls == [] and seen == {}                # no agent ran; no worktree was created
+    assert [head for _, head in _claimed_pushes(pushes)] == [old]   # its claim was leased on the PR's head
+    # The PR and the branch are exactly as the other board left them.
+    assert _state(fake_gh)["prs"]["factory/demo-t01"] == held
+    assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == foreign
+
+    # A human pushes a new head instead — no claim block in the body explains it, so the note names
+    # the head the PR moved to.
+    moved = git(factory_repo, "commit-tree", f"{foreign}^{{tree}}", "-p", foreign, "-m", "a human's fix")
+    git(factory_repo, "push", "-q", "origin", f"{moved}:{BRANCH}")
+    state = json.loads(fake_gh.read_text())
+    state["prs"]["factory/demo-t01"].update(isDraft=False, body=body_before)
+    fake_gh.write_text(json.dumps(state))
+    held = dict(state["prs"]["factory/demo-t01"])
+    capsys.readouterr()
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 75
+
+    row = db.task("demo-t01")
+    note = row["note"]
+    assert row["status"] == "ci_failed" and row["candidate_sha"] == old and row["pr_url"] == "https://github.test/pr/1"
+    assert note.startswith("its PR moved: head is now ")
+    tail = note[len("its PR moved: head is now "):]
+    assert tail and moved.startswith(tail.split()[0]) and len(tail.split()[0]) >= 7
+    assert note in capsys.readouterr().err
+    assert calls == [] and seen == {}
+    assert [head for _, head in _claimed_pushes(pushes)] == [old, old]  # both attempts leased on the head
+    assert _state(fake_gh)["prs"]["factory/demo-t01"] == held
+    assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == moved
+
+
+def test_a_pushed_rework_replaces_the_claim_commit_and_is_ready(factory_repo, home, fake_gh, monkeypatch,
+                                                                tmp_path):
+    """devbox-t08: a pushed rework never leaves the claim commit in its PR. It builds from the head as
+    it was, pushes leased on the claim commit, and the PR is ready for review again with its new
+    body and the comment a rework posts today (devbox.md#reworks)."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    db = open_db(home)
+    old = db.task("demo-t01")["candidate_sha"]
+    new_main = _push_to_main(factory_repo, "src/greet.txt", "hi there\n", "other work (#7)")
+    _github_says(fake_gh, "factory/demo-t01", mergeable="CONFLICTING")
+    assert main(["status", "--refresh"]) == 0
+    assert db.task("demo-t01")["status"] == "conflict"
+
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("read_file", path="src/greet.txt"),
+                        call("write_file", path="src/greet.txt", content="hi there\nhello\n"),
+                        AIMessage("Kept main's line and re-applied the greeting.\nRESULT: DONE")]
+    calls = _use_model(monkeypatch, plays)
+    seen = _watch_the_rework_claim(monkeypatch, factory_repo, fake_gh, calls)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    # The conflict resolution claimed its PR like any rework, with a `resolve` block on a draft.
+    claim = seen["head"]
+    block = claims.parse(seen["pr"]["body"].splitlines()[0])
+    assert block and block["kind"] == "resolve" and seen["pr"]["isDraft"] is True
+    assert _claimed_pushes(pushes)[0] == (claim, old)            # the claim, leased on the PR's head
+
+    # The rework built from the head as it was and pushed over the claim, leased on the claim commit,
+    # so the PR's commits hold no claim commit.
+    row = db.task("demo-t01")
+    new = row["candidate_sha"]
+    assert row["status"] == "pr_open" and row["pr_url"] == "https://github.test/pr/1"
+    assert _claimed_pushes(pushes) == [(claim, old), (new, claim)]
+    assert git(factory_repo, "rev-parse", f"{new}^") == new_main
+    assert claim not in git(factory_repo, "rev-list", f"{new_main}..{new}").splitlines()
+    assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == new
+
+    # The PR is ready for review again, its body the new body without the claim block, and the
+    # comment a rework posts today is posted.
+    gh = _state(fake_gh)
+    pr = gh["prs"]["factory/demo-t01"]
+    assert pr["isDraft"] is False and "<!-- factory-claim" not in pr["body"]
+    assert "**Conflicts resolved**" in pr["body"] and f"Candidate `{new}`" in pr["body"]
+    comment = [c for c in gh["calls"] if c[0] == "api" and c[1].endswith("/issues/1/comments")][-1]
+    assert f"Candidate {old[:12]} → {new[:12]}" in comment[-1] and "resolved conflicts in `src/greet.txt`" in comment[-1]
+    assert sum(c[:2] == ["pr", "create"] for c in gh["calls"]) == 1
+
+
+def test_an_answered_review_puts_the_old_head_back(factory_repo, home, fake_gh, monkeypatch, tmp_path):
+    """devbox-t08: a review answered without a change claims the PR like any rework (a `human_review`
+    block on a draft), then puts the PR's old head back, leased on the claim commit: the body is back
+    without the claim block, the PR is ready for review again, and the answer is posted as today
+    (devbox.md#reworks)."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    db = open_db(home)
+    old = db.task("demo-t01")["candidate_sha"]
+    body_before = _state(fake_gh)["prs"]["factory/demo-t01"]["body"]
+    _reviews_say(fake_gh, "factory/demo-t01", old, _review(1, "alice", "CHANGES_REQUESTED", "Is this really needed?"))
+    assert main(["status", "--refresh"]) == 0
+    assert db.task("demo-t01")["status"] == "changes_requested"
+
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [AIMessage("No change needed: the greeting is already correct as shipped.\nRESULT: DONE")]
+    calls = _use_model(monkeypatch, plays)
+    seen = _watch_the_rework_claim(monkeypatch, factory_repo, fake_gh, calls)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    # The run claimed like any rework — on the PR's head — and the answer pushed the old head back
+    # over the claim commit, leased on the claim commit.
+    claim = seen["head"]
+    assert [head for _, head in _claimed_pushes(pushes)] == [old, claim]
+    assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == old
+    # The PR is exactly as it was: ready, its body without the claim block, the answer as the comment.
+    gh = _state(fake_gh)
+    pr = gh["prs"]["factory/demo-t01"]
+    assert pr["isDraft"] is False and pr["body"] == body_before
+    comment = [c for c in gh["calls"] if c[0] == "api" and c[1].endswith("/issues/1/comments")][-1]
+    assert comment[-1] == "body=No change needed: the greeting is already correct as shipped."
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["candidate_sha"] == old and row["reviews_addressed"] == 1
+
+
+def test_a_forced_rebuild_claims_the_open_pr(factory_repo, home, fake_gh, monkeypatch, tmp_path):
+    """devbox-t08: `--force` on a task whose PR is open claims that PR first — an empty claim commit on
+    its head, pushed leased on that head, a draft with a `build` claim block above the unchanged body
+    — and the rebuild replaces the claim, so the same PR is ready again with the new body (devbox.md#reworks)."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    db = open_db(home)
+    old = db.task("demo-t01")["candidate_sha"]
+    trunk = git(factory_repo, "rev-parse", "origin/main")
+    body_before = _state(fake_gh)["prs"]["factory/demo-t01"]["body"]
+
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+    calls = _use_model(monkeypatch, plays)
+    seen = _watch_the_rework_claim(monkeypatch, factory_repo, fake_gh, calls)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, "--force", *SANDBOX]) == 0
+
+    # The claim: an empty commit on the PR's head, pushed leased on that head, before any agent ran.
+    claim = seen["head"]
+    assert claim != old and git(factory_repo, "rev-parse", f"{claim}^") == old
+    assert seen["calls"] == [] and seen["base"] == trunk        # the rebuild builds on the trunk, never the claim
+    # The PR was a draft carrying a `build` claim block above the body it already had.
+    pr = seen["pr"]
+    assert pr["isDraft"] is True
+    block = claims.parse(pr["body"].splitlines()[0])
+    assert block and block["kind"] == "build" and block["board"] == claims.board_id(home)
+    assert pr["body"] != body_before and pr["body"].endswith(body_before)
+    # The rebuild replaces the claim: its push is leased on the claim commit, the new head is off the
+    # trunk, and the PR is ready again with the new body — the same PR, no new one.
+    row = db.task("demo-t01")
+    new = row["candidate_sha"]
+    assert row["status"] == "pr_open" and row["pr_url"] == "https://github.test/pr/1"
+    assert _claimed_pushes(pushes) == [(claim, old), (new, claim)]
+    assert git(factory_repo, "rev-parse", f"{new}^") == trunk
+    assert claim not in git(factory_repo, "rev-list", f"{trunk}..{new}").splitlines()
+    gh = _state(fake_gh)
+    pr = gh["prs"]["factory/demo-t01"]
+    assert pr["isDraft"] is False and "<!-- factory-claim" not in pr["body"] and new in pr["body"]
+    assert sum(c[:2] == ["pr", "create"] for c in gh["calls"]) == 1
+    assert "PLANNER" in {role for role, _ in calls}            # it really was a fresh rebuild
+
+
+def test_a_rework_on_a_repository_without_drafts_runs_as_today(factory_repo, home, fake_gh, monkeypatch,
+                                                              capsys, tmp_path):
+    """devbox-t08: a repository that allows no draft PRs refuses the conversion, so the run puts the
+    PR's old head back — leased on the claim commit — prints the warning, and reworks as today
+    (devbox.md#reworks)."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    db = open_db(home)
+    old = db.task("demo-t01")["candidate_sha"]
+    _ci_says(fake_gh, "factory/demo-t01", old, FMT, logs={"22": FMT_LOG})
+    assert main(["status", "--refresh"]) == 0
+    assert db.task("demo-t01")["status"] == "ci_failed"
+
+    # GitHub refuses to turn the PR into a draft, with the message a closed repository gives.
+    refusal = "Draft pull requests are not supported in this repository."
+    real_run, real_output = subprocess.run, subprocess.check_output
+
+    def refuses(args):
+        return isinstance(args, (list, tuple)) and "convertPullRequestToDraft" in " ".join(str(x) for x in args)
+
+    def refusing_run(args, *rest, **kw):
+        if refuses(args):
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr=refusal)
+        return real_run(args, *rest, **kw)
+
+    def refusing_output(args, *rest, **kw):
+        if refuses(args):
+            raise subprocess.CalledProcessError(1, args, output="", stderr=refusal)
+        return real_output(args, *rest, **kw)
+
+    monkeypatch.setattr(subprocess, "run", refusing_run)
+    monkeypatch.setattr(subprocess, "check_output", refusing_output)
+
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("write_file", path="src/greet.txt", content="hello, world\n"),
+                        AIMessage("Fixed the greeting CI expects.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    capsys.readouterr()
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    out = capsys.readouterr()
+    assert f"warning: GitHub refused a draft PR ({refusal}); running without a claim" in out.out + out.err
+
+    # The claim was taken and rolled back — the old head pushed back over the claim commit — and the
+    # rework ran as today: its push leased on the old head, the PR never a draft.
+    claim = _claim_sha(pushes)
+    row = db.task("demo-t01")
+    new = row["candidate_sha"]
+    assert row["status"] == "pr_open"
+    assert [head for _, head in _claimed_pushes(pushes)] == [old, claim, old]
+    assert git(factory_repo, "rev-parse", f"{new}^") == old
+    assert claim not in git(factory_repo, "rev-list", f"{old}..{new}").splitlines()
+    assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == new
+    pr = _state(fake_gh)["prs"]["factory/demo-t01"]
+    assert pr["isDraft"] is False and "<!-- factory-claim" not in pr["body"] and "**CI fixed**" in pr["body"]

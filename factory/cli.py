@@ -200,15 +200,25 @@ def cmd_run_one(a) -> int:
             candidate = home / "worktrees" / f"{task.id}.c{number}"
             if candidate.exists():
                 remove_worktree(candidate, root)
-    # Whether this run already owns an open PR is decided before --force clears its fields. Such a run,
-    # like a resolve/rework or a --no-pr build, never takes a fresh build's claim.
+    # Whether this run already owns an open PR is decided before --force clears its fields. Such a run
+    # claims that PR before its worktree; only a fresh build takes a new branch's claim.
     open_pr_run = row["status"] in ("pr_open", "conflict", "ci_failed", "changes_requested") or \
         (row["status"] == "failed" and bool(row["pr_url"]))
     take_claim = not a.no_pr and not open_pr_run
     claim = resolution = rework = None
+
+    def claim_rework(kind: str):
+        nonlocal claim
+        if a.no_pr:
+            return None
+        current = db.task(task.id)             # a restack just before the rework may have moved its candidate
+        claim = claims.rework(root, home, task, current["candidate_sha"], kind)
+        return claim
+
     try:
         if row["status"] == "conflict" and not a.force:    # resolve the open PR's conflicts; --force rebuilds it
-            wt, base_sha, pr_base, trunk, stacked, resolution = _replay(db, root, home, row)
+            wt, base_sha, pr_base, trunk, stacked, resolution = _replay(
+                db, root, home, row, claim=lambda: claim_rework("resolve"))
         elif row["status"] == "ci_failed" and not a.force:  # fix the open PR's failing CI; --force rebuilds it
             from .stack import restack
             if (moved := restack(db, root, home, task.id)) and (now := db.task(task.id)["status"]) != "ci_failed":
@@ -216,7 +226,7 @@ def cmd_run_one(a) -> int:
                 print(moved + ("; nothing to fix until CI runs on the new head" if now == "pr_open" else ""))
                 return 0
             row = db.task(task.id)                          # a restack may have retargeted the PR
-            fix = _ci_fix(root, home, row)
+            fix = _ci_fix(root, home, row, claim=lambda: claim_rework("ci"))
             if fix is None:
                 db.update(task.id, status="pr_open", note=None)
                 print(f"{task.id}: CI no longer fails on {row['pr_url']}; nothing to fix")
@@ -237,7 +247,8 @@ def cmd_run_one(a) -> int:
                                        "AND outcome='hold'", (row["land_hold"], task.id)).fetchone()
                 if held is None:
                     raise PipelineError(f"{task.id}: land hold {row['land_hold']} has no lander report")
-            fix = _review_fix(root, home, row, land=held["report"] if held is not None else None)
+            fix = _review_fix(root, home, row, land=held["report"] if held is not None else None,
+                              claim=lambda: claim_rework("human_review"))
             if fix is None:
                 db.update(task.id, status="pr_open", note=None)
                 print(f"{task.id}: no review requests changes on {row['pr_url']}; nothing to address")
@@ -254,7 +265,9 @@ def cmd_run_one(a) -> int:
             else:
                 trunk = a.base or cfg.trunk or git(root, "rev-parse", "--abbrev-ref", "HEAD")
                 pr_base, start, merge = trunk, _tip_or_local(root, trunk), ()
-            if take_claim:
+            if open_pr_run and not a.no_pr and row["candidate_sha"]:
+                claim_rework("build")         # --force rebuilds from the trunk, but claims the PR's old head first
+            elif take_claim:
                 claim = claims.create(root, home, task, pr_base, start)
             wt, base_sha = create_worktree(root, home, task.id, start, merge)
     except PipelineError as e:
@@ -337,7 +350,7 @@ def _tip_or_local(root: Path, trunk: str) -> str:
         return trunk
 
 
-def _replay(db, root: Path, home: Path, row):
+def _replay(db, root: Path, home: Path, row, claim=None):
     """A conflicting PR's change replayed onto where it now belongs: its one open dependency's candidate, or
     the trunk as origin has it. Returns (worktree, base sha, PR base, trunk, still-open dependencies, Resolution)."""
     from .pipeline import PipelineError, branch_name, replay_worktree, trunk_tip
@@ -351,13 +364,15 @@ def _replay(db, root: Path, home: Path, row):
         onto, label = db.task(deps[0])["candidate_sha"], branch_name(deps[0])
     else:
         onto, label = trunk_tip(root, trunk), trunk
+    if claim:
+        claim()
     wt, resolution = replay_worktree(root, home, row["id"], row["base_sha"], row["candidate_sha"], onto, label)
     if row["base_ref"] != label:        # its dependency merged while it waited: the PR moves to the trunk
         retarget(root, row["pr_url"], label)
     return wt, onto, label, trunk, deps, resolution
 
 
-def _ci_fix(root: Path, home: Path, row):
+def _ci_fix(root: Path, home: Path, row, claim=None):
     """The open PR's branch at the candidate its CI failed on, and what failed: (worktree, Rework). None when CI
     no longer fails there (a job was re-run, or is running again)."""
     from . import ci
@@ -372,12 +387,14 @@ def _ci_fix(root: Path, home: Path, row):
     if not red:
         return None
     git(root, "fetch", "-q", "origin", branch_name(row["id"]), check=False)   # a PR taken up from another board
+    if claim:
+        claim()
     wt, _ = create_worktree(root, home, row["id"], row["candidate_sha"])
     return wt, Rework(kind="ci", old_candidate=row["candidate_sha"], what=tuple(c.name for c in red),
                      brief=ci.brief(root, row["pr_url"], row["candidate_sha"], red))
 
 
-def _review_fix(root: Path, home: Path, row, land: str | None = None):
+def _review_fix(root: Path, home: Path, row, land: str | None = None, claim=None):
     """The open PR's branch at the candidate its lander or human reviews held: (worktree, Rework). None when
     only human reviews applied and no unaddressed one requests changes (they were approved or dismissed)."""
     from . import reviews
@@ -406,6 +423,8 @@ def _review_fix(root: Path, home: Path, row, land: str | None = None):
     if reqs:
         briefs.append(reviews.brief(root, row["pr_url"], snap, row["reviews_addressed"]))
     git(root, "fetch", "-q", "origin", branch_name(row["id"]), check=False)   # a PR taken up from another board
+    if claim:
+        claim()
     wt, _ = create_worktree(root, home, row["id"], row["candidate_sha"])
     return wt, Rework(kind="land" if land is not None else "human_review", old_candidate=row["candidate_sha"],
                       what=what, brief="\n\n".join(briefs), through=through)
