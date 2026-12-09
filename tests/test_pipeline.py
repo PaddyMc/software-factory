@@ -719,7 +719,10 @@ def test_failed_resolution_leaves_the_pr_alone(factory_repo, home, fake_gh, monk
     row = open_db(home).task("demo-t01")
     assert row["status"] == "failed" and row["pr_url"] == "https://github.test/pr/1"
     assert f"The PR still holds {old[:12]}, which conflicts with main" in row["note"]
-    assert git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0] == old
+    # The rework's claim is the only thing left on the branch — an empty commit on the old head,
+    # which devbox-t09 puts back — so the PR's commits are still just the old candidate's.
+    head = git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0]
+    assert head == old or git(factory_repo, "rev-parse", f"{head}^") == old
 
 
 def test_stacked_conflict_whose_dependency_merged_meanwhile_resolves_onto_the_trunk(factory_repo, home, fake_gh, monkeypatch):
@@ -1145,7 +1148,10 @@ def test_failed_ci_fix_leaves_the_pr_alone(factory_repo, home, fake_gh, monkeypa
     assert "produced no changes, so CI still fails" in row["note"]
     assert f"The PR still holds {old[:12]}, whose CI fails (factory / rust fmt)" in row["note"]
     assert "REVIEWER" not in {r for r, _ in calls}                     # nothing new to review
-    assert git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0] == old
+    # The rework's claim is the only thing left on the branch — an empty commit on the old head,
+    # which devbox-t09 puts back — so the PR's commits are still just the old candidate's.
+    head = git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0]
+    assert head == old or git(factory_repo, "rev-parse", f"{head}^") == old
 
 
 def test_ci_failure_of_a_stacked_pr_whose_dependency_merged_is_restacked_not_fixed(factory_repo, home, fake_gh,
@@ -1527,7 +1533,10 @@ def test_failed_review_rework_leaves_the_pr_alone(factory_repo, home, fake_gh, m
     assert row["status"] == "failed" and row["pr_url"] == "https://github.test/pr/1"
     assert "whose reviews are still unaddressed" in row["note"]
     assert "Running the task again rebuilds it from scratch" in row["note"]
-    assert git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0] == old
+    # The rework's claim is the only thing left on the branch — an empty commit on the old head,
+    # which devbox-t09 puts back — so the PR's commits are still just the old candidate's.
+    head = git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0]
+    assert head == old or git(factory_repo, "rev-parse", f"{head}^") == old
 
 
 def test_requested_changes_on_a_stacked_pr_are_addressed_after_the_restack(factory_repo, home, fake_gh,

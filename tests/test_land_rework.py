@@ -340,7 +340,10 @@ def test_a_fresh_build_resets_the_hold_count(land_repo, home, fake_gh, monkeypat
     assert row["status"] == "failed" and row["land_holds"] == 1
     assert "lander" in row["note"], row["note"]
     assert row["candidate_sha"] == head
-    assert git(land_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0] == head
+    # A failed rework's claim is the only thing left on the branch — an empty commit on the old
+    # head, which devbox-t09 puts back — so the PR's commits are still just the old candidate's.
+    on_origin = git(land_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0]
+    assert on_origin == head or git(land_repo, "rev-parse", f"{on_origin}^") == head
 
     # a run from failed is a fresh build: the planner builds from scratch, and the hold count
     # starts over
