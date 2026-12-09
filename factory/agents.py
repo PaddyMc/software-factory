@@ -82,7 +82,8 @@ class Output:
 
 
 class Roles(Protocol):
-    def step(self, step: Step, ctx: Ctx, tag: str | None = None, message: str | None = None) -> Output: ...
+    def step(self, step: Step, ctx: Ctx, tag: str | None = None, message: str | None = None,
+             check: Callable[[str], str] | None = None) -> Output: ...
     def plan(self, ctx: Ctx) -> Output: ...
     def build(self, ctx: Ctx) -> Output: ...
     def resolve(self, ctx: Ctx, step: Step = Step("build", "build")) -> Output: ...
@@ -366,6 +367,14 @@ TEST_WRAPUP = (f"You have used every model call this step allows, and you get at
                "write new tests or read more files. If you have not run your fixture check yet, run it now. Then "
                "write your final report in the format your instructions give, with each FIXTURE_CHECK line, or "
                "FIXTURE_CHECK: none. If your tests are not ready, end with RESULT: BLOCKED <reason>.")
+# How the factory reads a FIXTURE_CHECK line. The board's testers put notes after the command, wrote heredocs
+# whose body went on later lines, and wrote `none (for …)`: each finished try was then discarded.
+FIXTURE_LINE = ("The factory runs everything after `FIXTURE_CHECK: ` with bash, exactly as written, as one line: "
+                "put nothing else on that line, write any note on the line before it, and use no heredoc.")
+# The message for a finished tester report whose FIXTURE_CHECK lines the factory can't replay.
+REPORT_FIX = ("The factory can't use your report yet. {problem}\n\n" + FIXTURE_LINE + " You get at most "
+              f"{REASK_STEPS} more model calls and must not write new tests. If you change a check, run it once. "
+              "Then write your complete final report again, with the FIXTURE_CHECK lines fixed.")
 
 
 def repository_map(worktree: Path, spec_refs: tuple[str, ...]) -> str:
@@ -582,9 +591,11 @@ class LangChainRoles:
         self.cfg = cfg or Config()
         self.resumes: dict[str, _Carried] = {}
 
-    def step(self, step: Step, ctx: Ctx, tag: str | None = None, message: str | None = None) -> Output:
+    def step(self, step: Step, ctx: Ctx, tag: str | None = None, message: str | None = None,
+             check: Callable[[str], str] | None = None) -> Output:
         """Run one flow step: its kind's tools and task message, its own prompt, model and step limit.
-        `tag`/`message` override the defaults (resolve runs a build step under its own tag and message)."""
+        `tag`/`message` override the defaults (resolve runs a build step under its own tag and message).
+        `check` (a test step) returns what a finished report must fix, or "": the tester gets one turn to fix it."""
         meta, instructions = load_step(self.root, step)
         spec = step_model(self.root, step, self.cfg, self.model_override)
         steps = step_limit(step, self.cfg, meta)
@@ -599,9 +610,9 @@ class LangChainRoles:
             parts.insert(3, (proof_rules(), False))
         if step.kind == "test":
             parts.insert(3, ("For new tests, report each independent fixture setup check on its own line as "
-                             "FIXTURE_CHECK: <command> after running it. If the tests create or transform "
-                             "no fixtures, write FIXTURE_CHECK: none. If setup is unresolved, end with "
-                             "RESULT: BLOCKED <reason>.", False))
+                             "FIXTURE_CHECK: <command> after running it. " + FIXTURE_LINE + " If the tests create "
+                             "or transform no fixtures, write FIXTURE_CHECK: none. If setup is unresolved, end "
+                             "with RESULT: BLOCKED <reason>.", False))
         system = "\n\n".join(text for text, _ in parts if text)
         version = prompt_version(text for text, per_task in parts if text and not per_task)
         tools, default_message, log = self._kit(step, ctx)
@@ -715,6 +726,17 @@ class LangChainRoles:
             except Exception as e:     # the try stays unfinished, as it was before the wrap-up
                 ctx.log(tag, f"⚠ wrap-up failed: {clip(f'{type(e).__name__}: {e}', 240)}")
             out.wrapped_up = out.steps > calls and not out.wants_tools
+        if step.kind == "test" and check is not None and (not out.stopped or out.wrapped_up):
+            problem = check(out.text)
+            if problem:
+                stopped = out.stopped      # the fix turn's own call limit doesn't make the try unfinished
+                try:
+                    self._reask(ctx, tag, out, history, spec, tools, system, trimmer, steps,
+                                REPORT_FIX.format(problem=problem),
+                                note="the report's fixture checks can't be replayed: asking once more")
+                except Exception as e:     # the report stays as it was, and the checks reject it
+                    ctx.log(tag, f"⚠ report fix failed: {clip(f'{type(e).__name__}: {e}', 240)}")
+                out.stopped = stopped
         cost = f", ${out.cost_usd:.4f}" if out.cost_usd is not None else ""
         refused = f", {out.refused} tool calls refused" if out.refused else ""
         thinking_note = f" ({out.thinking} thinking)" if out.thinking else ""

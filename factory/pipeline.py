@@ -266,6 +266,31 @@ TEST_TRIES = 2
 # A test try that wrote nothing when every test command already passed before the change: a documentation
 # or spec task whose commands name existing tests. The step passes and the build starts without a lock.
 NO_TESTS_NEEDED = "no tests needed"
+FIXTURE_CHECK = "FIXTURE_CHECK:"
+_NO_FIXTURE = re.compile(r"none\b", re.I)      # `FIXTURE_CHECK: none`, alone or with a note after it
+_BLOCKED = re.compile(r"^RESULT: BLOCKED\b(.*)\Z", re.M)     # a tester's last line: setup is unresolved
+
+
+def fixture_checks(report: str, denied: tuple[str, ...] = ()) -> tuple[list[str], str]:
+    """The commands a tester's report declares on its FIXTURE_CHECK lines, and why the factory can't replay
+    them as reported ("" when it can). A `none` line declares no command, even with a note after it or beside
+    commands for other tests. Every other line is run with bash exactly as written, so it must be one complete
+    line of shell that the run tool allows: no note after the command, and no heredoc."""
+    lines = [line.removeprefix(FIXTURE_CHECK).strip() for line in report.splitlines()
+             if line.startswith(FIXTURE_CHECK)]
+    if not lines:
+        return [], ("Missing FIXTURE_CHECK. Report the passing fixture setup command, or "
+                    "FIXTURE_CHECK: none if the tests create or transform no fixtures.")
+    commands = list(dict.fromkeys(line for line in lines if not _NO_FIXTURE.match(line)))
+    for command in commands:
+        problem = tools.one_line_shell_problem(command)
+        if problem:
+            return commands, ("The fixture check is not one line of shell the factory can replay "
+                              f"({problem}): {command}")
+        pattern = tools.denied_pattern(command, denied)
+        if pattern is not None:
+            return commands, f"The fixture check runs a command the run tool refuses ({pattern!r}): {command}"
+    return commands, ""
 
 
 def _diff(root: Path, a: str, b: str, paths: tuple[str, ...]) -> str:
@@ -421,12 +446,12 @@ class Pipeline:
 
     def _test_try(self, ctx: Ctx):
         """Run the tester once, then prove at least one acceptance command is red at its commit."""
-        out = self.roles.step(self.test_step, ctx)
+        out = self.roles.step(self.test_step, ctx, check=self._report_problem)
         empty = ((), (), ())
         if out.stopped and not out.wrapped_up:     # a cut-off tester's finished report goes on to the checks
             reason = f"The tester stopped at its {out.stopped} before finishing its acceptance checks."
             return out, "unfinished", reason, None, *empty
-        blocked = re.search(r"^RESULT: BLOCKED\b(.*)\Z", out.text.rstrip(), re.M)
+        blocked = _BLOCKED.search(out.text.rstrip())
         if blocked:
             reason = "The tester reported an unresolved acceptance check. " + blocked.group(1).strip()
             return out, "unfinished", reason.rstrip(), None, *empty
@@ -476,21 +501,21 @@ class Pipeline:
         return [p for p in paths if p.startswith(log_dir + "/")
                 and not globs.matches_any(p, self.opts.config.test_paths)]
 
+    def _report_problem(self, report: str) -> str:
+        """What a finished tester report must fix before its fixture checks can be replayed, or "". A blocked
+        report goes to the retry as it is."""
+        if _BLOCKED.search(report.rstrip()):
+            return ""
+        return fixture_checks(report, self.opts.config.denied_commands)[1]
+
     def _fixture_check_failure(self, out: agents.Output, sha: str) -> str:
         """Check the tester's declared fixture controls independently of the expected red tests."""
-        checks = [line.removeprefix("FIXTURE_CHECK:").strip() for line in out.text.splitlines()
-                  if line.startswith("FIXTURE_CHECK:")]
-        if "none" in checks:
-            return "" if checks == ["none"] else "Report either fixture check commands or FIXTURE_CHECK: none."
-        if not checks:
-            return ("Missing FIXTURE_CHECK. Report the passing fixture setup command, or "
-                    "FIXTURE_CHECK: none if the tests create or transform no fixtures.")
-        for command in dict.fromkeys(checks):
+        commands, problem = fixture_checks(out.text, self.opts.config.denied_commands)
+        if problem:
+            return problem
+        for command in commands:
             # The replay is the proof, so a check the tester ran in another form (two checks in one pytest
             # call, a `cd` before it, over several lines) still counts. It runs only what the run tool allows.
-            pattern = tools.denied_pattern(command, self.opts.config.denied_commands)
-            if pattern is not None:
-                return f"The fixture check runs a command the run tool refuses ({pattern!r}): {command}"
             result = self.sandbox.run(command)
             changed = git(self.wt, "diff", "--name-only", sha)
             self._restore_test_tree(sha)

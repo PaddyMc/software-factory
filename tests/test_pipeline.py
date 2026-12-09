@@ -14,6 +14,7 @@ from factory import agents
 from factory import prbody
 from factory.cli import main
 from factory.db import open_db
+from factory.pipeline import fixture_checks
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from fake_model import E2E, TEST, ScriptedModel, call, scripts
@@ -2094,7 +2095,8 @@ def test_a_test_step_that_writes_outside_test_paths_is_retried_then_fails_the_ta
 def test_tester_retry_discards_a_nested_scratch_repo(factory_repo, home, fake_gh, monkeypatch):
     _test_flow(factory_repo, strict=True)
     plays = scripts(review_verdicts=["APPROVE"])
-    first_try = [call("run", command="git clone -q --no-local . repo"), AIMessage("Checked the fixture.")]
+    first_try = [call("run", command="git clone -q --no-local . repo"),
+                 AIMessage("Checked the fixture.\nFIXTURE_CHECK: none")]
     test_tries = iter([first_try, plays["TESTER"]])
 
     def model(spec):
@@ -2251,6 +2253,84 @@ def test_a_fixture_check_run_in_another_form_is_replayed_as_reported(factory_rep
     runs = [r for r in open_db(home).runs("demo-t01") if r["role"] == "test"]
     assert [r["outcome"] for r in runs] == ["committed"]
     assert git(factory_repo, "show", f"{runs[0]['sha']}:tests/test_greet.py") == TEST.strip()
+
+
+NOT_SHELL = "The fixture check is not one line of shell the factory can replay"
+
+
+@pytest.mark.parametrize("report, commands, problem", [
+    # devbox-t09's first try: a note after `none` made bash run the line as a command.
+    ("FIXTURE_CHECK: none (for `test_a_stopped_run` — no simulated fixture)", [], ""),
+    ("FIXTURE_CHECK: grep -q a tests/t.py\nFIXTURE_CHECK: none (for `test_b`)", ["grep -q a tests/t.py"], ""),
+    ("FIXTURE_CHECK: uv run pytest -q 'tests/t.py::test_a'; echo $((1<<2))",
+     ["uv run pytest -q 'tests/t.py::test_a'; echo $((1<<2))"], ""),
+    # devbox-t09's second try: a note after the command.
+    ('FIXTURE_CHECK: uv run python -c "print(1)" (for `test_the_heartbeat`)', None,
+     NOT_SHELL + " (syntax error near unexpected token `('): uv run python -c \"print(1)\" (for `test_the_heartbeat`)"),
+    # devbox-t09's first try: a heredoc whose body went on the report's next lines.
+    ("FIXTURE_CHECK: mkdir -p /tmp/fc && cat > /tmp/fc/test_fc.py <<'EOF'\nimport os\nEOF", None,
+     NOT_SHELL + " (a heredoc's body can't follow on the same line): mkdir -p /tmp/fc && cat > /tmp/fc/test_fc.py <<'EOF'"),
+    # devbox-t07's try 848: a `python3 -c` script over several lines.
+    ('FIXTURE_CHECK: rm -rf /tmp/claimfx && python3 -c "\nimport os\n"', None,
+     NOT_SHELL + " (unexpected EOF while looking for matching `\"'): rm -rf /tmp/claimfx && python3 -c \""),
+    ("FIXTURE_CHECK: gh pr list", None, "The fixture check runs a command the run tool refuses ('\\\\bgh\\\\b'): gh pr list"),
+    ("Wrote the tests.", [], "Missing FIXTURE_CHECK. Report the passing fixture setup command, or "
+                             "FIXTURE_CHECK: none if the tests create or transform no fixtures."),
+])
+def test_fixture_check_lines_are_read_as_bash_will_run_them(report, commands, problem):
+    found, why = fixture_checks(report)
+    assert why == problem
+    if commands is not None:
+        assert found == commands
+
+
+def test_a_note_in_backticks_after_a_heredoc_is_no_gh_call():
+    # devbox-t09's last try: prose after the command named `gh api`. Bash would run that as a command
+    # substitution, so the deny-list refused the line; the report is malformed shell, not a gh call.
+    report = ("FIXTURE_CHECK: cat > tests/zz.py <<'EOF' && uv run pytest -q tests/zz.py; exit $? "
+              "— the scratch (drives `gh api -X PATCH` through the fake)")
+    assert fixture_checks(report)[1].startswith(NOT_SHELL + " (")
+
+
+def test_a_report_whose_fixture_check_cant_be_replayed_is_fixed_in_one_more_turn(
+        factory_repo, home, fake_gh, monkeypatch):
+    _test_flow(factory_repo, planner=False, strict=True)
+    plays = scripts(review_verdicts=["APPROVE"])
+    check = "grep -q 'class GreetingTest' tests/test_greet.py"
+    fixed = f"Wrote the greeting test.\nFIXTURE_CHECK: {check}"
+    plays["TESTER"] = [call("write_file", path="tests/test_greet.py", content=TEST), call("run", command=check),
+                       AIMessage(f"Wrote the greeting test.\nFIXTURE_CHECK: {check} (for `test_greeting`)"),
+                       AIMessage(fixed)]
+    calls = _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    assert db.task("demo-t01")["status"] == "pr_open"
+    tests = [r for r in db.runs("demo-t01") if r["role"] == "test"]
+    assert [r["outcome"] for r in tests] == ["committed"]
+    assert tests[0]["report"].startswith(fixed + "\n\n# Red check")
+    # The fix turn continues the conversation: the fourth call sees the three before it.
+    assert [c for c in calls if c[0] == "TESTER"] == [("TESTER", n) for n in range(4)]
+    events = [json.loads(line) for line in open(tests[0]["transcript"])]
+    reask = next(e["content"] for e in events if e["type"] == "reask")
+    assert reask.startswith("The factory can't use your report yet. " + NOT_SHELL + " (syntax error")
+    assert agents.FIXTURE_LINE in reask
+
+
+def test_a_report_still_unfixed_after_its_turn_sends_the_try_back(factory_repo, home, fake_gh, monkeypatch):
+    _test_flow(factory_repo, planner=False, strict=True)
+    plays = scripts(review_verdicts=[])
+    bad = "Wrote the greeting test.\nFIXTURE_CHECK: grep -q GreetingTest tests/test_greet.py (for `test_greeting`)"
+    plays["TESTER"] = [call("write_file", path="tests/test_greet.py", content=TEST), AIMessage(bad)]
+    calls = _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 1
+
+    runs = open_db(home).runs("demo-t01")
+    assert [(r["outcome"], r["sha"]) for r in runs] == [("fixture-check-failed", None)] * 2
+    assert NOT_SHELL in runs[0]["report"]
+    # Each try: the write, the report, and one fix turn that repeated the report.
+    assert [c for c in calls if c[0] == "TESTER"] == [("TESTER", 0), ("TESTER", 1), ("TESTER", 2)] * 2
+    assert not any(role == "BUILDER" for role, _ in calls)
 
 
 def test_a_testers_session_log_is_dropped_and_its_tests_go_on(factory_repo, home, fake_gh, monkeypatch):
