@@ -925,10 +925,15 @@ class Pipeline:
             branch = branch_name(self.task.id)
             redo = self.opts.resolution or self.opts.rework  # replace exactly the PR head it resolved or reworked,
             claim = self.opts.claim
-            lease = (f"--force-with-lease=refs/heads/{branch}:{redo.old_candidate}"   # never a commit pushed since
-                     if redo else f"--force-with-lease=refs/heads/{branch}:{claim.sha}" if claim
-                     else "--force-with-lease")
-            git(self.wt, "push", "-q", lease, "-u", self.opts.remote, f"HEAD:refs/heads/{branch}")
+            if claim:
+                # A claimed rework is leased on its temporary claim, not on the head that claim replaced.
+                lease = f"--force-with-lease=refs/heads/{branch}:{claim.sha}"
+            elif redo:
+                lease = f"--force-with-lease=refs/heads/{branch}:{redo.old_candidate}"
+            else:
+                lease = "--force-with-lease"
+            git(self.wt, "push", "-q", lease, "-u", self.opts.remote,
+                f"{s['sha'] if claim else 'HEAD'}:refs/heads/{branch}")
             from .stack import edit_pr
             if claim:
                 # The draft already exists: only its verified title/body and draft state still change.
@@ -977,13 +982,23 @@ class Pipeline:
         return {"outcome": "pr_open", **added}
 
     def answer(self, s: State) -> State:
-        """The builder's first attempt left the PR's head unchanged: nothing to push or re-review. The
-        builder's answer goes on the PR as a comment, the reviews count as addressed, and the task is open."""
+        """Answer on the PR without changing its candidate. A claimed PR's old head and body go back first."""
         r = self.opts.rework
-        from .stack import comment
-        url = self.db.task(self.task.id)["pr_url"]
+        from .stack import comment, edit_pr
+        claim = self.opts.claim
+        url = claim.url if claim else self.db.task(self.task.id)["pr_url"]
+        if claim:
+            branch = branch_name(self.task.id)
+            lease = f"--force-with-lease=refs/heads/{branch}:{claim.sha}"
+            git(self.wt, "push", "-q", lease, self.opts.remote, f"HEAD:refs/heads/{branch}")
+            if not edit_pr(self.wt, url, body=claim.body):
+                raise PipelineError(f"gh pr update failed for {url}")
+            try:
+                claims.mark_ready(self.wt, url)
+            except claims.ClaimError as e:
+                raise PipelineError(str(e)) from e
         comment(self.wt, url, answer_text(s["answer"]))
-        self._event("stage", f"answered on {url}; no change to push")
+        self._event("stage", f"answered on {url}; " + ("the PR's old head is back" if claim else "no change to push"))
         self.db.update(self.task.id, status="pr_open", note=None, progress=None,
                        reviews_addressed=r.through)
         self._event("stage", f"pr_open: {url}")

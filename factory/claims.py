@@ -24,6 +24,7 @@ class Claim:
     sha: str
     url: str
     branch: str
+    body: str = ""                       # a rework's PR body before its claim block went on
 
 
 class ClaimLost(Exception):
@@ -135,21 +136,27 @@ def _lost_note(root: Path, branch: str) -> str:
     return f"claimed: {branch} was just created on origin"
 
 
-def create(root: Path, home: Path, task, base_ref: str, base_sha: str, remote: str = "origin") -> Claim | None:
-    """Claim a fresh build, returning its draft PR, or None when drafts are unsupported."""
-    branch = f"factory/{task.id}"
+def _claim_commit(root: Path, home: Path, task, parent: str, kind: str) -> tuple[str, str]:
+    """An empty commit on parent, and the claim block that records it on the PR."""
     board = board_id(home)
     host = socket.gethostname()
     since = datetime.now(timezone.utc).isoformat()
-    block = {"board": board, "host": host, "kind": "build", "since": since, "heartbeat": since}
+    block = {"board": board, "host": host, "kind": kind, "since": since, "heartbeat": since}
     body = (f"<!-- factory-claim {json.dumps(block)} -->\n"
             f"The factory is building this task on {host} since {since[11:16]} UTC. "
             "This draft becomes ready for review when its gates pass.")
     message = (f"factory: claim {task.id} [skip ci]\n\n"
                f"Factory-Board: {board}\nFactory-Host: {host}")
-    tree = subprocess.check_output(["git", "rev-parse", f"{base_sha}^{{tree}}"], cwd=root, text=True).strip()
-    sha = subprocess.check_output(["git", "commit-tree", tree, "-p", base_sha, "-m", message], cwd=root,
+    tree = subprocess.check_output(["git", "rev-parse", f"{parent}^{{tree}}"], cwd=root, text=True).strip()
+    sha = subprocess.check_output(["git", "commit-tree", tree, "-p", parent, "-m", message], cwd=root,
                                   text=True).strip()
+    return sha, body
+
+
+def create(root: Path, home: Path, task, base_ref: str, base_sha: str, remote: str = "origin") -> Claim | None:
+    """Claim a fresh build, returning its draft PR, or None when drafts are unsupported."""
+    branch = f"factory/{task.id}"
+    sha, body = _claim_commit(root, home, task, base_sha, "build")
 
     head = _remote_head(root, remote, branch)
     expected = ""
@@ -180,6 +187,84 @@ def create(root: Path, home: Path, task, base_ref: str, base_sha: str, remote: s
         raise ClaimError(f"can't open the claim draft: {message}")
     url = draft.stdout.strip().splitlines()[-1]
     return Claim(sha=sha, url=url, branch=branch)
+
+
+def _rework_lost_note(root: Path, remote: str, branch: str) -> str:
+    pr = _open_pr(root, branch)
+    if pr and (block := parse(pr.get("body"))):
+        return (f"claimed by {block.get('host', 'unknown host')} since {_hhmm(block.get('since'))} UTC: "
+                f"{pr['url']}")
+    head = _remote_head(root, remote, branch)
+    return f"its PR moved: head is now {head or 'unknown'}"
+
+
+def _mark_draft(root: Path, url: str) -> None:
+    """Turn an existing PR into a draft through GitHub's GraphQL mutation."""
+    try:
+        node_id = subprocess.check_output(["gh", "pr", "view", url, "--json", "id", "-q", ".id"], cwd=root,
+                                          text=True, stderr=subprocess.PIPE).strip()
+        query = ("mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) "
+                 "{ pullRequest { isDraft } } }")
+        subprocess.check_output(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"id={node_id}"],
+                                cwd=root, text=True, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as e:
+        message = (e.stderr or "").strip() or (e.stdout or "").strip() or str(e)
+        raise ClaimError(message) from e
+
+
+def _restore_head(root: Path, remote: str, branch: str, head: str, claim: str) -> None:
+    """Roll a just-pushed claim back, without ever replacing a head that moved again."""
+    restored = subprocess.run(["git", *github.git_options(os.environ), "push", "-q",
+                               f"--force-with-lease=refs/heads/{branch}:{claim}", remote,
+                               f"{head}:refs/heads/{branch}"], cwd=root, capture_output=True, text=True)
+    if restored.returncode:
+        current = _remote_head(root, remote, branch)
+        if current != claim:
+            raise ClaimLost(_rework_lost_note(root, remote, branch))
+        raise ClaimError(f"can't put back the PR's head: {_error(restored)}")
+
+
+def rework(root: Path, home: Path, task, head: str, kind: str, remote: str = "origin") -> Claim | None:
+    """Claim an open PR before reworking it, or return None when drafts are unsupported.
+
+    The build still starts at head. The claim is only a temporary remote commit, and every later push
+    is leased on it so that replacing it cannot overwrite another board's or a human's work.
+    """
+    branch = f"factory/{task.id}"
+    pr = _open_pr(root, branch)
+    if pr is None:
+        return None
+    sha, claim_body = _claim_commit(root, home, task, head, kind)
+    pushed = subprocess.run(["git", *github.git_options(os.environ), "push", "-q",
+                             f"--force-with-lease=refs/heads/{branch}:{head}", remote,
+                             f"{sha}:refs/heads/{branch}"], cwd=root, capture_output=True, text=True)
+    if pushed.returncode:
+        current = _remote_head(root, remote, branch)
+        if current != head:
+            raise ClaimLost(_rework_lost_note(root, remote, branch))
+        raise ClaimError(f"can't push the claim: {_error(pushed)}")
+
+    try:
+        _mark_draft(root, pr["url"])
+    except ClaimError as e:
+        _restore_head(root, remote, branch, head, sha)
+        message = str(e)
+        refusal = message.lower()
+        if "draft pull requests are not supported" in refusal or "draft pull requests are disabled" in refusal:
+            print(f"warning: GitHub refused a draft PR ({message}); running without a claim", file=sys.stderr)
+            return None
+        raise ClaimError(f"can't turn the claim PR into a draft: {message}") from e
+
+    from .stack import edit_pr
+    body = pr.get("body") or ""
+    if not edit_pr(root, pr["url"], body=f"{claim_body}\n\n{body}"):
+        _restore_head(root, remote, branch, head, sha)
+        try:
+            mark_ready(root, pr["url"])
+        except ClaimError:
+            pass
+        raise ClaimError(f"can't put the claim block on {pr['url']}")
+    return Claim(sha=sha, url=pr["url"], branch=branch, body=body)
 
 
 def mark_ready(root: Path, url: str) -> None:
