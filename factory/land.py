@@ -292,9 +292,11 @@ def _capped(task_id: str, report: str) -> str:
     return prbody.cap(report, prbody.BLOCK_LIMIT, f"factory show {task_id} --role land --step review")
 
 
-def _comment(root: Path, url: str, body: str, log: Callable[[str], None], task_id: str) -> None:
-    if not comment(root, url, body):
+def _comment(root: Path, url: str, body: str, log: Callable[[str], None], task_id: str) -> bool:
+    posted = comment(root, url, body)
+    if not posted:
         log(f"{task_id}: couldn't post the PR comment")
+    return posted
 
 
 class Fixes:
@@ -328,8 +330,7 @@ class Fixes:
                 continue
             if row["land_fixes"] >= self.cfg.land.max_fixes:
                 note = fix_cap_note(row)
-                if row["note"] != note:
-                    _comment(self.root, row["pr_url"], note, self.log, task.id)
+                if row["note"] != note and _comment(self.root, row["pr_url"], note, self.log, task.id):
                     self.db.update(task.id, note=note)
                 continue
             child = self.children.get(task.id)

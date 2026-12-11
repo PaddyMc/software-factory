@@ -589,14 +589,16 @@ def _refresh(db) -> None:
                     if reqs is not None:
                         logins = ", ".join("@" + l for l in dict.fromkeys(reviews._login(r) for r in reqs))
                         if reqs and status_now != "changes_requested":
-                            db.update(row["id"], status="changes_requested",
-                                      note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
+                            if row["note"] != land.fix_cap_note(row):
+                                db.update(row["id"], status="changes_requested",
+                                          note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
                             print(f"{row['id']}: changes requested by {logins} (`factory run {row['id']}` addresses them)",
                                   file=sys.stderr)
                             status_now = "changes_requested"
                         elif reqs and status_now == "changes_requested":
-                            db.update(row["id"],
-                                      note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
+                            if row["note"] != land.fix_cap_note(row):
+                                db.update(row["id"],
+                                          note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
                         elif reqs == [] and status_now == "changes_requested" and row["land_hold"] is None:
                             db.update(row["id"], status="pr_open", note=None)
                             print(f"{row['id']}: no review requests changes now", file=sys.stderr)
@@ -774,7 +776,7 @@ def cmd_land(a) -> int:
             else:
                 detail = "ready" if verdict == "ready" else \
                     f"waits: {reason}" if verdict == "waits" else f"waits for a human: {reason}"
-            print(f"{task.id} {detail} {row['pr_url']}")
+            print(f"{task.id:<30} {detail} {row['pr_url']}")
             printed += 1
     finally:
         db.close()

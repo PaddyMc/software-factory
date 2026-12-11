@@ -260,12 +260,30 @@ def test_land_stops_fixing_at_max_fixes(fix_land, home, fake_gh, monkeypatch, ca
     """A task stops getting fixes at land.max_fixes: still blocked, it takes the note `fixed N
     times by factory land: fix it by hand or factory run TASK` and exactly one PR comment, and no
     further fixes. --dry-run prints `would fix: BLOCKER`, or the same note when a task waits for
-    a human, and starts nothing. A fresh build resets the counter, as it does land_holds."""
+    a human, and starts nothing. A fresh build resets the counter, as it does land_holds. An
+    outstanding human review cannot erase a capped held task's marker and repeat its comment."""
     launched = _launches(monkeypatch, home)
     _conflict(fix_land, home, fake_gh, "demo-t01", land_fixes=2)      # already at max_fixes
     _ci_failed(fix_land, home, fake_gh, "demo-t02", land_fixes=1)      # one fix left
     _held(fix_land, home, fake_gh, "demo-t03", land_fixes=0)           # two fixes left
     _ci_failed(fix_land, home, fake_gh, "demo-t04", pid=os.getpid())   # running: never fixed
+    reviewed_head, reviewed_url = _held(fix_land, home, fake_gh, "demo-t05", land_fixes=2)
+    state = _github(fake_gh)                       # capped, lander-held, and human-reviewed
+    state["prs"]["factory/demo-t05"]["reviews"] = [
+        {"id": 1, "state": "CHANGES_REQUESTED", "commit_id": reviewed_head,
+         "user": {"login": "you"}, "body": "A human also requested a change."}]
+    fake_gh.write_text(json.dumps(state))
+
+    real_comment = land.comment                   # a transient failure must not set the marker
+    failed = []
+
+    def fail_first_reviewed_comment(root, url, body):
+        if url == reviewed_url and not failed:
+            failed.append(1)
+            return False
+        return real_comment(root, url, body)
+
+    monkeypatch.setattr(land, "comment", fail_first_reviewed_comment)
 
     # the config land accepts: max_fixes, fix_max_cost and fix_parallel, with their defaults
     cfg = C.parse({"trunk": "main", "land": {"release": "release"}})
@@ -280,21 +298,29 @@ def test_land_stops_fixing_at_max_fixes(fix_land, home, fake_gh, monkeypatch, ca
     capsys.readouterr()
     assert main(["land", "--dry-run"]) == 0
     text = "".join(capsys.readouterr())
-    assert "demo-t01 waits for a human: fixed 2 times by factory land" in text
-    assert "demo-t02 would fix: failing CI (factory / fmt" in text
+    dry_run = {line.split()[0]: line for line in text.splitlines() if line.startswith("demo-")}
+    assert "waits for a human: fixed 2 times by factory land" in dry_run["demo-t01"]
+    assert "would fix: failing CI (factory / fmt" in dry_run["demo-t02"]
     assert open_db(home).task("demo-t01")["note"] == note01      # a dry run changes nothing
     assert main(["land", "--no-sandbox"]) == 0                   # pass 1: t02 and t03 get fixes
     assert [tid for tid, _ in launched] == ["demo-t02", "demo-t03"]
     assert open_db(home).task("demo-t01")["note"] == \
         "fixed 2 times by factory land: fix it by hand or factory run demo-t01"
+    assert failed == [1]                                       # t05's first comment failed
+    assert open_db(home).task("demo-t05")["note"] != land.fix_cap_note(open_db(home).task("demo-t05"))
+    assert not _github(fake_gh)["prs"]["factory/demo-t05"].get("issue_comments")
     assert main(["land", "--no-sandbox"]) == 0                   # pass 2: t03's second fix
     assert [tid for tid, _ in launched] == ["demo-t02", "demo-t03", "demo-t03"]
+    row05 = open_db(home).task("demo-t05")                     # the failed comment was retried
+    assert row05["note"] == land.fix_cap_note(row05)
+    assert len(_github(fake_gh)["prs"]["factory/demo-t05"]["issue_comments"]) == 1
     assert main(["land", "--no-sandbox"]) == 0                   # pass 3: nothing left to fix
     assert [tid for tid, _ in launched] == ["demo-t02", "demo-t03", "demo-t03"]
 
     rows = _rows(home)
-    assert [rows[tid]["land_fixes"] for tid in IDS] == [2, 2, 2, 0, 0]
-    for tid in ("demo-t01", "demo-t02", "demo-t03"):         # one comment per maxed-out task
+    assert [rows[tid]["land_fixes"] for tid in IDS] == [2, 2, 2, 0, 2]
+    for tid in ("demo-t01", "demo-t02", "demo-t03", "demo-t05"):  # one comment per maxed-out task
+        assert rows[tid]["note"] == land.fix_cap_note(rows[tid])
         comments = _github(fake_gh)["prs"][f"factory/{tid}"].get("issue_comments", [])
         assert len(comments) == 1, (tid, comments)
         assert "fixed" in comments[0]["body"] and "factory run" in comments[0]["body"]
