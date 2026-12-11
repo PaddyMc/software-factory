@@ -24,14 +24,16 @@ it; still open, it will; merged (or closed) first, nothing will, and the task is
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import tempfile
 from pathlib import Path
 
+from . import prbody
 from .db import DB
-from .pipeline import branch_name, git
+from .pipeline import PipelineError, branch_name, git
 
 PR_NUMBER = re.compile(r"/(\d+)/?$")
 
@@ -50,6 +52,14 @@ def edit_pr(root: Path, pr_url: str, **fields: str) -> bool:
 def retarget(root: Path, pr_url: str, base: str) -> bool:
     """Point a PR at another base branch."""
     return edit_pr(root, pr_url, base=base)
+
+
+def mark_candidate(root: Path, pr_url: str, task_id: str, sha: str) -> bool:
+    """Name a restacked head in the PR body so another board can recognise the factory's push."""
+    view = subprocess.run(["gh", "pr", "view", pr_url, "--json", "body"], cwd=root,
+                          check=True, capture_output=True, text=True)
+    body = prbody.with_candidate(json.loads(view.stdout).get("body"), sha, f"factory show {task_id}")
+    return edit_pr(root, pr_url, body=body)
 
 
 def landing(prs: list[dict], pr: dict, _hops: int = 0) -> str:
@@ -93,6 +103,10 @@ def comment(root: Path, pr_url: str, body: str) -> bool:
     return bool(m) and _gh_api(root, f"repos/{{owner}}/{{repo}}/issues/{m.group(1)}/comments", "-f", f"body={body}")
 
 
+class PushRejected(RuntimeError):
+    """The leased restack push lost to a head somebody else pushed."""
+
+
 def rebase(root: Path, home: Path, task_id: str, candidate: str, old_base: str, onto: str,
            remote: str = "origin") -> str | None:
     """Replay the task's own commits (old_base..candidate) onto `onto` and force-push them to its branch.
@@ -109,7 +123,14 @@ def rebase(root: Path, home: Path, task_id: str, candidate: str, old_base: str, 
             return None
         new = git(wt, "rev-parse", "HEAD")
         branch = branch_name(task_id)
-        git(wt, "push", "-q", f"--force-with-lease=refs/heads/{branch}:{candidate}", remote, f"HEAD:refs/heads/{branch}")
+        try:
+            git(wt, "push", "-q", f"--force-with-lease=refs/heads/{branch}:{candidate}", remote,
+                f"HEAD:refs/heads/{branch}")
+        except PipelineError as e:
+            message = str(e)
+            if "[rejected]" in message and any(text in message for text in ("stale info", "non-fast-forward", "fetch first")):
+                raise PushRejected from e
+            raise
         return new
     finally:
         git(root, "worktree", "remove", "--force", str(wt), check=False)
@@ -130,7 +151,10 @@ def restack(db: DB, root: Path, home: Path, task_id: str, remote: str = "origin"
         trunk = row["trunk"] or "main"
         git(root, "fetch", "-q", remote, trunk)
         onto = git(root, "rev-parse", f"{remote}/{trunk}")
-        new = rebase(root, home, task_id, old, row["base_sha"], onto, remote)
+        try:
+            new = rebase(root, home, task_id, old, row["base_sha"], onto, remote)
+        except PushRejected:
+            return f"{task_id}: its PR moved; the next refresh takes up its head"
         retarget(root, row["pr_url"], trunk)
         if new is None:
             db.update(task_id, status="conflict", base_ref=trunk, stacked_on=None,
@@ -140,6 +164,7 @@ def restack(db: DB, root: Path, home: Path, task_id: str, remote: str = "origin"
                                          f"commits conflict with it, so the diff also shows their changes until "
                                          f"the factory resolves the conflicts.")
             return f"{task_id}: retargeted to {trunk}; conflicts (`factory run {task_id}` resolves them)"
+        mark_candidate(root, row["pr_url"], task_id, new)
         db.update(task_id, base_ref=trunk, base_sha=onto, candidate_sha=new, stacked_on=None, **rerun)
         comment(root, row["pr_url"], f"{', '.join(deps)} merged: rebased onto `{trunk}` ({onto[:12]}) and "
                                      f"retargeted. Candidate {old[:12]} → {new[:12]}; the gates ran on {old[:12]}.")
@@ -149,11 +174,15 @@ def restack(db: DB, root: Path, home: Path, task_id: str, remote: str = "origin"
         dep = db.task(deps[0])
         if dep["candidate_sha"] == row["base_sha"]:
             return None
-        new = rebase(root, home, task_id, old, row["base_sha"], dep["candidate_sha"], remote)
+        try:
+            new = rebase(root, home, task_id, old, row["base_sha"], dep["candidate_sha"], remote)
+        except PushRejected:
+            return f"{task_id}: its PR moved; the next refresh takes up its head"
         if new is None:
             db.update(task_id, status="conflict",
                       note=f"{deps[0]} moved and this PR's commits conflict with it: `factory run {task_id}` resolves it")
             return f"{task_id}: conflicts with {deps[0]} (`factory run {task_id}` resolves them)"
+        mark_candidate(root, row["pr_url"], task_id, new)
         db.update(task_id, base_sha=dep["candidate_sha"], candidate_sha=new, **rerun)
         comment(root, row["pr_url"], f"{deps[0]} moved: rebased onto it. Candidate {old[:12]} → {new[:12]}; "
                                      f"the gates ran on {old[:12]}.")

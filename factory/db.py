@@ -8,6 +8,7 @@ runs:  one row per role invocation (plan/test/build/select/review/verify/pr/merg
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -31,6 +32,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     base_sha      TEXT,
     candidate_sha TEXT,
     pr_url        TEXT,
+    claim         TEXT,
+    claim_failed_at TEXT,
     attempts      INTEGER NOT NULL DEFAULT 0,
     note          TEXT,
     progress      TEXT,
@@ -58,7 +61,7 @@ MIGRATIONS = {
     "tasks": [("progress", "TEXT"), ("pid", "INTEGER"), ("started_at", "TEXT"), ("heartbeat_at", "TEXT"),
               ("activity", "TEXT"), ("cost_usd", "REAL"), ("trunk", "TEXT"), ("stacked_on", "TEXT"),
               ("reviews_addressed", "INTEGER"), ("land_hold", "INTEGER"),
-              ("land_holds", "INTEGER NOT NULL DEFAULT 0")],
+              ("land_holds", "INTEGER NOT NULL DEFAULT 0"), ("claim", "TEXT"), ("claim_failed_at", "TEXT")],
     "runs": [("steps", "INTEGER NOT NULL DEFAULT 0"), ("tokens_in", "INTEGER NOT NULL DEFAULT 0"),
              ("tokens_out", "INTEGER NOT NULL DEFAULT 0"), ("cost_usd", "REAL"),
              ("refused", "INTEGER NOT NULL DEFAULT 0"), ("transcript", "TEXT"),
@@ -217,7 +220,33 @@ class DB:
         return added, updated, orphaned
 
     def readiness(self, task_id: str) -> str:
-        """For a queued/failed task: 'ready', 'ready, stacks on <open PRs>', or what it waits for."""
+        """A claim's holder, or 'ready', 'ready, stacks on <open PRs>', or what a task waits for."""
+        row = self.task(task_id)
+        if row is not None and row["claim"]:
+            try:
+                block = json.loads(row["claim"])
+            except json.JSONDecodeError:
+                block = {}
+
+            def clock(value) -> tuple[str, dt.datetime | None]:
+                text = str(value or "")
+                try:
+                    when = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+                    when = when.replace(tzinfo=dt.timezone.utc) if when.tzinfo is None \
+                        else when.astimezone(dt.timezone.utc)
+                    return f"{when:%H:%M}", when
+                except ValueError:
+                    return text[11:16], None
+
+            host = block.get("host") or "another board"
+            since, _ = clock(block.get("since"))
+            heartbeat, heard = clock(block.get("heartbeat") or block.get("since"))
+            from .claims import TTL             # claims imports DB; resolve the cycle only when needed
+            silent = heard is not None and (dt.datetime.now(dt.timezone.utc) - heard).total_seconds() > TTL
+            if silent:
+                return f"claim on {host} silent since {heartbeat} UTC; a run takes it over"
+            url = block.get("url") or row["pr_url"]
+            return f"claimed on {host} since {since} UTC" + (f": {url}" if url else "")
         open_, unmet = self.deps(self.contract(task_id))
         if unmet:
             return "waits for " + ", ".join(unmet)

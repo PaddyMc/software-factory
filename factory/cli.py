@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import signal
@@ -15,6 +16,7 @@ from pathlib import Path
 from . import config as C
 from . import claims, contracts, factory_home, github, land, promote, repo_root, version
 from . import gates as G
+from . import prbody
 from . import sandbox as S
 from . import observe
 from .db import ACTIVE, ROLES, open_db, pid_alive
@@ -469,7 +471,7 @@ def _pr_state(url: str) -> dict:
     GitHub computes `mergeable` lazily: UNKNOWN now is usually known by the next refresh."""
     # The head comes from `commits`: older gh (2.4, Ubuntu's) has no `headRefOid` field and rejects the call.
     p = subprocess.run(["gh", "pr", "view", url, "--json",
-                        "state,mergeable,commits,statusCheckRollup,baseRefName,files,title,body"],
+                        "state,mergeable,commits,statusCheckRollup,baseRefName,files,title,body,isDraft"],
                        capture_output=True, text=True)
     try:
         pr = json.loads(p.stdout) if p.returncode == 0 else {}
@@ -481,10 +483,11 @@ def _pr_state(url: str) -> dict:
 
 
 def _factory_pr_list(root: Path) -> list[dict] | None:
-    """Every factory PR on GitHub, closed ones too: {"headRefName", "url", "state", "baseRefName", "mergedAt"}.
+    """Every factory PR on GitHub, closed ones too, including the claim and candidate markers in its body.
     None when gh fails."""
     p = subprocess.run(["gh", "pr", "list", "--state", "all", "--limit", "1000", "--json",
-                        "headRefName,url,state,baseRefName,mergedAt"], cwd=root, capture_output=True, text=True)
+                        "headRefName,url,state,baseRefName,mergedAt,isDraft,body"],
+                       cwd=root, capture_output=True, text=True)
     try:
         prs = json.loads(p.stdout) if p.returncode == 0 else None
     except json.JSONDecodeError:
@@ -504,20 +507,84 @@ def _factory_prs(prs: list[dict] | None) -> dict[str, dict]:
     return found
 
 
-def _adopt(db, root: Path, remote: str = "origin") -> None:
+def _save_claim(db, row, pr: dict, home: Path) -> bool:
+    """Record another board's block (and its URL); never record this board's own claim."""
+    block = claims.parse(pr.get("body"))
+    claim = None
+    if block is not None and block.get("board") != claims.board_id(home):
+        # A queued task keeps its old pr_url, so readiness takes the claimed PR's URL from here.
+        claim = json.dumps({**block, "url": pr.get("url")}, separators=(",", ":"))
+    fields = {"claim": claim}
+    if claim and row["status"] in ("conflict", "ci_failed", "changes_requested"):
+        fields.update(status="pr_open", note=None)
+    if claim != row["claim"] or "status" in fields:
+        db.update(row["id"], **fields)
+    return claim is not None
+
+
+def _record_failed_claim(db, row, pr: dict) -> None:
+    """Keep the latest timestamp from a failed-claim block at the start of a closed PR body."""
+    if pr.get("state") != "CLOSED":
+        return
+    at = claims.failed_at(pr.get("body"))
+    if not at:
+        return
+    try:
+        current = dt.datetime.fromisoformat(at.replace("Z", "+00:00"))
+        current = current.replace(tzinfo=dt.timezone.utc) if current.tzinfo is None else current
+        previous_at = row["claim_failed_at"]
+        if previous_at:
+            previous = dt.datetime.fromisoformat(previous_at.replace("Z", "+00:00"))
+            previous = previous.replace(tzinfo=dt.timezone.utc) if previous.tzinfo is None else previous
+            if current.astimezone(dt.timezone.utc) <= previous.astimezone(dt.timezone.utc):
+                return
+    except ValueError:
+        return
+    if at != row["claim_failed_at"]:
+        db.update(row["id"], claim_failed_at=at)
+
+
+def _take_marked_candidate(db, row, pr: dict, root: Path, remote: str = "origin"):
+    """Take up a different head only when the PR body's final marker names that exact head."""
+    from .pipeline import PipelineError, branch_name, git
+    head = pr.get("headRefOid")
+    if not head or head == row["candidate_sha"] or prbody.candidate_sha(pr.get("body")) != head:
+        return row
+    base = pr.get("baseRefName") or row["base_ref"] or row["trunk"] or "main"
+    try:
+        git(root, "fetch", "-q", remote, branch_name(row["id"]), base)
+        base_sha = git(root, "merge-base", head, f"{remote}/{base}")
+    except PipelineError as e:
+        print(f"{row['id']}: can't take up its marked head {head[:12]}: {e}", file=sys.stderr)
+        return row
+    db.update(row["id"], candidate_sha=head, base_sha=base_sha)
+    return db.task(row["id"])
+
+
+def _adopt(db, root: Path, home: Path, remote: str = "origin") -> None:
     """Take up factory PRs this board didn't open: another maintainer's runs, or this board's before a reset.
     A queued or failed task with an open or merged PR on factory/<task> becomes pr_open or merged, so everyone
     working from the same GitHub repo sees the same board. Holds (abandoned) and running tasks are left alone."""
     from . import reviews
     from .pipeline import PipelineError, branch_name, git
     from .stack import landing
-    waiting = [r for r in db.tasks() if r["status"] in ("queued", "failed") and not r["pr_url"]]
-    listed = _factory_pr_list(root) if waiting else None
+    rows = db.tasks()
+    waiting = [r for r in rows if r["status"] in ("queued", "failed") and not r["pr_url"]]
+    listed = _factory_pr_list(root) if rows else None
+    by_id = {row["id"]: row for row in rows}
+    for pr in listed or []:
+        if pr["state"] == "CLOSED" and (row := by_id.get(pr["headRefName"].removeprefix("factory/"))):
+            _record_failed_claim(db, row, pr)
     prs = _factory_prs(listed)
     for row in waiting:
         pr = prs.get(row["id"])
         if pr is None:
+            if row["claim"]:
+                db.update(row["id"], claim=None)
             continue
+        if pr["state"] == "OPEN" and pr.get("isDraft"):
+            _save_claim(db, row, pr, home)
+            continue             # drafts become candidates here only once their PR is ready
         branch = branch_name(row["id"])
         if pr["state"] == "MERGED":
             # Another board's merge is history this board can't judge: a PR merged into a factory branch
@@ -526,10 +593,12 @@ def _adopt(db, root: Path, remote: str = "origin") -> None:
             then = "has yet to merge" if where == "waiting" else "had merged or closed first"
             note = None if where == "trunk" else \
                 f"{pr['url']} merged into {pr['baseRefName']}, which {then}: check its changes reached the trunk"
-            db.update(row["id"], status="merged", branch=branch, pr_url=pr["url"], note=note, progress=None)
+            db.update(row["id"], status="merged", branch=branch, pr_url=pr["url"], note=note, progress=None, claim=None)
             print(f"{row['id']}: merged in {pr['url']} (taken up from GitHub)" + (f"; but {note}" if note else ""),
                   file=sys.stderr)
             continue
+        if row["claim"]:
+            db.update(row["id"], claim=None)
         base = pr["baseRefName"]
         try:            # the task's own changes are those after where its branch left its base
             git(root, "fetch", "-q", remote, branch, base)
@@ -548,7 +617,7 @@ def _adopt(db, root: Path, remote: str = "origin") -> None:
             addressed["reviews_addressed"] = max((r.get("id") or 0 for r in snap.reviews), default=0)
         db.update(row["id"], status="pr_open", branch=branch, pr_url=pr["url"], base_ref=base, base_sha=base_sha,
                   candidate_sha=candidate, trunk=None if trunk.startswith("factory/") else trunk, stacked_on=dep,
-                  note="PR opened outside this board; taken up from GitHub", progress=None, **addressed)
+                  note="PR opened outside this board; taken up from GitHub", progress=None, claim=None, **addressed)
         print(f"{row['id']}: PR open at {pr['url']}" + (f", stacked on {dep}" if dep else "")
               + " (taken up from GitHub)", file=sys.stderr)
 
@@ -596,7 +665,8 @@ def _merged(db, row, prs: list[dict] | None) -> None:
 def _refresh(db) -> None:
     from . import ci
     from . import reviews
-    _adopt(db, repo_root())
+    home = factory_home()
+    _adopt(db, repo_root(), home)
     prs: list[dict] | None = None
     listed = False
     for row in db.tasks():
@@ -605,6 +675,14 @@ def _refresh(db) -> None:
                       note=f"process {row['pid']} exited mid-run (killed or crashed); `factory clean` then rerun")
         if row["status"] in ("pr_open", "conflict", "ci_failed", "changes_requested") and row["pr_url"]:
             pr = _pr_state(row["pr_url"])
+            if pr.get("state") == "OPEN":
+                row = _take_marked_candidate(db, row, pr, repo_root())
+                if _save_claim(db, row, pr, home):
+                    continue                 # no checks, reviews or restack while another board holds it
+            elif pr.get("state") == "CLOSED":
+                _record_failed_claim(db, row, pr)
+            if pr.get("state") in ("MERGED", "CLOSED") and row["claim"]:
+                db.update(row["id"], claim=None)
             is_open = row["status"] in ("pr_open", "ci_failed", "changes_requested")
             status_now = row["status"]
             if pr.get("state") == "MERGED":
@@ -670,8 +748,8 @@ def _refresh(db) -> None:
                         print(f"{row['id']}: CI no longer fails", file=sys.stderr)
     from .stack import restack
     for row in db.tasks():          # by id, so a plan's stack moves bottom-up
-        if row["status"] in ("pr_open", "ci_failed", "changes_requested") and row["stacked_on"]:
-            msg = restack(db, repo_root(), factory_home(), row["id"])
+        if row["status"] in ("pr_open", "ci_failed", "changes_requested") and row["stacked_on"] and not row["claim"]:
+            msg = restack(db, repo_root(), home, row["id"])
             if msg:
                 print(msg, file=sys.stderr)
 
