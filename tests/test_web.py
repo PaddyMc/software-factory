@@ -1488,7 +1488,8 @@ def test_run_form_lists_what_will_run_and_previews_the_command(home, repo, monke
             '<input id="attempts" name="max_attempts" inputmode="numeric" value="3">',
             '<span class="hint">How often review or the gates may send it back.</span>',
             '<label for="flow">Agent flow</label>',
-            '<select id="flow" name="flow"><option selected>default</option><option>strict</option></select>',
+            '<select id="flow" name="flow"><option selected>default</option><option>fix</option>'
+            '<option>strict</option></select>',
             '<span class="hint">From .factory/config.yaml.</span>'):
         assert field in body
     assert ('<div class="cmd" data-preview><code>factory run form --max-cost 5.00 --parallel 3 '
@@ -2419,3 +2420,49 @@ def test_task_page_links_spec_refs_into_plan_pages(home, repo):
     assert '<li class="mono">docs/spec/greeting.md#hello</li>' in reads
     assert '<li class="mono">docs/plans/webui.md#task-page</li>' in reads
     assert reads.count("<li") == 4 and reads.count("<a ") == 2
+
+
+# ------------------------------------------- the worker's line (devbox-t05)
+
+def _spent(db, task_id, amount):
+    """One run of task_id that started now (today, UTC) and cost `amount`."""
+    run = db.start_run(task_id, "build", 1, model="m")
+    db.conn.execute("UPDATE runs SET cost_usd=? WHERE id=?", (amount, run))
+    db.conn.commit()
+
+
+def _worker_file(home, pid, *, state="waiting", detail="3 PRs wait for a merge: #87, #89, #93",
+                 started="2026-12-01T09:05:44+00:00", updated="2026-12-01T10:10:02+00:00",
+                 budget=20.0):
+    """$FACTORY_HOME/worker.json, as `factory start` writes it (factory/worker.py)."""
+    (home / "worker.json").write_text(json.dumps({
+        "pid": pid, "started_at": started, "budget": budget, "plans": [],
+        "state": state, "detail": detail, "updated_at": updated}) + "\n")
+
+
+def test_the_board_shows_the_worker(home, repo):
+    db = _board(home, [_contract("work-t01")])
+    _spent(db, "work-t01", 1.25)
+    _worker_file(home, os.getpid(),
+                 detail="3 PRs wait for a merge: #87, #89, #93 <script>alert(1)</script>",
+                 budget=5.0)
+    line = observe.worker_line(db, home)
+    assert line == (f"worker: pid {os.getpid()} since 09:05 UTC · waiting"
+                    " · $1.25 of $5.00 today · 3 PRs wait for a merge: #87, #89, #93"
+                    " <script>alert(1)</script>")
+    db.close()
+
+    app = App(home, repo)
+    status, _, body = _get(app)
+    assert status == 200
+    element = re.search(r'<(\w+)[^>]*\bclass="[^"]*\bworker\b[^"]*"[^>]*>(.*?)</\1>', body, re.S)
+    assert element, "the board has an element with class worker"
+    assert html.escape(line, quote=True) in element.group(2)     # the line, escaped
+    assert "<script>alert(1)</script>" not in body
+    assert body.index(element.group(0)) < body.index('<h2 id="h-plans">')   # above the plans
+
+    # with no worker there is no such element
+    (home / "worker.json").unlink()
+    _, _, body = _get(app)
+    assert not re.search(r'class="[^"]*\bworker\b[^"]*"', body)
+    assert "worker: pid" not in body

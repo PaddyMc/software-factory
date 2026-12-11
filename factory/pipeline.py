@@ -29,7 +29,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from . import agents, flows, globs
+from . import agents, flows, globs, tools
 from . import gates as G
 from . import github
 from . import prbody
@@ -266,6 +266,31 @@ TEST_TRIES = 2
 # A test try that wrote nothing when every test command already passed before the change: a documentation
 # or spec task whose commands name existing tests. The step passes and the build starts without a lock.
 NO_TESTS_NEEDED = "no tests needed"
+FIXTURE_CHECK = "FIXTURE_CHECK:"
+_NO_FIXTURE = re.compile(r"none\b", re.I)      # `FIXTURE_CHECK: none`, alone or with a note after it
+_BLOCKED = re.compile(r"^RESULT: BLOCKED\b(.*)\Z", re.M)     # a tester's last line: setup is unresolved
+
+
+def fixture_checks(report: str, denied: tuple[str, ...] = ()) -> tuple[list[str], str]:
+    """The commands a tester's report declares on its FIXTURE_CHECK lines, and why the factory can't replay
+    them as reported ("" when it can). A `none` line declares no command, even with a note after it or beside
+    commands for other tests. Every other line is run with bash exactly as written, so it must be one complete
+    line of shell that the run tool allows: no note after the command, and no heredoc."""
+    lines = [line.removeprefix(FIXTURE_CHECK).strip() for line in report.splitlines()
+             if line.startswith(FIXTURE_CHECK)]
+    if not lines:
+        return [], ("Missing FIXTURE_CHECK. Report the passing fixture setup command, or "
+                    "FIXTURE_CHECK: none if the tests create or transform no fixtures.")
+    commands = list(dict.fromkeys(line for line in lines if not _NO_FIXTURE.match(line)))
+    for command in commands:
+        problem = tools.one_line_shell_problem(command)
+        if problem:
+            return commands, ("The fixture check is not one line of shell the factory can replay "
+                              f"({problem}): {command}")
+        pattern = tools.denied_pattern(command, denied)
+        if pattern is not None:
+            return commands, f"The fixture check runs a command the run tool refuses ({pattern!r}): {command}"
+    return commands, ""
 
 
 def _diff(root: Path, a: str, b: str, paths: tuple[str, ...]) -> str:
@@ -421,10 +446,25 @@ class Pipeline:
 
     def _test_try(self, ctx: Ctx):
         """Run the tester once, then prove at least one acceptance command is red at its commit."""
-        out = self.roles.step(self.test_step, ctx)
+        out = self.roles.step(self.test_step, ctx, check=self._report_problem)
+        empty = ((), (), ())
+        if out.stopped and not out.wrapped_up:     # a cut-off tester's finished report goes on to the checks
+            reason = f"The tester stopped at its {out.stopped} before finishing its acceptance checks."
+            return out, "unfinished", reason, None, *empty
+        blocked = _BLOCKED.search(out.text.rstrip())
+        if blocked:
+            reason = "The tester reported an unresolved acceptance check. " + blocked.group(1).strip()
+            return out, "unfinished", reason.rstrip(), None, *empty
         git(self.wt, "add", "-A")
         paths = git(self.wt, "diff", "--cached", "--name-only", self.base_sha).splitlines()
-        empty = ((), (), ())
+        logs = self._session_log_paths(paths)
+        if logs:
+            # The builder writes the session log, so a tester's entry is dropped and the try goes on without it.
+            git(self.wt, "restore", f"--source={self.base_sha}", "--staged", "--worktree", "--",
+                *(f":(literal){p}" for p in logs))
+            self._event(self.test_step.name, f"dropped the tester's session log changes ({', '.join(logs)}): "
+                                             "the builder writes the session log")
+            paths = [p for p in paths if p not in logs]
         if not paths:
             if self.passing_before:
                 return out, NO_TESTS_NEEDED, "", None, *empty
@@ -436,6 +476,9 @@ class Pipeline:
             return out, "out-of-scope", reason, None, *empty
         git(self.wt, "commit", "-q", "-m", f"factory({self.task.id}): acceptance tests")
         sha = git(self.wt, "rev-parse", "HEAD")
+        problem = self._fixture_check_failure(out, sha)
+        if problem:
+            return out, "fixture-check-failed", problem, None, *empty
         red, passing = [], []
         for command in self._acceptance_commands(sha):
             result = self.sandbox.run(command)
@@ -450,8 +493,64 @@ class Pipeline:
             return out, "not-red", "the tests pass before the change", None, *empty
         return out, "committed", "", sha, tuple(paths), tuple(red), tuple(passing)
 
-    def _restore_test_base(self) -> None:
-        git(self.wt, "reset", "-q", "--hard", self.base_sha)
+    def _session_log_paths(self, paths: list[str]) -> list[str]:
+        """The changed paths under the configured session log directory that test_paths don't allow."""
+        log_dir = (self.opts.config.session_log or "").strip("/")
+        if not log_dir:
+            return []
+        return [p for p in paths if p.startswith(log_dir + "/")
+                and not globs.matches_any(p, self.opts.config.test_paths)]
+
+    def _report_problem(self, report: str) -> str:
+        """What a finished tester report must fix before its fixture checks can be replayed, or "". A blocked
+        report goes to the retry as it is."""
+        if _BLOCKED.search(report.rstrip()):
+            return ""
+        return fixture_checks(report, self.opts.config.denied_commands)[1]
+
+    def _fixture_check_failure(self, out: agents.Output, sha: str) -> str:
+        """Check the tester's declared fixture controls independently of the expected red tests."""
+        commands, problem = fixture_checks(out.text, self.opts.config.denied_commands)
+        if problem:
+            return problem
+        for command in commands:
+            # The replay is the proof, so a check the tester ran in another form (two checks in one pytest
+            # call, a `cd` before it, over several lines) still counts. It runs only what the run tool allows.
+            result = self.sandbox.run(command)
+            changed = git(self.wt, "diff", "--name-only", sha)
+            self._restore_test_tree(sha)
+            if changed:
+                return f"The fixture check changed committed files: {changed}. Use a temporary fixture: {command}"
+            if verification.classify(command, result.code, result.output) != verification.PASS:
+                return f"The fixture check must pass on the final tests: {command}\n{result.output[-1000:]}"
+        return ""
+
+    def _cut_off_tests(self) -> dict[str, bytes | None]:
+        """A try's changed files under test_paths, against the base: each one's bytes, or None when the try
+        deleted it. Directories, such as a nested scratch repository, and symlinks are left behind."""
+        git(self.wt, "add", "-A")
+        kept: dict[str, bytes | None] = {}
+        names = git(self.wt, "diff", "--cached", "--name-only", "--no-renames", "-z", self.base_sha)
+        for path in filter(None, names.split("\0")):
+            if not globs.matches_any(path, self.opts.config.test_paths):
+                continue
+            file = self.wt / path
+            if file.is_symlink() or file.is_dir():
+                continue
+            kept[path] = file.read_bytes() if file.is_file() else None
+        return kept
+
+    def _put_back(self, kept: dict[str, bytes | None]) -> None:
+        for path, data in kept.items():
+            file = self.wt / path
+            if data is None:
+                file.unlink(missing_ok=True)
+            else:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+
+    def _restore_test_tree(self, sha: str) -> None:
+        git(self.wt, "reset", "-q", "--hard", sha)
         # Git requires a second -f to remove untracked repositories created by test fixtures.
         git(self.wt, "clean", "-q", "-ffd")
 
@@ -462,7 +561,7 @@ class Pipeline:
         commands = self._acceptance_commands(self.base_sha)
         passing = all(verification.classify(c, (r := self.sandbox.run(c)).code, r.output) == verification.PASS
                       for c in commands)
-        self._restore_test_base()
+        self._restore_test_tree(self.base_sha)
         return tuple(commands) if commands and passing else ()
 
     def test(self, s: State) -> State:
@@ -492,7 +591,10 @@ class Pipeline:
                 elif outcome == NO_TESTS_NEEDED:
                     report += ("\n\n# Red check\n\nNo tests written: these commands already pass before the change, "
                                "so the build starts without locked tests.\n" + bullets(self.passing_before))
-                result.update(outcome=outcome, reason=reason, sha=sha, files=files, red=red, report=report)
+                elif reason:
+                    report += f"\n\n{reason}"
+                result.update(outcome=outcome, reason=reason, sha=sha, files=files, red=red, report=report,
+                              cut_off=bool(out.stopped))
                 return out, outcome, report, sha
 
             self.role("test", "building", number, run, step=step.name)
@@ -503,7 +605,18 @@ class Pipeline:
             if result["outcome"] == NO_TESTS_NEEDED:
                 return {"test_step": step.name, "test_report": result["report"], "feedback": ""}
             feedback = result["reason"]
-            self._restore_test_base()
+            # A try cut off by its limit leaves its tests to the next try, which would otherwise spend most
+            # of its budget rereading what the first one read before writing anything.
+            kept = self._cut_off_tests() if result["cut_off"] and number < TEST_TRIES else {}
+            self._restore_test_tree(self.base_sha)
+            if kept:
+                self._put_back(kept)
+                feedback += ("\n\nThe previous try ran out of model calls. Its test files are in the worktree, "
+                             "uncommitted: " + ", ".join(f"`{p}`" for p in sorted(kept)) + ". Continue from "
+                             "them instead of starting again: check them against the contract, finish them, run "
+                             "the test commands and your fixture check, and write your report.")
+                self._event(step.name, f"try {number} ran out of model calls: its test files carry into the "
+                                       f"next try ({', '.join(sorted(kept))})")
         return {"feedback": feedback, "test_failed": True}
 
     def _commit(self, out, message: str, wt: Path | None = None):

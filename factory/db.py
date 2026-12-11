@@ -226,6 +226,15 @@ class DB:
     def runs(self, task_id: str) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM runs WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
 
+    def spent_today(self) -> float:
+        """USD spent by every run on this board since 00:00 UTC today; unpriced runs count as zero."""
+        midnight = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0) AS spent FROM runs WHERE started_at >= ?",
+            (midnight.isoformat(timespec="seconds"),),
+        ).fetchone()
+        return float(row["spent"])
+
     def last_report(self, task_id: str, role: str, outcome: str) -> str:
         """The newest report of `role` that ended with `outcome`, e.g. the plan a PR was built from."""
         row = self.conn.execute("SELECT report FROM runs WHERE task_id=? AND role=? AND outcome=? ORDER BY id DESC",

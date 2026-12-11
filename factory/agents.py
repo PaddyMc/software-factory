@@ -26,7 +26,7 @@ from .config import Config
 from .contracts import Task
 from .flows import Flow, Step
 from .log import NullLog, clip
-from .tools import DENIED_COMMANDS, READ_CAP, PathGuard, ToolLog, diff_tool, read_tools, run_tool, write_tools
+from .tools import READ_CAP, PathGuard, ToolLog, denied_pattern, diff_tool, read_tools, run_tool, write_tools
 
 OVERRIDE_DIR = ".factory/agents"                 # per-repository prompt overrides, in the main checkout
 ROLE_FILES = {"plan": "planner", "test": "tester", "build": "builder", "review": "reviewer", "verify": "verifier",
@@ -78,10 +78,12 @@ class Output:
     stopped: str | None = None               # why the loop ended early, e.g. "step limit"
     wants_tools: bool = False                # last model call asked for tools (so it was not finished)
     reasked: bool = False                    # review only: no VERDICT line, so the reviewer was asked once more
+    wrapped_up: bool = False                 # test only: cut off after writing tests, then finished its report
 
 
 class Roles(Protocol):
-    def step(self, step: Step, ctx: Ctx, tag: str | None = None, message: str | None = None) -> Output: ...
+    def step(self, step: Step, ctx: Ctx, tag: str | None = None, message: str | None = None,
+             check: Callable[[str], str] | None = None) -> Output: ...
     def plan(self, ctx: Ctx) -> Output: ...
     def build(self, ctx: Ctx) -> Output: ...
     def resolve(self, ctx: Ctx, step: Step = Step("build", "build")) -> Output: ...
@@ -119,9 +121,12 @@ def prompt_source(root: Path, role: str):
 
 
 def step_prompt_source(root: Path, step: Step):
-    """A custom step's own prompt (.factory/agents/<name>.md) when it exists, else its kind's prompt."""
+    """A step's own repository or shipped prompt when it has one, else its kind's prompt."""
     if step.name != step.kind:
         own = root / OVERRIDE_DIR / f"{step.name}.md"
+        if own.is_file():
+            return own
+        own = resources.files("factory") / "prompts" / f"{step.name}.md"
         if own.is_file():
             return own
     return prompt_source(root, step.kind)
@@ -181,10 +186,14 @@ def _repo_guidance(worktree: Path, files: tuple[str, ...]) -> str:
     return ""
 
 
-def project_rules(cfg: Config) -> str:
-    """What the gates will check beyond the contract, generated from .factory/config.yaml."""
+def project_rules(cfg: Config, tester: bool = False) -> str:
+    """What the gates will check beyond the contract, generated from .factory/config.yaml. The tester's
+    version leaves the session log to the builder: it may write only under test_paths."""
     rules = []
-    if cfg.session_log:
+    if cfg.session_log and tester:
+        rules.append(f"The builder writes this task's session log entry under `{cfg.session_log.rstrip('/')}/`, "
+                     "even when an acceptance criterion names it. Don't write one: the factory discards it.")
+    elif cfg.session_log:
         rules.append(f"Add a session log entry as a NEW file `{cfg.session_log.rstrip('/')}/<today>-<task id>.md` "
                      "(what changed, files, commands run). Don't edit other log files: one file per task keeps "
                      "parallel tasks from conflicting. The session_log gate fails without it.")
@@ -232,10 +241,9 @@ def has_scope_finding(text: str) -> bool:
 
 def run_repros(commands: list[str], sandbox, denied: tuple[str, ...] = ()) -> list[tuple[str, str, str]]:
     """Run each REPRO independently, returning (command, result, output tail) for the Proof section."""
-    patterns = DENIED_COMMANDS + tuple(denied)
     results = []
     for command in commands[:PROVE_MAX]:
-        pattern = next((pat for pat in patterns if re.search(pat, command)), None)
+        pattern = denied_pattern(command, tuple(denied))
         if pattern is not None:
             results.append((command, "denied", f"command matches denied pattern {pattern!r}"))
             continue
@@ -352,6 +360,21 @@ REASK = ("Your review ended without a VERDICT line. Reply with your report in th
          "ending with exactly one line: VERDICT: APPROVE or VERDICT: CHANGES.")
 LAND_REASK = ("Your review ended without a VERDICT line. Reply with your report in the format your instructions give,\n"
               "ending with exactly one line: VERDICT: MERGE or VERDICT: HOLD.")
+# The closing message of a test step that ran out of model calls after writing tests. Without it the try is
+# discarded before its tests are checked, however close they were (land-fix-t01's first try had every named
+# test red at step 103 of 110).
+TEST_WRAPUP = (f"You have used every model call this step allows, and you get at most {REASK_STEPS} more. Do not "
+               "write new tests or read more files. If you have not run your fixture check yet, run it now. Then "
+               "write your final report in the format your instructions give, with each FIXTURE_CHECK line, or "
+               "FIXTURE_CHECK: none. If your tests are not ready, end with RESULT: BLOCKED <reason>.")
+# How the factory reads a FIXTURE_CHECK line. The board's testers put notes after the command, wrote heredocs
+# whose body went on later lines, and wrote `none (for …)`: each finished try was then discarded.
+FIXTURE_LINE = ("The factory runs everything after `FIXTURE_CHECK: ` with bash, exactly as written, as one line: "
+                "put nothing else on that line, write any note on the line before it, and use no heredoc.")
+# The message for a finished tester report whose FIXTURE_CHECK lines the factory can't replay.
+REPORT_FIX = ("The factory can't use your report yet. {problem}\n\n" + FIXTURE_LINE + " You get at most "
+              f"{REASK_STEPS} more model calls and must not write new tests. If you change a check, run it once. "
+              "Then write your complete final report again, with the FIXTURE_CHECK lines fixed.")
 
 
 def repository_map(worktree: Path, spec_refs: tuple[str, ...]) -> str:
@@ -568,21 +591,28 @@ class LangChainRoles:
         self.cfg = cfg or Config()
         self.resumes: dict[str, _Carried] = {}
 
-    def step(self, step: Step, ctx: Ctx, tag: str | None = None, message: str | None = None) -> Output:
+    def step(self, step: Step, ctx: Ctx, tag: str | None = None, message: str | None = None,
+             check: Callable[[str], str] | None = None) -> Output:
         """Run one flow step: its kind's tools and task message, its own prompt, model and step limit.
-        `tag`/`message` override the defaults (resolve runs a build step under its own tag and message)."""
+        `tag`/`message` override the defaults (resolve runs a build step under its own tag and message).
+        `check` (a test step) returns what a finished report must fix, or "": the tester gets one turn to fix it."""
         meta, instructions = load_step(self.root, step)
         spec = step_model(self.root, step, self.cfg, self.model_override)
         steps = step_limit(step, self.cfg, meta)
         parts = [                                    # (text, per_task): per-task parts stay out of the version
             (instructions.strip(), False),
             (contract_block(ctx.task), True),
-            (project_rules(self.cfg), False),
+            (project_rules(self.cfg, tester=step.kind == "test"), False),
             (f"Today: {dt.date.today().isoformat()}. Worktree root is the tools' working directory.", True),
             (_repo_guidance(ctx.worktree, self.cfg.guidance), False),
         ]
         if step.kind == "review" and step.prove:
             parts.insert(3, (proof_rules(), False))
+        if step.kind == "test":
+            parts.insert(3, ("For new tests, report each independent fixture setup check on its own line as "
+                             "FIXTURE_CHECK: <command> after running it. " + FIXTURE_LINE + " If the tests create "
+                             "or transform no fixtures, write FIXTURE_CHECK: none. If setup is unresolved, end "
+                             "with RESULT: BLOCKED <reason>.", False))
         system = "\n\n".join(text for text, _ in parts if text)
         version = prompt_version(text for text, per_task in parts if text and not per_task)
         tools, default_message, log = self._kit(step, ctx)
@@ -686,7 +716,27 @@ class LangChainRoles:
                            else not has_verdict(out.text))
         if step.kind in ("review", "land") and missing_verdict and not verdict_call_failed:
             reask = LAND_REASK if step.kind == "land" else REASK
+            out.reasked = True
             self._reask(ctx, tag, out, history, spec, tools, system, trimmer, steps, reask)
+        if step.kind == "test" and out.stopped == "step limit" and log is not None and log.written:
+            calls = out.steps
+            try:
+                self._reask(ctx, tag, out, history, spec, tools, system, trimmer, steps, TEST_WRAPUP,
+                            note="out of model calls after writing tests: asking for the final report")
+            except Exception as e:     # the try stays unfinished, as it was before the wrap-up
+                ctx.log(tag, f"⚠ wrap-up failed: {clip(f'{type(e).__name__}: {e}', 240)}")
+            out.wrapped_up = out.steps > calls and not out.wants_tools
+        if step.kind == "test" and check is not None and (not out.stopped or out.wrapped_up):
+            problem = check(out.text)
+            if problem:
+                stopped = out.stopped      # the fix turn's own call limit doesn't make the try unfinished
+                try:
+                    self._reask(ctx, tag, out, history, spec, tools, system, trimmer, steps,
+                                REPORT_FIX.format(problem=problem),
+                                note="the report's fixture checks can't be replayed: asking once more")
+                except Exception as e:     # the report stays as it was, and the checks reject it
+                    ctx.log(tag, f"⚠ report fix failed: {clip(f'{type(e).__name__}: {e}', 240)}")
+                out.stopped = stopped
         cost = f", ${out.cost_usd:.4f}" if out.cost_usd is not None else ""
         refused = f", {out.refused} tool calls refused" if out.refused else ""
         thinking_note = f" ({out.thinking} thinking)" if out.thinking else ""
@@ -718,10 +768,11 @@ class LangChainRoles:
         return reply
 
     def _reask(self, ctx: Ctx, tag: str, out: Output, history: list, spec: str, tools: list, system: str,
-               trimmer: TrimMiddleware | None, steps: int, reask: str = REASK) -> None:
-        """Ask a reviewer once more for its verdict, continuing the conversation with the same tools and prompt."""
-        out.reasked = True
-        ctx.log(tag, "⚠ no VERDICT line: asking once more")
+               trimmer: TrimMiddleware | None, steps: int, reask: str = REASK,
+               note: str = "no VERDICT line: asking once more") -> None:
+        """Ask once more, continuing the conversation with the same tools and prompt for at most REASK_STEPS
+        model calls: a reviewer for its verdict, or a cut-off tester for its final report."""
+        ctx.log(tag, f"⚠ {note}")
         ctx.record({"type": "reask", "content": reask})
         messages = _answered(history)
         history.append(HumanMessage(reask))
@@ -746,8 +797,7 @@ class LangChainRoles:
 
 
     def _kit(self, step: Step, ctx: Ctx) -> tuple[list, str, ToolLog | None]:
-        """A step kind's tools and task message (exactly what its role method builds today), plus the
-        build kind's ToolLog, attached to the Output after the run."""
+        """A step's tools and task message, plus the test or build tool log when needed."""
         guard = self._guard(ctx)
         cap = READ_CAP if "trim" in step.loop else None
         if step.kind == "plan":
@@ -769,7 +819,7 @@ class LangChainRoles:
                         "check this task's deliverable just to turn a command red.")
             if ctx.feedback:
                 msg += f"\n\n# Feedback to address first\n\n{ctx.feedback}"
-            return tools, msg, None
+            return tools, msg, log
         if step.kind == "build":
             log = ToolLog()
             tools = (read_tools(ctx.worktree, guard, cap) + write_tools(ctx.worktree, guard, log)
@@ -781,7 +831,8 @@ class LangChainRoles:
                     + _bullets(f"`{path}`" for path in ctx.test_files)
                     + "\n\nThese commands fail until the change is built and must pass at the candidate:\n"
                     + _bullets(f"`{command}`" for command in ctx.red_commands)
-                    + "\n\nThose files may gain lines, but no line the test step wrote may change or be removed. "
+                    + "\n\nYou may add lines. Every line already in these files at the test commit is locked, "
+                      "including lines that predate the test step. "
                       "The `acceptance_untouched` gate fails a candidate that changes or removes one.\n\n"
                       "If a test contradicts the contract, do not edit it. Report the contradiction in your final "
                       "message with `RESULT: BLOCKED` and the reason."

@@ -30,6 +30,11 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | 23. [Land factory PRs on a dev branch](docs/architecture.md#landing-on-the-trunk). Done: `factory land` lands ready PRs while the trunk is green; a stack no longer waits for one merge and one refresh at a time, and a human merges the promotion PR into `main` | — | — |
 | 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
+| 26 | Nothing reviews a promotion as a whole: each task is reviewed alone, and `dev` goes into `main` on a list of tasks. Planned: [release-review](docs/plans/release-review.md) | medium | 23 (shipped) |
+| 27 | `factory land` waits on every blocked PR: a conflict, failing CI, a hold or a branch behind `dev` needs someone to run `factory run`. Planned: [land-fix](docs/plans/land-fix.md) | medium | 23 (shipped) |
+| 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
+| 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
+| 30 | `factory status` shows too much: every task of every plan, 179 lines on this board, 133 of them merged, held or waiting. Planned: [compact-status](docs/plans/compact-status.md) | small | — |
 
 ## 1. Act on human PR review comments
 
@@ -332,3 +337,41 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 ## 25. Measure live agent-loop performance
 
 A real PR-description task took 17.1 minutes under `default` and 46.5 under `strict` on one replay. Their builders took about the same time. The [agent-loop performance plan](docs/plans/agent-loop-perf.md) runs both flows with their configured role models on three historical workloads. Maintainers can compare two revisions on demand or from a timer. The verdict checks held-out correctness first, then repeated changes in task time. Role-level timings and spend explain the result. This uses the shipped bench and strict flow. No current plan depends on it.
+
+## 26. Review the release
+
+`factory land` lands each factory PR on `dev` after its own review, and `factory promote` keeps one `dev` → `main` PR that lists them. Nothing reads the release as a whole: two tasks can disagree, or the docs can fall behind the code, and only the person merging can notice. The [release-review plan](docs/plans/release-review.md) adds a read-only *releaser*. It runs when you run `factory promote`, once per `dev` commit. It reads the whole diff from `main` to `dev`, and its release notes and findings open the promotion PR. Its verdict becomes a `release review` check that `main`'s branch protection can require, and that `factory land` ignores, so a HOLD never pauses landing. You still merge the promotion PR.
+
+## 27. Land fixes what blocks a merge
+
+`factory land` merges only PRs that are already mergeable. A conflict with `dev`, a failing check or a lander HOLD waits until someone runs `factory run`, and with `dev` requiring up-to-date branches every PR is behind after each landing. The [land-fix plan](docs/plans/land-fix.md) has land clear these itself. It replays the next PR to land onto `dev` without an agent. Conflicts, failing CI and holds get a quick built-in `fix` flow: a fixer makes the smallest change, the gates run, and a fix reviewer checks it. Land starts these in the background within cost and count caps, and lands the fixed PR after its CI and the lander. Human review requests still go to `factory run`.
+
+## 28. Agents lose the output `run` cuts
+
+**Gap.** An agent's `run` returns the last 200 lines of a command's output and says nothing about the rest. Each call gets an empty `/tmp`, so the agent can't save the output and read it later; it runs the command again. The first test failure or compiler error, printed near the top, is what the tail drops. `git_diff` cuts at 60,000 characters just as silently, and an agent can ask for any command timeout, longer than the gates get.
+
+On this repository's board (2026-11-30), 87 of 3,364 `run` calls were cut: 37 diffs and logs, 20 file dumps, 17 pytest runs. Agents reran a failing test to see its start, or paged one diff in three runs.
+
+**Plan.** [docs/plans/run-output.md](docs/plans/run-output.md) (planned 2026-12-01, task `run-output-t01`, ready now; `web-tools-t01` waits for it):
+- A cut result keeps the first 50 and last 150 lines, at most 20,000 characters, with one marker line saying what was left out.
+- The whole output is saved beside the run's transcript, where the agent can grep it or read a range; `git_diff` gets the same marker and saved file.
+- An agent's `run` timeout is clamped at 1,800 seconds, the gates' limit.
+
+## 29. Flows are half code, half config
+
+**Gap.** `default` and `strict` are Python objects in `factory/flows.py` that `factory/config.py` adds to every config, and a config may not redefine them. This repository runs `flow: strict`, but its config doesn't show strict's steps, and a new repository runs a five-step `default` its config never mentions.
+
+**Plan.** [docs/plans/flows-config.md](docs/plans/flows-config.md) (planned 2026-12-01, task `flows-config-t01`, ready now; `security-review-t06` waits for it):
+- Every flow is read from `flows:`. A config without `flows:` runs one fallback, `default`: build, then review, then the gates.
+- `flow:` is required whenever `flows:` is set.
+- This repository's config writes out today's `default` and `strict`, and the template offers them to copy, so nothing here runs differently.
+- security-review's `secure` flow is offered in the template instead of being built in.
+
+## 30. `factory status` shows too much
+
+**Gap.** `factory status` prints a summary line and then every task for each plan. On this repository's board (2026-12-07) that is 179 lines for 28 plans. 66 of them are tasks in the 12 plans that are finished, and 67 more are merged, held or waiting tasks in unfinished plans. The 18 lines that are moving or need you, such as running builds, open PRs, failures and ready tasks, are hard to find among them.
+
+**Plan.** [docs/plans/compact-status.md](docs/plans/compact-status.md) (planned 2026-12-07, task `compact-status-t01`, ready now):
+- Plain `factory status` keeps every unfinished plan's summary line and lists only running, PR, failed and ready tasks under it.
+- Plans whose tasks are all merged or held share one `done:` line, and a closing line says how many tasks were left out.
+- `factory status -v` prints the full board as today, and `factory status PLAN` still lists every task of that plan. `--json`, `factory top` and the web board are unchanged.

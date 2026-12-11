@@ -1,4 +1,5 @@
 import multiprocessing as mp
+import datetime as dt
 import os
 import sqlite3
 import time
@@ -295,3 +296,26 @@ def test_a_locked_heartbeat_is_skipped_and_the_run_carries_on(tmp_path):
                      "board busy: skipped a progress update", "[stage] still here"):
         assert expected in text
     assert heartbeat_at is not None
+
+
+def test_spent_today_sums_the_boards_runs_since_utc_midnight(db):
+    """DB.spent_today(): every run on the board that started since 00:00 UTC today, whoever ran
+    it, counting a run without a cost as 0; runs from yesterday don't count."""
+    for t in _tasks().values():
+        db.upsert_task(t)
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def run(cost=None, when=None, task="demo-t01"):
+        rid = db.start_run(task, "build", 1, model="m")
+        db.conn.execute("UPDATE runs SET started_at=?, cost_usd=? WHERE id=?",
+                        ((when or now).isoformat(timespec="seconds"), cost, rid))
+        db.conn.commit()
+        return rid
+
+    assert db.spent_today() == 0.0                        # a fresh board has spent nothing today
+    run(cost=100.0, when=now - dt.timedelta(days=1))      # yesterday: not today's spend
+    run(cost=1.5)
+    run()                                                 # a run without a cost counts 0
+    run(cost=0.25, task="demo-t02")                       # another task's run, whoever ran it
+    assert db.spent_today() == pytest.approx(1.75)
+    chapter_02_acceptance()   # factory-spec-t01: docs/spec/02-spec.txt meets its acceptance criteria

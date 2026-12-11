@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .config import E2E, Config
 from .contracts import Task
-from .tools import DENIED_COMMANDS
+from .tools import denied_pattern
 from .verification import PASS, classify, tests_run
 
 CHEAP = ("clean", "diff", "conflict_markers", "plan_untouched", "acceptance_untouched", "session_log",
@@ -39,8 +39,7 @@ class Gate:
 def manual_reason(task: Task, cfg: Config) -> str:
     """Why the factory cannot run this task ("" if it can): a verification command it refuses
     (terraform apply, sudo, gh, the project's denied_commands …) can only be run by hand."""
-    denied = DENIED_COMMANDS + cfg.denied_commands
-    refused = [c for c in task.verification if any(re.search(p, c) for p in denied)]
+    refused = [c for c in task.verification if denied_pattern(c, cfg.denied_commands)]
     return f"verification runs {refused[0]!r}, which the factory refuses; run it by hand" if refused else ""
 
 

@@ -117,12 +117,16 @@ def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
         print("contracts invalid:\n  " + "\n  ".join(errs), file=sys.stderr)
         return 1
     cfg = C.load(root)
-    flow = cfg.flows.get(a.flow or cfg.flow)
-    if flow is None:
-        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+    name = contracts.plan_name(rel)
+    try:
+        flow = cfg.flow_for(name, a.flow)
+    except C.ConfigError as e:
+        print(e, file=sys.stderr)
         return 1
     if _refuse_test_step_without_paths(flow, cfg):
         return 1
+    if a.flow is None and name in cfg.plan_flows:
+        a.flow = flow.name                         # children resolve the same flow as this plan run
     models = flow_models(root, flow, cfg, a.model)
     missing = missing_keys(models, os.environ)
     if missing:
@@ -133,7 +137,7 @@ def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
     _refresh(db)         # merged dependencies, dead runs, stacked PRs to move
     skip = tuple(x for x in a.skip_gates.split(",") if x)
     manual = {t.id: why for t in mine if (why := G.manual_reason(t, cfg)) and "verification" not in skip}
-    p = scheduler.Plan(name=contracts.plan_name(rel), tasks=[t.id for t in mine], parallel=a.parallel,
+    p = scheduler.Plan(name=name, tasks=[t.id for t in mine], parallel=a.parallel,
                        network_for=tuple(x for x in (a.network_for or "").split(",") if x),
                        child_args=_child_args(a), manual=manual)
     from .pipeline import Stopped
@@ -155,13 +159,15 @@ def cmd_run_one(a) -> int:
     root = repo_root()
     home = factory_home()
     cfg = C.load(root)
-    flow = cfg.flows.get(a.flow or cfg.flow)
-    if flow is None:
-        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+    task = contracts.find_task(root, a.task_id)
+    try:
+        flow = cfg.flow_for(contracts.plan_name(task.plan), a.flow)
+    except C.ConfigError as e:
+        print(e, file=sys.stderr)
         return 1
+    fix_flow = flow.name == "fix"
     if _refuse_test_step_without_paths(flow, cfg):
         return 1
-    task = contracts.find_task(root, a.task_id)
     errs = contracts.validate_tasks([task], contracts.load_all(root))
     if errs:
         print("contract invalid:\n  " + "\n  ".join(errs), file=sys.stderr)
@@ -179,6 +185,9 @@ def cmd_run_one(a) -> int:
     db = _db()
     db.upsert_task(task)
     row = db.task(task.id)
+    if fix_flow and row["status"] not in ("conflict", "ci_failed", "changes_requested"):
+        print(f"the fix flow reworks an open PR: {task.id} is {row['status']}", file=sys.stderr)
+        return 2
     if row["status"] in ACTIVE + ("pr_open", "merged") and not a.force:
         print(f"{task.id} is {row['status']}; use --force to run again", file=sys.stderr)
         return 1
@@ -197,9 +206,9 @@ def cmd_run_one(a) -> int:
                 remove_worktree(candidate, root)
     resolution = rework = None
     try:
-        if row["status"] == "conflict" and not a.force:    # resolve the open PR's conflicts; --force rebuilds it
+        if row["status"] == "conflict" and (not a.force or fix_flow):  # --force rebuilds only other flows
             wt, base_sha, pr_base, trunk, stacked, resolution = _replay(db, root, home, row)
-        elif row["status"] == "ci_failed" and not a.force:  # fix the open PR's failing CI; --force rebuilds it
+        elif row["status"] == "ci_failed" and (not a.force or fix_flow):  # --force rebuilds only other flows
             from .stack import restack
             if (moved := restack(db, root, home, task.id)) and (now := db.task(task.id)["status"]) != "ci_failed":
                 # The failure may have been its dependency's: CI judges the new head first.
@@ -214,7 +223,7 @@ def cmd_run_one(a) -> int:
             wt, rework = fix
             base_sha, pr_base = row["base_sha"], row["base_ref"]
             stacked = [d for d in (row["stacked_on"] or "").split(",") if d and db.task(d)["status"] != "merged"]
-        elif row["status"] == "changes_requested" and not a.force:  # address the reviews; --force rebuilds it
+        elif row["status"] == "changes_requested" and (not a.force or fix_flow):  # --force rebuilds other flows
             from .stack import restack
             if (moved := restack(db, root, home, task.id)) and (now := db.task(task.id)["status"]) != "changes_requested":
                 # A dependency merged or moved; if that ended in a conflict, resolve it instead of reworking.
@@ -401,7 +410,7 @@ def _pr_state(url: str) -> dict:
     GitHub computes `mergeable` lazily: UNKNOWN now is usually known by the next refresh."""
     # The head comes from `commits`: older gh (2.4, Ubuntu's) has no `headRefOid` field and rejects the call.
     p = subprocess.run(["gh", "pr", "view", url, "--json",
-                        "state,mergeable,commits,statusCheckRollup,baseRefName,files,title,body"],
+                        "state,mergeable,mergeStateStatus,commits,statusCheckRollup,baseRefName,files,title,body"],
                        capture_output=True, text=True)
     try:
         pr = json.loads(p.stdout) if p.returncode == 0 else {}
@@ -750,6 +759,8 @@ def cmd_land(a) -> int:
             if pr.get("state") != "OPEN":
                 continue
             verdict, reason = land.readiness(row, task, pr, cfg)
+            if verdict == "waits" and reason == f"behind {cfg.trunk}":
+                reason = f"{reason} (land replays it)"
             detail = "ready" if verdict == "ready" else \
                 f"waits: {reason}" if verdict == "waits" else f"waits for a human: {reason}"
             print(f"{task.id:<30} {detail} {row['pr_url']}")
@@ -799,6 +810,8 @@ def cmd_status(a) -> int:
     if a.json:
         print(json.dumps([dict(r) | {"detail": _detail(db, r)} for r in rows], indent=2))
         return 0
+    if worker := observe.worker_line(db, factory_home()):
+        print(worker)
     if not rows:
         print(f"no tasks in {a.plan}" if a.plan else "no tasks yet — `factory sync` loads every contract from the plans")
     for name, rs in observe.plan_groups(db, rows):
@@ -893,10 +906,26 @@ def cmd_transcript(a) -> int:
     return 0
 
 
-def cmd_sync(a) -> int:
+def cmd_start(a) -> int:
+    """Run every selected plan as one persistent foreground board worker."""
+    from . import worker
+
     root = repo_root()
     try:
-        tasks = contracts.load_all(root)
+        cfg = C.load(root)
+        worker.selected_plans(root, cfg, a.plan)
+    except (C.ConfigError, contracts.ContractError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    return worker.run(root, factory_home(), a)
+
+
+def cmd_sync(a) -> int:
+    root = repo_root()
+    cfg = C.load(root)
+    plans = contracts.discover_plans(root, cfg)
+    try:
+        tasks = contracts.load_all(root, plans)
     except contracts.ContractError as e:
         print(f"FAIL {e}", file=sys.stderr)
         return 1
@@ -910,6 +939,9 @@ def cmd_sync(a) -> int:
         print(f"synced {len(tasks)} tasks from the plans: {len(added)} added, {len(updated)} updated")
         for t in orphaned:
             print(f"  note: {t} is in the db but no longer in any plan")
+        loaded = {p.stem for p in plans}
+        for name in sorted(set(cfg.plan_flows) - loaded):
+            print(f"warning: plan_flows names {name}, which matches no plan", file=sys.stderr)
         ready = [r["id"] for r in db.tasks() if r["status"] == "queued" and db.ready(r["id"])]
         print("ready to run: " + (", ".join(ready) if ready else "none"))
         print("run a whole plan: factory run <plan>   (e.g. factory run "
@@ -1108,6 +1140,21 @@ def _stop_plan(db, home: Path, root: Path, plan: Path, wait: float) -> int:
 
 
 def cmd_stop(a) -> int:
+    if a.target == "worker":
+        from . import worker
+
+        home = factory_home()
+        current = worker.live_worker(home)
+        path = home / worker.WORKER_FILE
+        if current is None:
+            path.unlink(missing_ok=True)
+            print("nothing to stop: no worker is running")
+            return 0
+        _stop_pid(current["pid"], a.wait)
+        path.unlink(missing_ok=True)
+        print(f"stopped worker (pid {current['pid']})")
+        return 0
+
     db = _db()
     row = db.task(a.target)
     if row is not None:
@@ -1310,6 +1357,9 @@ def cmd_bench_report(a) -> int:
     except R.ReportError as e:
         print(e, file=sys.stderr)
         return 1
+    if a.json:
+        print(json.dumps(R.report_data(run_dir.name, results), indent=2))
+        return 0
     print(R.header(results))
     print()
     print(R.summary(results))
@@ -1324,15 +1374,24 @@ def cmd_bench_report(a) -> int:
 def cmd_bench_compare(a) -> int:
     from .bench import report as R
 
+    def side(value: str):
+        run_id, separator, variant = value.partition(":")
+        run_dir = R.resolve(factory_home(), run_id)
+        return run_dir.name, variant if separator else None, R.load(run_dir)
+
     try:
-        a_dir = R.resolve(factory_home(), a.run_a)
-        a_results = R.load(a_dir)
-        b_dir = R.resolve(factory_home(), a.run_b)
-        b_results = R.load(b_dir)
+        a_id, a_variant, a_results = side(a.run_a)
+        b_id, b_variant, b_results = side(a.run_b)
+        if a.json:
+            data = R.compare_data(a_id, a_results, b_id, b_results,
+                                  a_variant=a_variant, b_variant=b_variant)
+        else:
+            data = R.compare(a.run_a, a_results, a.run_b, b_results,
+                             a_variant=a_variant, b_variant=b_variant)
     except R.ReportError as e:
         print(e, file=sys.stderr)
         return 1
-    print(R.compare(a.run_a, a_results, a.run_b, b_results))
+    print(json.dumps(data, indent=2) if a.json else data)
     return 0
 
 
@@ -1362,6 +1421,16 @@ def cmd_bench_cases(a) -> int:
     for case in loaded:
         print(f"{case.id:<18} {case.kind:<12} {case.title}")
     return 0
+
+
+def _budget(value: str) -> float:
+    try:
+        budget = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number") from None
+    if budget <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return budget
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1409,6 +1478,25 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--flow", help="the agent flow to run (a key of `flows`; default: the config's `flow`)")
     s.set_defaults(fn=cmd_run)
 
+    s = sub.add_parser("start", help="keep every selected plan moving as a foreground board worker")
+    s.add_argument("--budget", type=_budget, required=True, metavar="USD",
+                   help="required total spend per UTC day, in USD (greater than 0)")
+    s.add_argument("--plan", action="append", default=[], metavar="NAME",
+                   help="only this plan (a plan's file name without .md); repeatable")
+    s.add_argument("--parallel", type=int, default=3, metavar="N", help="max task runs at once (default: 3)")
+    s.add_argument("--poll", type=float, default=120, metavar="SECONDS",
+                   help="seconds between contract syncs and GitHub refreshes (default: 120)")
+    s.add_argument("--until-idle", action="store_true", help="exit 0 once nothing runs or can start")
+    s.add_argument("--base", help="base branch for the worktree and PR (default: trunk, else current branch)")
+    s.add_argument("--flow", help="the agent flow to run (a key of `flows`; default: each plan's flow)")
+    s.add_argument("--model", help="override every role's model, e.g. openrouter:z-ai/glm-5.3")
+    s.add_argument("--max-cost", type=float, help="abort a task once it has cost this many USD")
+    s.add_argument("--max-attempts", type=int, default=3, help="max build attempts (review/gate loops)")
+    s.add_argument("--network-for", help="comma list of task ids that get --network")
+    s.add_argument("--skip-gates", default="", help="comma list, e.g. e2e_tests (recorded in the PR body)")
+    s.add_argument("--no-sandbox", action="store_true", help="run commands without bubblewrap (unsafe)")
+    s.set_defaults(fn=cmd_start, network=False, no_pr=False, full_e2e=False, notify=False)
+
     s = sub.add_parser("bench", help="evaluate agent flows and models on fixture cases")
     bench_sub = s.add_subparsers(dest="bench_cmd", required=True)
     s = bench_sub.add_parser("run", help="run every selected case under every variant")
@@ -1432,11 +1520,13 @@ def main(argv: list[str] | None = None) -> int:
     s = bench_sub.add_parser("report", help="one run's scores per variant and case (default: the newest run)")
     s.add_argument("run", nargs="?", metavar="RUN")
     s.add_argument("--cells", action="store_true", help="list every cell and its directory")
+    s.add_argument("--json", action="store_true", help="print statistics and comparisons as JSON")
     s.set_defaults(fn=cmd_bench_report)
 
     s = bench_sub.add_parser("compare", help="compare two runs' scores and setups")
     s.add_argument("run_a", metavar="RUN_A")
     s.add_argument("run_b", metavar="RUN_B")
+    s.add_argument("--json", action="store_true", help="print statistics and comparisons as JSON")
     s.set_defaults(fn=cmd_bench_compare)
 
     s = bench_sub.add_parser("list", help="list past runs, newest first")
