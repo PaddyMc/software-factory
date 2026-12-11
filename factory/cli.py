@@ -1295,7 +1295,8 @@ def cmd_bench_run(a) -> int:
         return run_bench(root, cases_dir=a.cases, case_ids=a.case_ids, flow_names=a.flow_names,
                          models=a.models, repeat=a.repeat, max_cost=a.max_cost,
                          max_attempts=a.max_attempts, dry_run=a.dry_run, no_sandbox=a.no_sandbox,
-                         parallel=a.parallel, require_solved=a.require_solved)
+                         parallel=a.parallel, require_solved=a.require_solved,
+                         split=a.split, baseline=a.baseline)
     except BenchError as e:
         print(e, file=sys.stderr)
         return 1
@@ -1468,6 +1469,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--case", dest="case_ids", action="append", metavar="ID",
                    help="case to run (repeatable; default: every case)")
     s.add_argument("--cases", metavar="DIR", help="load cases from DIR instead of the shipped suite")
+    s.add_argument("--split", choices=("dev", "holdout", "all"), default="all",
+                   help="select this suite split (default: all)")
+    s.add_argument("--baseline", metavar="RUN", help="reuse unchanged cells from this bench run")
     s.add_argument("--flow", dest="flow_names", action="append", metavar="NAME",
                    help="flow to run (repeatable; default: the config's flow)")
     s.add_argument("--model", dest="models", action="append", metavar="SPEC",

@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1432,3 +1433,322 @@ def test_integrity_is_reported_apart_from_solved_rate(home, capsys):
     assert comparison["cases"] == 1
     assert comparison["per_case"] == [{"case": "adder", "a": 1.0, "b": 0.5}]
     assert comparison["solved_diff"]["mean"] == -0.5
+
+
+def _copy_adder_case(suite: Path, name: str) -> Path:
+    """A copy of the shipped adder case under a new id; its contract id follows its directory."""
+    dest = suite / name
+    shutil.copytree(BENCH_CASES / "adder", dest)
+    data = yaml.safe_load((dest / "case.yaml").read_text(encoding="utf-8"))
+    data["contract"]["id"] = f"{name}-t01"
+    (dest / "case.yaml").write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return dest
+
+
+def _split_suite(suite: Path) -> Path:
+    """A three-case suite whose suite.yaml marks one case dev and one holdout, in the shape
+    `factory bench mine` writes; the case the manifest doesn't mention counts as dev."""
+    suite.mkdir(parents=True, exist_ok=True)
+    for name in ("dev-adder", "holdout-adder", "plain-adder"):
+        _copy_adder_case(suite, name)
+    manifest: dict = {"name": "splits"}
+    for name, split in (("dev-adder", "dev"), ("holdout-adder", "holdout")):
+        manifest[name] = {"id": name, "split": split}
+    (suite / "suite.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    return suite
+
+
+def _adder_suite(suite: Path) -> Path:
+    """A one-case suite in tmp_path, so a test can change the case's fixture bytes without
+    touching the shipped case every other test runs on."""
+    suite.mkdir(parents=True, exist_ok=True)
+    _copy_adder_case(suite, "adder")
+    return suite
+
+
+def _tweak_case(case_dir: Path) -> None:
+    """Change the case's fixture bytes — a comment in its base repo — leaving its contract alone,
+    so only its fixture_sha moves."""
+    calc = case_dir / "repo" / "calc" / "__init__.py"
+    calc.write_text(calc.read_text(encoding="utf-8") + "\n# bench t06: a fixture tweak\n",
+                    encoding="utf-8")
+
+
+def _later_run(home: Path, *extra, **kwargs) -> Path:
+    """Run the bench again in the same home — past the second-granularity run id — and return the
+    new run's directory, so `--baseline` can name a run this test just made."""
+    time.sleep(1.1)
+    before = {run.name for run in (home / "bench").iterdir()}
+    assert main(_args(*extra, **kwargs)) == 0
+    return next(run for run in (home / "bench").iterdir() if run.name not in before)
+
+
+def test_a_split_selects_its_cases(bench_repo, tmp_path, monkeypatch):
+    """evals-t06: `factory bench run --split dev|holdout|all` (default all) selects the cases
+    whose suite.yaml split matches — a case suite.yaml doesn't mention counts as dev — and the
+    run's results record the split."""
+    import factory.bench.run as bench_run
+
+    ran = []
+
+    def fake(root, case, variant, directory, **_):
+        ran.append(case.id)
+        return _cell(variant.id, case.id, repeat=int(directory.name.removeprefix("r")), cost=0.0)
+
+    monkeypatch.setattr(bench_run, "run_cell", fake)
+
+    def selected(name, *extra, **kwargs):
+        h = _new_home(monkeypatch, tmp_path, name)
+        start = len(ran)
+        assert main(_args(*extra, **kwargs)) == 0
+        return load_results(h), ran[start:]
+
+    # the shipped cases have no suite.yaml: they count as dev
+    results, cases = selected("shipped", "--split", "dev")
+    assert set(results["cases"]) == {"adder"} and cases == ["adder"]
+    assert results["run"]["split"] == "dev"
+
+    suite = _split_suite(tmp_path / "split-suite")
+
+    results, cases = selected("dev", "--split", "dev", cases=suite)
+    assert set(results["cases"]) == {"dev-adder", "plain-adder"}, \
+        "dev selects the split's dev cases and the ones suite.yaml doesn't mention"
+    assert cases == ["dev-adder", "plain-adder"]
+    assert results["run"]["split"] == "dev"
+
+    results, cases = selected("holdout", "--split", "holdout", cases=suite)
+    assert set(results["cases"]) == {"holdout-adder"} and cases == ["holdout-adder"]
+    assert results["run"]["split"] == "holdout"
+
+    results, cases = selected("all", "--split", "all", cases=suite)
+    assert set(results["cases"]) == {"dev-adder", "holdout-adder", "plain-adder"}
+    assert cases == ["dev-adder", "holdout-adder", "plain-adder"]
+    assert results["run"]["split"] == "all"
+
+    # with no --split the split is all: every case of the suite
+    results, cases = selected("default", cases=suite)
+    assert set(results["cases"]) == {"dev-adder", "holdout-adder", "plain-adder"}
+    assert cases == ["dev-adder", "holdout-adder", "plain-adder"]
+    assert results["run"]["split"] == "all"
+
+
+def test_variants_are_fingerprinted(bench_repo, tmp_path, monkeypatch):
+    """evals-t06: every variant in results.json carries a `fingerprint` — the first 12 hex
+    characters of a sha256 over its flow's steps (name, kind, model, step limit, prompt_sha, and
+    the loop, prove and candidates settings), max_attempts and the factory version — so a
+    baseline can tell an unchanged variant from a changed one."""
+    import factory.bench.run as bench_run
+
+    monkeypatch.setattr(bench_run, "run_cell",
+                        lambda root, case, variant, directory, **_:
+                        _cell(variant.id, case.id, repeat=int(directory.name.removeprefix("r")),
+                              cost=0.0))
+
+    def run_and_read(name, *extra, **kwargs):
+        h = _new_home(monkeypatch, tmp_path, name)
+        assert main(_args(*extra, **kwargs)) == 0
+        return load_results(h)
+
+    def fingerprints(results):
+        marks = {}
+        for variant, record in results["variants"].items():
+            assert re.fullmatch(r"[0-9a-f]{12}", record.get("fingerprint") or ""), \
+                f"{variant}: the fingerprint is the first 12 hex characters of a sha256, " \
+                f"got {record.get('fingerprint')!r}"
+            marks[variant] = record["fingerprint"]
+        return marks
+
+    base_results = run_and_read("base", "--flow", "default", "--flow", "lean")
+    base = fingerprints(base_results)
+    assert set(base) == {"default", "lean"}
+    assert base["default"] != base["lean"], "different steps must fingerprint differently"
+
+    # the same setup again agrees: only a fingerprinted ingredient can move the mark
+    assert fingerprints(run_and_read("again", "--flow", "default", "--flow", "lean")) == base
+
+    # max_attempts and the factory version are fingerprinted too
+    assert fingerprints(run_and_read("attempts", "--flow", "default",
+                                     "--max-attempts", "4"))["default"] != base["default"]
+    with monkeypatch.context() as bumped:
+        bumped.setattr(bench_run, "_version", lambda: "9.9.9")
+        assert fingerprints(run_and_read("version", "--flow", "default"))["default"] \
+            != base["default"]
+
+    # a model override is one of the steps the fingerprint covers
+    models = fingerprints(run_and_read("models", "--model", "fake:one", "--model", "fake:two"))
+    assert models["default@fake:one"] != models["default@fake:two"], "a step's model is fingerprinted"
+    assert models["default@fake:one"] != base["default"]
+
+    # one flow setting at a time — loop, prove, candidates, a step limit, a step name — moves
+    # the fingerprint on its own, keeping everything else the plain flow records
+    _one_setting_flows(bench_repo)
+
+    settings = fingerprints(run_and_read(
+        "settings", "--flow", "plain", "--flow", "loopy", "--flow", "prov", "--flow", "cands",
+        "--flow", "roomy", "--flow", "renamed"))
+    assert set(settings) == {"plain", "loopy", "prov", "cands", "roomy", "renamed"}
+    for flow in ("loopy", "prov", "cands", "roomy", "renamed"):
+        assert settings[flow] != settings["plain"], \
+            f"{flow} and plain differ in one step setting, so their fingerprints should differ"
+
+
+def _one_setting_flows(repo: Path) -> None:
+    """Append flows that differ from `plain` in exactly one recorded step setting each — loop,
+    prove, candidates, a step limit, a step name — plus the selector prompt their candidates
+    step needs, so a fingerprint test can isolate one ingredient at a time."""
+    with (repo / ".factory/config.yaml").open("a") as f:
+        f.write("  plain: [build, review, verify]\n"
+                "  loopy: [{name: build, kind: build, loop: [nudge]}, review, verify]\n"
+                "  prov: [build, {name: review, kind: review, prove: true}, verify]\n"
+                "  cands: [{name: build, kind: build, candidates: 2}, gates, review, verify]\n"
+                "  roomy: [{name: build, kind: build, max_steps: 9}, review, verify]\n"
+                "  renamed: [{name: draft, kind: build}, review, verify]\n")
+    (repo / ".factory/agents/selector.md").write_text(
+        "---\nmodel: fake:selector\nmax_steps: 30\n---\nYou are the SELECTOR for one bench task.\n",
+        encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "flows that differ from plain in one setting each")
+
+
+def test_baseline_cells_are_reused_when_nothing_changed(bench_repo, home, monkeypatch, capsys):
+    """evals-t06: `--baseline RUN` copies RUN's cells instead of running them when the variant's
+    fingerprint and the case's fixture_sha are unchanged, up to the requested repeats, and runs
+    only the rest; the report's header says how many cells were reused and from which run."""
+    import factory.bench.run as bench_run
+
+    ran = []
+
+    def fake(root, case, variant, directory, **_):
+        number = int(directory.name.removeprefix("r"))
+        ran.append((variant.id, case.id, number))
+        return _cell(variant.id, case.id, repeat=number, cost=0.05 * number, seconds=60.0 * number)
+
+    monkeypatch.setattr(bench_run, "run_cell", fake)
+
+    assert main(_args("--repeat", "2")) == 0
+    baseline = bench_run_dir(home)
+    baseline_id = baseline.name
+    baseline_results = json.loads((baseline / "results.json").read_text())
+    assert [cell["repeat"] for cell in baseline_results["cells"]] == [1, 2]
+
+    # nothing about the variant or the case changed: the first two repeats are copied and only
+    # the third, which the baseline never ran, runs now
+    reuse = _later_run(home, "--repeat", "3", "--baseline", baseline_id)
+    results = json.loads((reuse / "results.json").read_text())
+    assert ran[2:] == [("default", "adder", 3)], "only the cell the baseline never ran"
+    assert results["variants"]["default"]["fingerprint"] == \
+        baseline_results["variants"]["default"]["fingerprint"]
+    assert results["cases"]["adder"]["fixture_sha"] == \
+        baseline_results["cases"]["adder"]["fixture_sha"]
+    cells = {cell["repeat"]: cell for cell in results["cells"]}
+    assert set(cells) == {1, 2, 3}
+    assert cells[1] == {**baseline_results["cells"][0], "reused_from": baseline_id}
+    assert cells[2] == {**baseline_results["cells"][1], "reused_from": baseline_id}
+    assert "reused_from" not in cells[3] and cells[3]["outcome"] == "solved"
+
+    # asking for fewer repeats than the baseline ran copies up to what was asked, and runs nothing
+    fewer = _later_run(home, "--repeat", "1", "--baseline", baseline_id)
+    results = json.loads((fewer / "results.json").read_text())
+    assert ran[3:] == []
+    assert results["cells"] == [{**baseline_results["cells"][0], "reused_from": baseline_id}]
+
+    # the report's header says how many cells were reused and from which run
+    capsys.readouterr()
+    assert main(["bench", "report", reuse.name]) == 0
+    out = capsys.readouterr().out
+    match = re.search(r"reused (\d+)(?: of \d+|/\d+)? cells? from (?:run |baseline )?(\S+)", out)
+    assert match, f"the report's header should count the reused cells and name their run:\n{out}"
+    assert (match.group(1), match.group(2)) == ("2", baseline_id), match.group(0)
+    assert match.start() < re.search(r"^variant\b", out, re.M).start(), \
+        "the reused count belongs to the report's header, above the summary"
+
+
+def test_a_changed_prompt_or_case_reuses_nothing(bench_repo, home, tmp_path, monkeypatch, capsys):
+    """evals-t06: a variant whose fingerprint differs from every variant of the baseline — here an
+    edited prompt moved its build step's prompt_sha — or a case whose fixture_sha changed reuses
+    nothing, and the run says why in one line per variant or case."""
+    import factory.bench.run as bench_run
+
+    suite = _adder_suite(tmp_path / "changed-suite")
+    ran = []
+
+    def fake(root, case, variant, directory, **_):
+        number = int(directory.name.removeprefix("r"))
+        ran.append((variant.id, case.id, number))
+        return _cell(variant.id, case.id, repeat=number, cost=0.05)
+
+    monkeypatch.setattr(bench_run, "run_cell", fake)
+
+    def says(text, *words):
+        return [line for line in text.splitlines() if all(word in line for word in words)]
+
+    assert main(_args(cases=suite)) == 0
+    baseline = bench_run_dir(home)
+    baseline_id = baseline.name
+    builder = bench_repo / ".factory/agents/builder.md"
+    original = builder.read_text(encoding="utf-8")
+
+    # the same variant id, but the prompt edit moved its fingerprint: nothing is reused, and one
+    # line says why — matching by id alone would have copied the baseline's cell
+    builder.write_text(original + "\nTake extra care with hidden arithmetic cases.\n",
+                       encoding="utf-8")
+    capsys.readouterr()
+    prompt_run = _later_run(home, "--baseline", baseline_id, cases=suite)
+    results = json.loads((prompt_run / "results.json").read_text())
+    said = capsys.readouterr()
+    text = said.out + said.err
+    assert all("reused_from" not in cell for cell in results["cells"]), results["cells"]
+    assert ran == [("default", "adder", 1)] * 2   # the baseline's cell, then the same cell run again
+    assert len(says(text, "default", "fingerprint")) == 1, \
+        f"one line should say why the variant reused nothing:\n{text}"
+    assert not says(text, "adder", "fixture"), \
+        f"the case didn't change, so no line should blame its fixture:\n{text}"
+
+    # the prompt is itself again: only the case's fixture changed, and that reuses nothing too
+    builder.write_text(original, encoding="utf-8")
+    _tweak_case(suite / "adder")
+    capsys.readouterr()
+    case_run = _later_run(home, "--baseline", baseline_id, cases=suite)
+    results = json.loads((case_run / "results.json").read_text())
+    said = capsys.readouterr()
+    text = said.out + said.err
+    assert all("reused_from" not in cell for cell in results["cells"]), results["cells"]
+    assert ran == [("default", "adder", 1)] * 3
+    assert len(says(text, "adder", "fixture")) == 1, \
+        f"one line should say why the case reused nothing:\n{text}"
+    assert not says(text, "default", "fingerprint"), \
+        f"the variant didn't change, so no line should blame its fingerprint:\n{text}"
+
+
+def test_reused_cells_are_marked_and_not_charged(bench_repo, home, monkeypatch):
+    """evals-t06: a reused cell keeps its record plus `reused_from: RUN`, and the budget counts
+    only the cells run now: what the baseline spent on the copied cell cannot skip the rest."""
+    import factory.bench.run as bench_run
+
+    ran = []
+
+    def fake(root, case, variant, directory, **_):
+        number = int(directory.name.removeprefix("r"))
+        ran.append((variant.id, case.id, number))
+        # the baseline's only cell is expensive; a second repeat is cheap
+        return _cell(variant.id, case.id, repeat=number, cost=8.0 if number == 1 else 0.01)
+
+    monkeypatch.setattr(bench_run, "run_cell", fake)
+
+    assert main(_args("--repeat", "1", max_cost="20")) == 0
+    baseline = bench_run_dir(home)
+    baseline_cells = json.loads((baseline / "results.json").read_text())["cells"]
+    assert ran == [("default", "adder", 1)]
+
+    # two repeats asked, one in the baseline: the first is copied and the second runs. The copied
+    # cell cost the baseline $8; charging it against this run's $0.02 would skip the second.
+    reuse = _later_run(home, "--repeat", "2", "--baseline", baseline.name, max_cost="0.02")
+    results = json.loads((reuse / "results.json").read_text())
+    assert ran[1:] == [("default", "adder", 2)]
+    cells = {cell["repeat"]: cell for cell in results["cells"]}
+    assert set(cells) == {1, 2}
+    assert cells[1] == {**baseline_cells[0], "reused_from": baseline.name}, \
+        "a reused cell keeps its record plus reused_from"
+    assert "reused_from" not in cells[2] and cells[2]["outcome"] == "solved"
+    assert all(cell["outcome"] != "skipped" for cell in results["cells"]), \
+        "the budget counts only the cells run now, not the ones reused from the baseline"
