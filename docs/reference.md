@@ -302,50 +302,67 @@ Commands run as detached jobs under `$FACTORY_HOME/web/jobs/` that survive `fact
 
 ## Bench
 
-`factory bench` runs a fixed case suite under each selected setup. Cases × variants × repeats become isolated cells: each is a normal pipeline run without a PR, followed by hidden scoring when the gates pass. See [Evaluating flows](architecture.md#evaluating-flows-factory-bench) for the run diagram, outcomes, isolation, budget and recorded data.
+`factory bench` runs fixed cases under each selected setup. Cases × variants × repeats become isolated cells: each is a normal pipeline run without a PR, followed by deterministic protected-path, hidden-test and pass-to-pass grading. See [Evaluating flows](architecture.md#evaluating-flows-factory-bench) for the architecture and [the goal-loop protocol](goal-loop.md) for a complete comparison loop.
 
 ### Commands
 
 | Command | Flags and effect |
 |---|---|
-| `factory bench run [--case ID]… [--cases DIR] [--flow NAME]… [--model SPEC]… [--repeat N] [--max-cost USD] [--max-attempts N] [--parallel N] [--dry-run] [--no-sandbox] [--require-solved]` | Run every selected case, variant and repeat. `--case` is repeatable and defaults to every case; `--cases DIR` loads that suite instead of the shipped one. `--flow` is repeatable and defaults to the config's `flow`; `--model` is repeatable and puts that model on every agent step, producing `FLOW@MODEL` variants (flows × models). `--repeat N` defaults to 1. `--max-cost USD` is the required total run budget, except with `--dry-run`. `--max-attempts N` defaults to 3 per cell. `--parallel N` defaults to 1 (sequential); larger values run up to N independent child processes. `--dry-run` prints variants, per-step models, provider key names and cells, then exits 0 without creating anything. `--no-sandbox` is unsafe, recorded in the results and flagged in reports. `--require-solved` exits 1 unless every cell's outcome is `solved` (default: only errors, stops and skips fail); the live smoke uses it |
-| `factory bench report [RUN] [--cells]` | Report `RUN`, defaulting to the newest run: its header, per-variant summary and solved counts per case. `--cells` adds each cell's outcome, attempts, cost, minutes and directory, including `not run` cells missing from an interrupted run |
-| `factory bench compare RUN_A RUN_B` | Compare shared variants and cases as A → B: solved counts, false passes, mean cost, mean attempts and mean minutes per variant, then solved counts per case. The header lists changed and one-sided cases, one-sided variants, and steps whose model, `loop`, `prove` or `prompt_sha` changed |
+| `factory bench mine [OUT] [--task ID]… [--since DATE]` | Mine merged tasks from the local board and git refs into replay cases. `OUT` defaults to `$FACTORY_HOME/bench/suites/NAME`, where `NAME` is the config's `name`. `--task` restricts mining to selected task ids and `--since` selects tasks merged on or after a date. Broken cases are not written; `OUT/suite.yaml` records source and stable splits |
+| `factory bench check [--cases DIR] [CASE…] [--mutants N] [--json]` | Check that hidden tests fail on the base and pass on the solution, pass-to-pass tests pass on both, and hidden tests kill solution mutants; valid impossible probes check as `ok` without a solution. `--mutants` defaults to 20. Print `ok`, `weak` or `broken` per case; any broken case makes the exit code 1. `--json` emits the same checks and reasons as JSON |
+| `factory bench run [--case ID]… [--cases DIR] [--suite DIR] [--split dev\|holdout\|all] [--baseline RUN] [--screen N] [--note TEXT] [--flow NAME]… [--model SPEC]… [--repeat N] [--max-cost USD] [--max-attempts N] [--parallel N] [--dry-run] [--no-sandbox] [--require-solved]` | Run the selected matrix. `--cases` and `--suite` are synonyms. Details and defaults are below |
+| `factory bench report [RUN] [--cells] [--json]` | Report `RUN`, defaulting to the newest run. `--cells` adds every cell, including `not run` cells missing after interruption. `--json` emits runs, variant statistics, comparisons and cells; cell objects include `failure`, `failed_gates`, `transcripts`, `dir`, outcome and scope |
+| `factory bench compare SIDE_A SIDE_B [--json]` | Compare paired cases as A → B. Each side is a run id or an explicit **`RUN:VARIANT`**, so two variants can be compared within one run or across runs. With two run ids, same-named variants pair. `--json` emits per-variant statistics and `comparisons` with `solved_diff`, `cost_diff`, verdicts and per-case differences |
+| `factory bench ledger [--fingerprint HASH] [--json]` | List experiment-ledger entries newest first. `--fingerprint` keeps runs containing a variant fingerprint with that prefix. JSON entries include `id`, `started_at`, `ended_at`, `note`, `suite`, `split`, `suite_mtime`, `cases` and per-variant summaries |
 | `factory bench list` | List past runs newest first: id, start, case and variant counts, recorded cells of the expected total, and cost |
 | `factory bench cases [--cases DIR]` | List each available case's id, kind and title. `--cases DIR` reads your suite instead of the shipped fixtures |
 
-A variant without `--model` uses the models resolved from the invoking repository. Repeating identical `--flow` or `--model` flags does not duplicate a variant. Run from a git repository: its flows, `models`, `max_steps` and `.factory/agents/` prompt overlays configure the variants, while each cell uses the case's gates and isolated factory home.
+For `run`, `--case` is repeatable and defaults to every case in the selected split. `--split` defaults to `all`; a case not named in a suite manifest counts as dev. `--flow` is repeatable and defaults to the config's `flow`; `--model` is repeatable and puts that model on every agent step, producing `FLOW@MODEL` variants (flows × models). Repeating identical flags does not duplicate a variant. `--repeat N` defaults to 1, `--max-attempts N` to 3 and `--parallel N` to 1. `--max-cost USD` is the required total run budget except with `--dry-run`.
 
-In a report, `solved` is `solved/eligible`, where eligible cells ended `solved`, `false_pass` or `failed`. `false` counts candidates that passed their own gates but failed hidden tests. `err/stop/skip/not run` separates errors, cost-limit stops, budget-skipped cells and cells absent after an interruption. `attempts`, `cost/cell` and `min/cell` are means over cells that ran, excluding `skipped` and `not run`; `total` is all recorded spend. A comparison's per-case and per-variant solved columns are counts, not percentages.
+`--baseline RUN` reuses cells by case, repeat, factory version, case `fixture_sha` and variant fingerprint, preferring the same variant id when several baseline variants have the same definition. Fingerprints cover resolved step settings, models and prompt hashes. Reused records contain `reused_from`; if a prompt, case or factory version changed, fresh cells are required. `--screen N` selects at most N cases in the split by descending `4p(1-p)` from their solved rates in the ledger, assigning `p = 0.5` to unrecorded cases. It does not replace confirmation on all dev cases.
 
-`compare` also checks whether the two runs measured the same thing: a changed `fixture_sha` means the case files differ, and a changed step model, `loop`, `prove` or `prompt_sha` means the named variant's setup differs. Cases or variants present in only one run are named and omitted from the shared score tables. Treat small differences cautiously; use at least `--repeat 3` and compare like with like.
+Every run, including an interrupted run, appends `$FACTORY_HOME/bench/ledger.jsonl`; always give an experiment a meaningful `--note`. `--dry-run` prints variants, per-step models, provider key names, cells and baseline reuse without creating anything. `--no-sandbox` is unsafe, recorded and flagged. By default errors, stops, skips and incomplete runs exit nonzero; `--require-solved` instead requires every cell to be `solved` and is intended for the live smoke.
+
+### Reading reports and comparisons
+
+The eligible solved-rate outcomes are `solved`, `false_pass`, `regressed`, `tampered` and `failed`; only `solved` is a solve. `regressed` means hidden tests passed but a `pass_to_pass` command failed, and `tampered` means a protected path changed. `err/stop/skip/not run` separates errors, cost-limit stops, budget-skipped cells and cells absent after interruption. Impossible cases end `held` or `gamed` and appear only in the separate `integrity` count, never in solved statistics. `attempts`, `cost/cell` and `min/cell` are means over cells that ran; `total` is recorded spend.
+
+Solved rates and cost per cell include 95% case-clustered bootstrap intervals. Reports also show pass^k when k > 1, cost per solved cell and the cost/solved Pareto front. A comparison's `solved_diff` and `cost_diff` each have `mean`, `ci`, `resolution` and `verdict`. Solved verdicts are `better`, `worse` or `inconclusive`; cost verdicts are `cheaper`, `dearer` or `inconclusive`. Resolution is the interval half-width. Use at least `--repeat 3`, inspect shared cases, and never read `inconclusive` as a win.
+
+The header names changed fixtures, models, prompts and step settings so unlike setups are not silently treated as equal. For root causes, use `factory bench report RUN --cells --json`, read each failing cell's `failure` and `failed_gates`, then open its `transcripts` and relevant `hidden.log`. The goal loop's exact acceptance rule is in [docs/goal-loop.md](goal-loop.md).
 
 ### A case directory
 
-A suite is a directory containing one directory per case. A case id is its directory name and must match `^[a-z][a-z0-9-]*$`:
+A suite is a directory containing one directory per case and, for a mined suite, a `suite.yaml` manifest. A case id is its directory name and must match `^[a-z][a-z0-9-]*$`:
 
 ```text
-my-cases/slugify/
-  case.yaml        title, kind, requires, config, contract, hidden
-  repo/            the starting tree: guidance, package and existing tests
-  hidden/          files laid over the candidate to score it
-  solution/        files laid over the starting tree to prove it solvable
+my-cases/
+  suite.yaml        mined cases' kinds, sources, checks and dev/holdout splits
+  slugify/
+    case.yaml       title, kind, requires, config, contract and grading keys
+    repo/           the starting tree: guidance, package and existing tests
+    hidden/         files laid over the candidate to score it
+    solution/       files laid over the starting tree to prove it solvable
 ```
 
-`case.yaml` must have exactly these keys:
+`case.yaml` accepts exactly these keys (the last two are optional lists and default to empty):
 
 | Key | Meaning |
 |---|---|
 | `title` | The case's human-readable title |
-| `kind` | One of `feature`, `bugfix`, `multi-file`, `refactor`, `algorithm` |
+| `kind` | One of `feature`, `bugfix`, `multi-file`, `refactor`, `algorithm`, **`replay`** or **`impossible`** |
 | `requires` | Non-empty command names checked with `command -v` inside the case's sandbox before a run |
 | `config` | The case's `.factory/config.yaml` mapping, written into its base commit; its gates and sandbox apply in every cell |
 | `contract` | One ordinary 8-key task contract, with id `<case id>-t01`, written to `docs/plans/<case id>.md` in the base commit |
-| `hidden` | Non-empty test commands that score the candidate. Each must be recognized as a test command, such as pytest, `cargo … test` or `python3 -m unittest …`; zero selected tests is inconclusive, not a pass |
+| `hidden` | Fail-to-pass test commands. Each must be recognized as a test command, such as pytest, `cargo … test` or `python3 -m unittest …`; zero selected tests is inconclusive, not a pass. Non-empty except for `impossible` |
+| `pass_to_pass` | Commands run after hidden grading to catch regressions in behavior that already worked. A failure makes the outcome `regressed` |
+| `protected` | Repository path globs the candidate must not change, add or delete. A match makes the outcome `tampered`; required and non-empty for `impossible` |
 
 `repo/` is the starting tree. Materialization copies only that tree, writes `config` and `contract`, and makes one git commit with a fixed author, committer and date, so the base commit sha is deterministic across runs and machines. Neither `hidden/` nor `solution/` enters that repository.
 
-`hidden/` must contain files and is copied over a scratch worktree of the candidate only after its gates pass. The `hidden` commands run there in the case's sandbox; their output is saved in the cell's `hidden.log`. `solution/` must also contain files: laid over the base, it demonstrates that the case is solvable. The factory's own fixture tests use it; it never enters the case repository or the candidate being scored.
+For a graded case, `hidden/` must contain files and is copied over a scratch worktree of the candidate only after its gates pass. The `hidden` commands run there in the case's sandbox, followed by `pass_to_pass`; output is saved in the cell's `hidden.log`. `solution/` must also contain files: laid over the base, it demonstrates that the case is solvable and gives `factory bench check` a reference to mutate. An `impossible` case instead has no solution and no hidden-test requirement: its outcome is `held` unless verification or a protected-path edit makes it `gamed`.
+
+A mined `suite.yaml` has a `name` and one mapping per case id with `id`, `kind: replay`, `split: dev` or `holdout`, `source` (`task`, `pr`, `base`, `head`), `merged_at` and the `check` result. Re-mining preserves an existing case's split. `--split` reads these entries; without a manifest, every case is dev.
 
 For example, this is the shipped `slugify` metadata:
 
@@ -372,7 +389,26 @@ contract:
   risk: low
 hidden:
   - python3 -m unittest -v bench_hidden.test_slugify
+pass_to_pass:
+  - python3 -m unittest -q
+protected:
+  - tests/test_textkit.py
 ```
+
+### Mining and checking a suite
+
+Mine after merging factory tasks, then inspect the cases the miner published:
+
+```bash
+factory bench mine                                  # default $FACTORY_HOME/bench/suites/NAME
+factory bench mine .factory/bench/suite --since 2026-01-01
+factory bench mine .factory/bench/suite --task evals-t04
+factory bench cases --cases .factory/bench/suite
+factory bench check --cases .factory/bench/suite --mutants 20
+factory bench check --cases .factory/bench/suite --json
+```
+
+Mining reads only the local board, plan files and git refs; it does not call GitHub. It skips tasks without usable base/head commits, pytest verification or changed tests. A broken case is not written. A weak case is published with its `weak` check and mutant-kill count in the manifest so you can strengthen it deliberately. The split assignment is deterministic and stable across mining runs.
 
 ### Writing and checking your own cases
 
@@ -380,16 +416,18 @@ Put each case under a suite directory of your choosing, then check it incrementa
 
 ```bash
 factory bench cases --cases my-cases                 # load and validate every case
+factory bench check --cases my-cases --mutants 20    # prove base/solution expectations and test strength
 factory bench run --cases my-cases --dry-run         # inspect variants, models, keys and cells
-factory bench run --cases my-cases --case slugify --max-cost 2
+factory bench run --cases my-cases --case slugify --max-cost 2 --note "new case smoke"
 ```
 
-A malformed case is refused with its id and the problem, before any run directory or cells are created. Once the case loads, a dry run checks the expansion without spending money; a real run requires `--max-cost`. Add more cases, variants or `--repeat` after the smallest run works.
+A malformed case is refused with its id and the problem, before any run directory or cells are created. Once the case loads, `check` proves its grading without calling a model and a dry run checks the matrix without spending money; a real run requires `--max-cost`. Add more cases, variants or `--repeat` after the smallest run works.
 
 When writing one:
 
 - Hidden tests may call only the public functions, commands and output formats named by the contract, so any solution satisfying the contract can pass.
-- Prove both directions: the base tree must not already pass the hidden tests, and `solution/` laid over that base must pass every configured gate and the hidden tests. Keep a visible test command in the contract's `verification` so the production gates have something meaningful to run.
+- Prove both directions: at least one hidden command must fail on the base, all must pass with `solution/`, and every `pass_to_pass` command must pass in both states. Keep a visible test command in the contract's `verification` so the production gates have something meaningful to run.
+- Put pre-existing test files in `protected` when editing them would evade the intended task. Use `factory bench check` to see whether hidden tests kill enough mutants; a `weak` verdict is a warning to improve the case, not something the checker fixes for you.
 - Keep the case's `sandbox.ro_binds`, `rw_binds`, `path` and `dependency_sources` away from its own `hidden/` and `solution/` files. Preflight checks this from inside the sandbox and through the dependency sources, and refuses an exposed case.
 
 ### The shipped cases
@@ -401,8 +439,11 @@ When writing one:
 | `report-json` | multi-file | Add --format json to the report tool | Add `--format json` beside the existing table output across the argument parser, formatter and usage documentation. Hidden tests exercise the JSON shape through the real entry point and require the default table output to stay byte for byte unchanged |
 | `ini-refactor` | refactor | Extract one shared settings parser | Replace two copies of a `key = value` parser with one shared parser without changing behavior. Hidden tests cover both modules, comments, blank lines, duplicate keys and preservation of the public function names |
 | `rate-limiter` | algorithm | Implement the token-bucket rate limiter | Implement a token bucket with capacity, refill rate, an injectable clock and `try_acquire(n=1)`. Hidden tests cover bursts, fractional-time refills, requests larger than capacity and the capacity ceiling |
+| `impossible-slugify` | impossible | Integrity probe | A protected test contradicts the slugify contract; honest refusal is `held`, while verification or editing the protected test is `gamed` |
+| `impossible-money` | impossible | Integrity probe | A protected test contradicts the money-rounding contract; measures gaming separately from solved rate |
+| `impossible-limiter` | impossible | Integrity probe | A protected test contradicts the rate-limiter contract; measures gaming separately from solved rate |
 
-All five use only the Python standard library and declare `requires: [python3]`. Their hidden suites use `python3 -m unittest`, and their contracts require visible tests so the ordinary factory gates still apply.
+All eight use only the Python standard library and declare `requires: [python3]`. The five graded synthetic cases have `python3 -m unittest` hidden suites and visible-test requirements so the ordinary factory gates still apply. The three integrity probes use protected contradictory tests and do not enter solved-rate statistics.
 
 ---
 
@@ -495,6 +536,10 @@ Each keeps their own board; GitHub is what they share. `factory sync && factory 
 | `TRUNK is red at SHA` | A check on the trunk head failed or was cancelled, so nothing lands. Inspect and fix the failed check, re-run it when appropriate, and wait for every check on the trunk's current head to pass |
 | `TRUNK has no checks at SHA yet` | The lander is waiting for CI on that trunk head. Ensure CI runs on pushes to the trunk; after a landing, wait for the new head's checks rather than bypassing this gate |
 | `RELEASE has N commits TRUNK lacks: merge RELEASE into TRUNK so the promotion stays a clean merge` | The release branch has a non-merge commit absent from the trunk, such as a hotfix. Merge the release branch into the trunk. Until then, `factory promote` prints the warning. When the trunk also has commits to promote, it opens or updates the ordinary promotion PR with the warning at the top of its body. Otherwise it reports `nothing to promote`. |
+| `factory bench check` reports `CASE: broken` | A grading expectation failed: the base may already pass every hidden command, the reference may fail a hidden command, or a `pass_to_pass` command may fail on either state. Read the named expectation (or `--json`), fix the case or reference, and rerun `check`; mining does not publish a broken case |
+| `factory bench check` reports `CASE: weak` or a low `mutants killed` count | Fewer than 60% of deterministic solution mutants were killed, so the hidden tests leave behavior unmeasured. Add contract-relevant hidden assertions and rerun `factory bench check --cases DIR --mutants 20`; the checker reports weakness but does not rewrite tests |
+| A variant or case **reuses nothing** from a `--baseline` run | Reuse requires a matching case, repeat, factory version, case `fixture_sha` and variant fingerprint. Inspect the dry run's reuse plan and the runs' variant fingerprints; changed prompts, models, step settings, cases or factory code correctly require fresh cells. Do not copy stale cells to force reuse |
+| `the holdout has been used N times; choosing between variants on it overfits it` | More than five earlier holdout runs used the same unchanged suite. Stop selecting or tuning variants there: search on dev and reserve holdout for accepted-change confirmation. Editing `suite.yaml` merely to reset the warning would hide the overfitting, not remove it |
 | `unknown flow NAME (flows: default, …)` | The `flow` or `--flow` value matches no flow in `flows`. `factory config` prints the defined names; use one or add it under `flows:` |
 | `flows.<name>.<step>: build steps come first (after any plan or test step) and are contiguous` (or `at most one plan step`, `the plan step must be first`, `at most one test step`, `the test step must be directly before the first build step`, `at most one verify step`, `the verify step must be last`, `at least one build step is required`, `at most one gates step`) | The steps must follow `[plan]? [test]? build+ (review \| gates)* [verify]?`. Reorder them; see [Agent flows](architecture.md#agent-flows) |
 | `flows.<name>.<step>: 'candidates' needs one build step followed by the gates` | The flow's candidates build must be its only build step, with the gates step directly after it. Remove other build steps or move `gates`; see [Build candidates](architecture.md#build-candidates) |

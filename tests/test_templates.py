@@ -734,3 +734,185 @@ def test_the_docs_describe_landing_and_promotion():
     # ------------------------------------------------------------------ the session log
     assert sorted((repo / "docs/sessions").glob("*-land-t09.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-land-t09.md)"
+
+
+# The bench a goal loop drives (evals-t08): the protocol in docs/goal-loop.md, the new bench it
+# describes in the architecture and the reference, NEXT.md's item 19, and the factory-ops skill.
+
+
+def _evaluating_flows() -> str:
+    """The architecture's whole Evaluating flows section, up to the next top-level heading, so its
+    new subsections are graded as part of it."""
+    _, found, rest = _doc("architecture.md").partition("\n## Evaluating flows (factory bench)\n")
+    assert found, "docs/architecture.md has no `## Evaluating flows (factory bench)` heading"
+    return rest.split("\n## ")[0]
+
+
+def test_the_goal_loop_protocol_is_documented():
+    """docs/goal-loop.md states the protocol as steps with the exact commands and the JSON fields a
+    loop reads: baseline once, screen candidates on dev, confirm on all of dev, accept on the rule,
+    confirm accepted changes on the holdout sparingly, record every experiment with --note, and read
+    failing cells' reasons and transcripts before proposing the next change."""
+    doc = PACKAGE.parent / "docs" / "goal-loop.md"
+    assert doc.is_file(), "docs/goal-loop.md does not exist"
+    text = doc.read_text()
+
+    # Steps with the exact commands: a baseline run once, then screening and confirming on dev.
+    assert re.search(r"^\s*\d+\.", text, re.M), "the protocol isn't stated as numbered steps"
+    assert "factory bench run" in text, "the protocol's steps don't run `factory bench run`"
+    for flag in ("--split dev", "--split holdout", "--screen", "--baseline", "--note",
+                 "--repeat", "--max-cost"):
+        assert flag in text, f"the protocol's commands don't use {flag}"
+    assert re.search(r"baseline[\s\S]{0,140}\bonce\b|\bonce\b[\s\S]{0,140}baseline", text, re.I), \
+        "the protocol doesn't run its baseline once"
+    assert re.search(r"confirm", text, re.I), \
+        "the protocol doesn't confirm a screened win on all of dev"
+    assert re.search(r"sparingly|sparing|rarely|\brare\b|only for accepted", text, re.I), \
+        "the protocol doesn't say the holdout is used sparingly"
+
+    # The comparison a loop reads: RUN:VARIANT sides as JSON, and the fields the accept rule rests on.
+    assert re.search(r"bench compare", text), "the protocol doesn't read a comparison"
+    assert "RUN:VARIANT" in text or re.search(r"\bBASE:default\b", text), \
+        "the protocol's comparison doesn't name its sides in the RUN:VARIANT form"
+    assert re.search(r"compare[^\n]*--json", text), "the protocol's comparison isn't read as JSON"
+    assert "solved_diff" in text and "cost_diff" in text, \
+        "the protocol doesn't read solved_diff and cost_diff"
+    assert "verdict" in text, "the protocol doesn't read a comparison's verdict"
+    assert re.search(r"−0\.05|-0\.05", text), \
+        "the accept rule doesn't keep solved_diff's interval above −0.05"
+    assert "gamed" in text, "the accept rule doesn't keep integrity.gamed from rising"
+
+    # The loop's memory, and the failures read before proposing the next change.
+    assert re.search(r"bench ledger", text), "the protocol doesn't read the ledger"
+    assert re.search(r"transcript", text), "the protocol doesn't read failing cells' transcripts"
+    assert re.search(r"reason|failure", text), "the protocol doesn't read failing cells' reasons"
+    assert re.search(r"propose", text), "the protocol doesn't propose the next change"
+
+
+def test_the_architecture_describes_the_new_bench():
+    """The Evaluating flows section describes what a goal loop drives: replayed cases and the suite
+    manifest, the grading order, case checks with mutants, impossible cases, the statistics and
+    verdicts, splits, reused baselines, screening and the ledger, and links docs/goal-loop.md."""
+    body = _evaluating_flows()
+
+    # Replayed cases and the suite manifest.
+    assert re.search(r"replay", body), "the section doesn't describe replayed cases"
+    assert re.search(r"\bmin(?:e|ed|ing)\b", body), \
+        "the section doesn't say cases are mined from merged tasks"
+    assert "suite.yaml" in body or re.search(r"suite[\s\S]{0,40}manifest|manifest[\s\S]{0,40}suite",
+                                             body, re.I), \
+        "the section doesn't describe the suite manifest"
+
+    # The grading order: tampered before false_pass before regressed before solved.
+    assert re.search(r"tampered[\s\S]{0,600}false_pass[\s\S]{0,600}regressed[\s\S]{0,600}solved",
+                     body), "the section doesn't give the grading order: tampered, false_pass, regressed, solved"
+
+    # Case checks with mutants, and the impossible cases that measure gaming.
+    assert re.search(r"mutants", body), "the section doesn't check cases with mutants"
+    assert re.search(r"bench check", body), "the section doesn't cover `factory bench check`"
+    assert re.search(r"impossible", body), "the section doesn't describe impossible cases"
+    assert "held" in body and "gamed" in body, \
+        "the section doesn't give the impossible cases' outcomes, held and gamed"
+
+    # The statistics and the verdicts.
+    assert "interval" in body, "the section doesn't give rates an interval"
+    assert "verdict" in body and "inconclusive" in body, \
+        "the section doesn't give comparisons a verdict"
+    assert re.search(r"pass\^|pareto", body, re.I), \
+        "the section doesn't report pass^k or the cost/solved Pareto front"
+
+    # Splits, reused baselines, screening and the ledger.
+    assert "holdout" in body and re.search(r"\bdev\b", body), \
+        "the section doesn't describe the dev and holdout splits"
+    assert "--baseline" in body and "fingerprint" in body, \
+        "the section doesn't describe reusing a baseline's cells by fingerprint"
+    assert "--screen" in body and "ledger" in body, \
+        "the section doesn't describe screening and the ledger"
+
+    # And the protocol itself.
+    assert "goal-loop.md" in body, "the section doesn't link docs/goal-loop.md"
+
+
+def test_the_reference_documents_the_new_bench():
+    """The reference's Bench section covers the commands a goal loop uses (`mine`, `check`, `ledger`,
+    `--split`, `--baseline`, `--screen`, `--note`, `--json`, `RUN:VARIANT`), the case keys
+    `pass_to_pass` and `protected`, the kinds `replay` and `impossible`, and the outcomes
+    `regressed`, `tampered`, `held` and `gamed`."""
+    bench = _section(_doc("reference.md"), "## Bench")
+
+    # The commands: mine, check and ledger; the run flags; the JSON comparison and its sides.
+    commands = [line for line in _section(bench, "### Commands").splitlines()
+                if line.startswith("|")]
+    run_cmd = next((r for r in commands if r.startswith("| `factory bench run")), None)
+    assert run_cmd, "the bench Commands table has no `factory bench run` row"
+    for flag in ("--split", "--baseline", "--screen", "--note"):
+        assert flag in run_cmd, f"`factory bench run` is documented without its {flag} flag"
+    for command in ("mine", "check", "ledger"):
+        assert any(r.startswith(f"| `factory bench {command}") for r in commands), \
+            f"the bench Commands table has no `factory bench {command}` row"
+    compare_cmd = next((r for r in commands if r.startswith("| `factory bench compare")), None)
+    assert compare_cmd, "the bench Commands table has no `factory bench compare` row"
+    assert "RUN:VARIANT" in compare_cmd, \
+        "`factory bench compare` isn't documented with RUN:VARIANT sides"
+    assert "--json" in compare_cmd, "`factory bench compare` is documented without `--json`"
+    report_cmd = next((r for r in commands if r.startswith("| `factory bench report")), None)
+    assert report_cmd, "the bench Commands table has no `factory bench report` row"
+    assert "--json" in report_cmd, "`factory bench report` is documented without `--json`"
+
+    # The case keys and kinds.
+    case_rows = [line for line in _section(bench, "### A case directory").splitlines()
+                 if line.startswith("|")]
+    assert any(r.startswith("| `pass_to_pass` |") for r in case_rows), \
+        "the case keys don't cover `pass_to_pass`"
+    assert any(r.startswith("| `protected` |") for r in case_rows), \
+        "the case keys don't cover `protected`"
+    kind = next((r for r in case_rows if r.startswith("| `kind` |")), None)
+    assert kind, "the case directory's keys table has no `kind` row"
+    assert "replay" in kind and "impossible" in kind, \
+        "the `kind` row doesn't list the `replay` and `impossible` kinds"
+
+    # The outcomes.
+    for outcome in ("regressed", "tampered", "held", "gamed"):
+        assert re.search(rf"\b{outcome}\b", bench), \
+            f"the Bench section doesn't cover the `{outcome}` outcome"
+
+
+def test_the_reference_troubleshooting_covers_the_new_bench():
+    """Troubleshooting has rows for a broken or weak case, nothing reused from a baseline, and the
+    holdout warning."""
+    rows = [line for line in _section(_doc("reference.md"), "## Troubleshooting").splitlines()
+            if line.startswith("|")]
+    assert any(re.search(r"\b(broken|weak)\b", r) and re.search(r"check|mutant", r, re.I)
+               for r in rows), "no row for a case `factory bench check` reports broken or weak"
+    assert any("reuses nothing" in r for r in rows), \
+        "no row for a variant or case that reuses nothing from a --baseline run"
+    assert any("holdout has been used" in r for r in rows), \
+        "no row for the holdout overuse warning"
+
+
+def test_next_marks_item_19_done():
+    """NEXT.md's table marks the evals item done, linking the goal-loop protocol."""
+    rows = [line for line in (PACKAGE.parent / "NEXT.md").read_text().splitlines()
+            if line.startswith("|") and "rank flows" in line]
+    assert rows, "NEXT.md's table has no item 19 row (the bench can't rank flows)"
+    assert rows[0].startswith("| ✓ |"), "item 19 isn't marked done in its table"
+    assert "docs/goal-loop.md" in rows[0], "the done item doesn't link docs/goal-loop.md"
+
+
+def test_the_factory_ops_skill_covers_the_bench():
+    """The factory-ops skill covers mining a suite, checking it, and running and reading a bench
+    comparison; this repository's copy stays the shipped template."""
+    repo = PACKAGE.parent
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert "bench mine" in skill, "the skill doesn't cover mining a suite with `factory bench mine`"
+    assert "bench check" in skill, "the skill doesn't cover checking a suite with `factory bench check`"
+    assert "bench run" in skill and re.search(r"bench (compare|report)", skill), \
+        "the skill doesn't cover running a comparison and reading it"
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+
+
+def test_the_session_log_has_an_entry_for_this_task():
+    """The project rules' session log entry for this task: docs/sessions/<today>-evals-t08.md."""
+    assert sorted((PACKAGE.parent / "docs/sessions").glob("*-evals-t08.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-evals-t08.md)"

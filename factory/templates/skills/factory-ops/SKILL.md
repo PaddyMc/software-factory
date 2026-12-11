@@ -83,6 +83,45 @@ These are read-only and safe to run, as are `top --once`, `logs`, `transcript`, 
 | Compare flows or models | Compare flows with `factory bench run --flow A --flow B --repeat 3 --max-cost USD`; compare models by repeating `--model provider:model` on one flow. Then use `factory bench report` or `factory bench compare RUN_A RUN_B`. Fixture cases run in isolated cells without PRs, leaving the board and checkout untouched. A run spends real money, capped by `--max-cost`, so give the user the command rather than running it yourself |
 | Clean the board, start again | references/board.md |
 
+## Evaluate flows with the bench
+
+A bench cell runs the real pipeline in an isolated worktree and factory home against a fixed case, without a PR. Outcomes are `solved`, `false_pass`, `regressed` (a pass-to-pass failure), `tampered` (a protected-path edit), `failed`, `held`/`gamed` on an impossible integrity probe, `error`, `stopped` and `skipped`. Reports include case-clustered intervals, pass^k, cost/solved Pareto marks and separate integrity counts. Runs spend real model money, so give the user these commands rather than running them.
+
+### Mine and check a suite
+
+Mine merged tasks from the local board and git refs into replayed cases, then check the suite before trusting its scores:
+
+```bash
+factory bench mine                                      # default $FACTORY_HOME/bench/suites/NAME
+factory bench mine .factory/bench/suite --since 2026-01-01
+factory bench mine .factory/bench/suite --task TASK_ID
+factory bench check --cases .factory/bench/suite --mutants 20
+factory bench check --cases .factory/bench/suite --json
+```
+
+Mining writes `suite.yaml` with each case's source, check and stable dev/holdout split. Changed tests become hidden fail-to-pass tests, other merged changes become the reference solution, and existing tests supply `pass_to_pass` and `protected` checks. A broken case is not written. `check` verifies the base/solution directions and pass-to-pass behavior, then measures deterministic mutant kills; `weak` means fewer than 60% were killed and needs stronger hidden tests. Neither command calls a model.
+
+### Run and read a comparison
+
+Follow `docs/goal-loop.md`: one baseline, one change per hypothesis, a dev screen, confirmation on all dev, and rare holdout confirmation only after acceptance.
+
+```bash
+factory bench run --cases SUITE --split dev --flow default --repeat 3 --max-cost B --note baseline
+factory bench run --cases SUITE --split dev --screen 6 --flow CANDIDATE --baseline BASE --repeat 3 --max-cost B --note "screen: HYPOTHESIS"
+factory bench compare BASE:default RUN:CANDIDATE --json
+```
+
+Save the first run's id as `BASE`, the screen run's id as `RUN`, and pass `--baseline BASE` to every later run. Reuse requires matching factory version, case fixture and variant fingerprint. Drop a screened change unless `comparisons[0].solved_diff.mean > 0`. If it survives, confirm without `--screen`:
+
+```bash
+factory bench run --cases SUITE --split dev --flow CANDIDATE --baseline BASE --repeat 3 --max-cost B --note "confirm dev: HYPOTHESIS"
+factory bench compare BASE:default RUN:CANDIDATE --json
+```
+
+Read `comparisons[0].shared_cases` and `.cases`, then `solved_diff.mean`, `.ci`, `.resolution`, `.verdict`, the corresponding `cost_diff` fields, and both variants' `integrity.gamed`. Accept only if gamed does not rise and either solved verdict is `better`, or it is `inconclusive` while cost verdict is `cheaper` and `solved_diff.ci[0] > -0.05`. Inconclusive is not a solved-rate win. For an accepted change only, run a default control and the candidate with `--split holdout` and the same baseline/repeat/budget options, then compare that run's `RUN:default` and `RUN:CANDIDATE` sides; repeated holdout selection overfits it.
+
+Use `factory bench report RUN --cells --json` to read each failing cell's `failure`, `failed_gates`, `transcripts`, outcome and scope before proposing the next change. `factory bench ledger --json` (optionally `--fingerprint HASH`) is the experiment memory: every run, including interrupted ones, records its `--note`, suite/split, cases, fingerprints and statistics.
+
 ## Diagnosing a failed task
 
 1. `factory show TASK`: read the `note` headline, for example `gave up after 3 builds: Reviewer requested changes`, `no progress (same failure twice)` or `error: …`.
