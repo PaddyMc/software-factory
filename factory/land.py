@@ -11,9 +11,28 @@ from pathlib import Path
 from typing import Callable
 
 from . import ci, config as C, contracts, gates as G, lander, prbody, sandbox as S, stack
-from .db import DB
+from .db import DB, pid_alive
 from .pipeline import Stopped, git, remove_worktree
 from .stack import PR_NUMBER, comment
+
+
+def fix_blocker(row, cfg: C.Config) -> str | None:
+    """The blocker a fix-flow run can address, in the wording used by land's events."""
+    if row["status"] == "conflict":
+        return f"a conflict with {row['base_ref'] or cfg.trunk}"
+    if row["status"] == "ci_failed":
+        match = re.search(r"CI fails on its head: (.*?): `factory run ", row["note"] or "")
+        checks = match.group(1) if match else ""
+        return f"failing CI ({checks})" if checks else "failing CI"
+    if row["status"] == "changes_requested" and row["land_hold"] is not None:
+        return "the lander's hold"
+    return None
+
+
+def fix_cap_note(row) -> str:
+    """The stable board note doubles as the marker that its PR comment was posted."""
+    return (f"fixed {row['land_fixes']} times by factory land: fix it by hand or "
+            f"factory run {row['id']}")
 
 
 def readiness(row, task, pr: dict, cfg) -> tuple[str, str | None]:
@@ -22,6 +41,9 @@ def readiness(row, task, pr: dict, cfg) -> tuple[str, str | None]:
     The verdict is ``ready``, ``waits`` (the factory can make progress later), or ``human`` (a person must
     decide). Reasons are deliberately ordered so a dry run reports the first thing blocking the landing.
     """
+    if cfg.land is not None and fix_blocker(row, cfg) is not None and \
+            row["land_fixes"] >= cfg.land.max_fixes:
+        return "human", f"fixed {row['land_fixes']} times by factory land"
     if row["status"] != "pr_open":
         return "waits", f"{row['status']}: {row['note'] or ''}"
     if pr.get("state") != "OPEN":
@@ -270,9 +292,65 @@ def _capped(task_id: str, report: str) -> str:
     return prbody.cap(report, prbody.BLOCK_LIMIT, f"factory show {task_id} --role land --step review")
 
 
-def _comment(root: Path, url: str, body: str, log: Callable[[str], None], task_id: str) -> None:
-    if not comment(root, url, body):
+def _comment(root: Path, url: str, body: str, log: Callable[[str], None], task_id: str) -> bool:
+    posted = comment(root, url, body)
+    if not posted:
         log(f"{task_id}: couldn't post the PR comment")
+    return posted
+
+
+class Fixes:
+    """The fix children started by one land process, supervised only while it watches."""
+
+    def __init__(self, db: DB, root: Path, cfg: C.Config, launch: Callable,
+                 log: Callable[[str], None] = event):
+        self.db, self.root, self.cfg = db, root, cfg
+        self.launch, self.log = launch, log
+        self.children = {}
+
+    def reap(self) -> None:
+        """Report each finished child and release its slot before another fix is started."""
+        for task_id, child in list(self.children.items()):
+            if child.poll() is None:
+                continue
+            row = self.db.task(task_id)
+            self.log(f"{task_id}: fix finished: {row['status'] if row is not None else 'unknown'}")
+            if row is not None and row["pid"] == getattr(child, "pid", None):
+                self.db.update(task_id, pid=None)
+            del self.children[task_id]
+
+    def start(self, entries: list[tuple]) -> None:
+        """Start eligible fixes in plan order, after the pass has landed everything ready."""
+        for task, old_row, pr in entries:
+            row = self.db.task(task.id)
+            if row is None or not row["pr_url"]:
+                continue
+            blocker = fix_blocker(row, self.cfg)
+            if blocker is None:
+                continue
+            if row["land_fixes"] >= self.cfg.land.max_fixes:
+                note = fix_cap_note(row)
+                if row["note"] != note and _comment(self.root, row["pr_url"], note, self.log, task.id):
+                    self.db.update(task.id, note=note)
+                continue
+            child = self.children.get(task.id)
+            if child is not None and child.poll() is None:
+                continue
+            if row["pid"] and pid_alive(row["pid"]):
+                continue
+            running = sum(kid.poll() is None for kid in self.children.values())
+            if running >= self.cfg.land.fix_parallel:
+                continue
+            args = ["--flow", "fix", "--quiet", "--max-cost", str(self.cfg.land.fix_max_cost),
+                    "--max-attempts", "2"]
+            try:
+                child = self.launch(task.id, args)
+            except Exception as e:
+                self.log(f"{task.id}: couldn't start a fix: {type(e).__name__}: {e}")
+                continue
+            self.children[task.id] = child
+            self.db.update(task.id, land_fixes=self.db.task(task.id)["land_fixes"] + 1)
+            self.log(f"{task.id}: fixing {blocker} (pid {getattr(child, 'pid', '?')})")
 
 
 def _hold(root: Path, db: DB, task_id: str, url: str, head: str, report: str, cfg: C.Config,

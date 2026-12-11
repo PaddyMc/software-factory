@@ -86,11 +86,15 @@ class LifecycleModel(ScriptedModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         system = next(m.content for m in messages if isinstance(m, SystemMessage))
         if "You are the LANDER" not in system:
-            return super()._generate(messages, stop, run_manager, **kwargs)
+            result = super()._generate(messages, stop, run_manager, **kwargs)
+            # `_calls` is role-run evidence here: a verifier's read is not another verification.
+            if "You are the VERIFIER" in system and result.generations[0].message.tool_calls:
+                self.plays["_calls"].pop()
+            return result
         brief = "\n".join(m.content for m in messages if not isinstance(m, AIMessage))
         head = re.search(r"\b[0-9a-f]{40}\b", brief).group(0)
         verdict = self.plays["_land"].pop(0) if self.plays.get("_land") else "MERGE"
-        self.plays["_landed"].append((head, verdict))
+        self.plays.setdefault("_landed", []).append((head, verdict))
         self.plays["_calls"].append(("LANDER", head))
         finding = ("- [minor] The change matches its contract." if verdict == "MERGE" else
                    "- [major] src/demo-t03.txt:1: this module needs rework before it lands.")

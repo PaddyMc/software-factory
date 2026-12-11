@@ -13,7 +13,7 @@ import webbrowser
 from pathlib import Path
 
 from . import config as C
-from . import contracts, factory_home, github, land, promote, repo_root, version
+from . import contracts, factory_home, github, land, promote, repo_root, scheduler, version
 from . import gates as G
 from . import sandbox as S
 from . import observe
@@ -267,7 +267,7 @@ def cmd_run_one(a) -> int:
     else:
         db.update(task.id, status="queued", branch=f"factory/{task.id}", base_ref=pr_base, base_sha=base_sha,
                   trunk=trunk, stacked_on=",".join(stacked) or None, candidate_sha=None, pr_url=None,
-                  land_hold=None, land_holds=0, attempts=0, note=None, progress=None)
+                  land_hold=None, land_holds=0, land_fixes=0, attempts=0, note=None, progress=None)
     db.claim(task.id, os.getpid())
 
     def _stopped(signum, frame):
@@ -559,8 +559,9 @@ def _refresh(db) -> None:
                 db.update(row["id"], status="abandoned", land_hold=None, note="PR closed without merge")
             # A stacked PR is checked against its dependency by restack below, not by GitHub.
             elif pr.get("mergeable") == "CONFLICTING" and is_open and not row["stacked_on"]:
-                db.update(row["id"], status="conflict",
-                          note=f"its PR conflicts with {row['base_ref']}: `factory run {row['id']}` resolves it")
+                if row["note"] != land.fix_cap_note(row):
+                    db.update(row["id"], status="conflict",
+                              note=f"its PR conflicts with {row['base_ref']}: `factory run {row['id']}` resolves it")
                 print(f"{row['id']}: conflicts with {row['base_ref']} (`factory run {row['id']}` resolves them)",
                       file=sys.stderr)
             elif is_open and pr.get("headRefOid"):
@@ -588,14 +589,16 @@ def _refresh(db) -> None:
                     if reqs is not None:
                         logins = ", ".join("@" + l for l in dict.fromkeys(reviews._login(r) for r in reqs))
                         if reqs and status_now != "changes_requested":
-                            db.update(row["id"], status="changes_requested",
-                                      note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
+                            if row["note"] != land.fix_cap_note(row):
+                                db.update(row["id"], status="changes_requested",
+                                          note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
                             print(f"{row['id']}: changes requested by {logins} (`factory run {row['id']}` addresses them)",
                                   file=sys.stderr)
                             status_now = "changes_requested"
                         elif reqs and status_now == "changes_requested":
-                            db.update(row["id"],
-                                      note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
+                            if row["note"] != land.fix_cap_note(row):
+                                db.update(row["id"],
+                                          note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
                         elif reqs == [] and status_now == "changes_requested" and row["land_hold"] is None:
                             db.update(row["id"], status="pr_open", note=None)
                             print(f"{row['id']}: no review requests changes now", file=sys.stderr)
@@ -651,6 +654,7 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
     if not _claim_land(home):
         return 1
     db = open_db(home)
+    fixes = land.Fixes(db, root, cfg, scheduler.default_launch(root), log=land.event)
     reasons: dict[str, str] = {}
     refused = False
     previous = None
@@ -664,6 +668,8 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
         pass                         # a caller embedded off the main thread can't install handlers
 
     def one_pass() -> land.PassResult:
+        if a.watch:
+            fixes.reap()
         _refresh(db)                 # exactly the refresh factory status --refresh performs
         entries = []
         for task in ordered:
@@ -675,8 +681,10 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
                 entries.append((task, row, pr))
         if not entries:
             land.event("no open factory PRs")
-        return land.run_pass(db, root, home, cfg, entries, refresh=lambda: _refresh(db),
-                             model=a.model, no_sandbox=a.no_sandbox, log=land.event, reasons=reasons)
+        result = land.run_pass(db, root, home, cfg, entries, refresh=lambda: _refresh(db),
+                               model=a.model, no_sandbox=a.no_sandbox, log=land.event, reasons=reasons)
+        fixes.start(entries)
+        return result
 
     try:
         while True:
@@ -759,10 +767,15 @@ def cmd_land(a) -> int:
             if pr.get("state") != "OPEN":
                 continue
             verdict, reason = land.readiness(row, task, pr, cfg)
+            blocker = land.fix_blocker(row, cfg)
             if verdict == "waits" and reason == f"behind {cfg.trunk}":
                 reason = f"{reason} (land replays it)"
-            detail = "ready" if verdict == "ready" else \
-                f"waits: {reason}" if verdict == "waits" else f"waits for a human: {reason}"
+            if verdict == "waits" and blocker is not None and row["land_fixes"] < cfg.land.max_fixes \
+                    and not (row["pid"] and pid_alive(row["pid"])):
+                detail = f"would fix: {blocker}"
+            else:
+                detail = "ready" if verdict == "ready" else \
+                    f"waits: {reason}" if verdict == "waits" else f"waits for a human: {reason}"
             print(f"{task.id:<30} {detail} {row['pr_url']}")
             printed += 1
     finally:
