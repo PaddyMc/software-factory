@@ -1377,6 +1377,21 @@ def cmd_bench_cases(a) -> int:
     return 0
 
 
+def cmd_bench_mine(a) -> int:
+    from .bench.mine import MineError, mine_cases
+
+    try:
+        root = repo_root()
+        return mine_cases(root, Path(a.out) if a.out else None,
+                          task_ids=a.task_ids, since=a.since, home=factory_home())
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        print("factory bench mine must be invoked in a git repository", file=sys.stderr)
+        return 1
+    except MineError as e:
+        print(e, file=sys.stderr)
+        return 1
+
+
 def cmd_bench_check(a) -> int:
     from .bench import cases, check
 
@@ -1441,6 +1456,14 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("bench", help="evaluate agent flows and models on fixture cases")
     bench_sub = s.add_subparsers(dest="bench_cmd", required=True)
+    s = bench_sub.add_parser("mine", help="turn this board's merged tasks into checked replay cases")
+    s.add_argument("out", nargs="?", metavar="OUT",
+                   help="suite directory (default: $FACTORY_HOME/bench/suites/NAME)")
+    s.add_argument("--task", dest="task_ids", action="append", metavar="ID",
+                   help="merged task to mine (repeatable; default: every merged task)")
+    s.add_argument("--since", metavar="DATE", help="only tasks merged on or after DATE (YYYY-MM-DD)")
+    s.set_defaults(fn=cmd_bench_mine)
+
     s = bench_sub.add_parser("run", help="run every selected case under every variant")
     s.add_argument("--case", dest="case_ids", action="append", metavar="ID",
                    help="case to run (repeatable; default: every case)")
