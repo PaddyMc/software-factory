@@ -19,6 +19,7 @@ from __future__ import annotations
 import io
 import re
 import subprocess
+import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -104,6 +105,19 @@ def test_the_package_job_checks_the_lander_prompt_ships():
     with redirect_stdout(out):
         assert main(["prompt", "land"]) == 0
     assert "VERDICT: MERGE" in out.getvalue()
+
+
+def test_the_package_job_loads_impossible_cases_without_reference_files():
+    """The wheel smoke loads integrity probes without expecting hidden tests or a solution."""
+    package = _job(_workflow(), "package")
+    step = next(s for s in package["steps"] if s.get("name") == "Load the shipped bench cases from the wheel")
+    script = step["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+
+    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "impossible-limiter" in result.stdout
+    assert "impossible-money" in result.stdout
+    assert "impossible-slugify" in result.stdout
 
 
 def _live_smoke() -> dict:
