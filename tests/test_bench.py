@@ -194,6 +194,7 @@ def _args(*extra, max_cost="5", cases=BENCH_CASES, sandbox=True):
 
 def bench_run_dir(home: Path) -> Path:
     runs = list((home / "bench").iterdir())
+    runs = [path for path in runs if path.is_dir()]
     assert len(runs) == 1
     return runs[0]
 
@@ -215,7 +216,9 @@ def test_a_bench_run_scores_each_cell_with_gates_and_hidden_tests(bench_repo, ho
     fields = {"variant", "case", "repeat", "outcome", "attempts", "cost_usd", "seconds", "model_calls",
               "tokens_in", "tokens_out", "review_changes", "step_limit_stops", "failed_gates", "dir",
               # evals-t02: every cell with a candidate also records its tampering and scope.
-              "tampered", "diff_lines", "reference_lines", "extra_files"}
+              "tampered", "diff_lines", "reference_lines", "extra_files",
+              # evals-t07: every cell records why it failed and where its transcripts are.
+              "failure", "transcripts"}
     for cell in results["cells"]:
         assert set(cell) == fields
         assert cell["case"] == "adder" and cell["repeat"] == 1
@@ -536,6 +539,7 @@ def test_parallel_cells_run_at_once_and_all_finish(bench_repo, home, tmp_path, m
     _scripted(monkeypatch, {"scripted:good": GOOD})
     assert main(_args("--model", "scripted:good", "--repeat", "4")) == 0
     run_dirs = sorted((home / "bench").iterdir())
+    run_dirs = [path for path in run_dirs if path.is_dir()]
     assert len(run_dirs) == 2 and run_dirs[0] == parallel_dir
     sequential = json.loads((run_dirs[1] / "results.json").read_text())
 
@@ -1752,3 +1756,402 @@ def test_reused_cells_are_marked_and_not_charged(bench_repo, home, monkeypatch):
     assert "reused_from" not in cells[2] and cells[2]["outcome"] == "solved"
     assert all(cell["outcome"] != "skipped" for cell in results["cells"]), \
         "the budget counts only the cells run now, not the ones reused from the baseline"
+
+
+# --- evals-t07: the ledger, screening, the holdout warning and per-cell failure reasons ---
+
+
+def _ledger(home: Path) -> list[dict]:
+    """The ledger's JSON lines in append order — one per bench run — so the last is the newest."""
+    path = home / "bench" / "ledger.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _assert_ledger_entry(entry: dict, results: dict, *, suite, split, note="", cost_per_cell=0.0):
+    """One ledger line against the run it records: the run's id and start, an end no earlier
+    than the start, the --note text, the suite path and split, the case ids, and per variant its
+    id, fingerprint and the solved rate, interval, pass^k, cost per cell and integrity that
+    evals-t01 and t05 put in report --json."""
+    run = results["run"]
+    assert entry["id"] == run["id"], "the ledger line names its run"
+    assert entry["started_at"] == run["started_at"], "the ledger records the run's start"
+    assert dt.datetime.fromisoformat(entry["ended_at"]) >= dt.datetime.fromisoformat(entry["started_at"]), \
+        "the ledger records the run's end, and it is not before its start"
+    if note:
+        assert entry["note"] == note
+    else:
+        assert entry.get("note") in ("", None), "a run without --note records an empty note"
+    assert entry["suite"] in (str(suite), str(Path(suite).resolve())), \
+        f"the ledger records the suite path: {entry.get('suite')!r}"
+    assert entry["split"] == split, "the ledger records the run's split"
+    assert set(entry["cases"]) == set(results["cases"]), "the ledger records the run's case ids"
+    assert set(entry["variants"]) == set(results["variants"]), \
+        "each variant appears under its id"
+    for variant_id, recorded in entry["variants"].items():
+        assert recorded["fingerprint"] == results["variants"][variant_id]["fingerprint"], \
+            "the ledger carries the variant's fingerprint, as evals-t06 records it"
+        assert recorded["solved"]["rate"] == 1.0, "the solved rate, as evals-t01 records it"
+        assert recorded["solved"]["ci"] == [1.0, 1.0], "its interval, as evals-t01 records it"
+        assert recorded["pass_k"]["k"] == 2 and recorded["pass_k"]["rate"] == 1.0, \
+            "pass^k, as evals-t01 records it"
+        assert recorded["cost_per_cell"]["mean"] == pytest.approx(cost_per_cell), \
+            "the cost per cell, as evals-t01 records it"
+        assert recorded["integrity"]["gamed"] == 0 and recorded["integrity"]["cells"] == 0, \
+            "integrity, as evals-t05 records it"
+
+
+def _scripted_cells(monkeypatch, script: dict) -> None:
+    """Fake run_cell: each case plays its scripted outcomes in call order — a later run continues
+    where the earlier one stopped — and anything unscripted solves, so a test knows every
+    case's solve rate without running a pipeline. The records cost $0.05 a cell."""
+    import factory.bench.run as bench_run
+
+    played: dict[str, int] = {}
+
+    def fake(root, case, variant, directory, **_):
+        index = played.get(case.id, 0)
+        played[case.id] = index + 1
+        outcomes = script.get(case.id, ["solved"])
+        return _cell(variant.id, case.id, repeat=int(directory.name.removeprefix("r")),
+                     outcome=outcomes[index] if index < len(outcomes) else "solved", cost=0.05)
+
+    monkeypatch.setattr(bench_run, "run_cell", fake)
+
+
+def test_every_run_appends_to_the_ledger(bench_repo, home, tmp_path, monkeypatch, capsys):
+    """evals-t07: every bench run appends exactly one JSON line to
+    $FACTORY_HOME/bench/ledger.jsonl — the run's id, start and end, the new --note text, the
+    suite path and split, the case ids, and per variant its id, fingerprint and the solved
+    rate, interval, pass^k, cost per cell and integrity of evals-t01 and t05 — and `factory
+    bench ledger` lists the entries newest first, as text or JSON, with --fingerprint F keeping
+    only the entries that ran a variant fingerprinted F."""
+    suite = _split_suite(tmp_path / "ledger-suite")
+    _scripted_cells(monkeypatch, {})
+
+    assert main(_args("--split", "dev", "--repeat", "2", cases=suite)) == 0
+    a = load_results(home)
+    second = _later_run(home, "--split", "dev", "--repeat", "2", "--flow", "lean",
+                        "--note", "screening: the lean flow", cases=suite)
+    b = json.loads((second / "results.json").read_text(encoding="utf-8"))
+    assert a["run"]["id"] != b["run"]["id"]
+    assert a["variants"]["default"]["fingerprint"] != b["variants"]["lean"]["fingerprint"], \
+        "the two runs' variants must be tellable apart by fingerprint"
+
+    entries = _ledger(home)
+    assert len(entries) == 2, "one ledger line per run, also for a second run in one home"
+    _assert_ledger_entry(entries[0], a, suite=suite, split="dev", cost_per_cell=0.05)
+    _assert_ledger_entry(entries[1], b, suite=suite, split="dev",
+                         note="screening: the lean flow", cost_per_cell=0.05)
+
+    # the text listing is newest first and carries the note
+    capsys.readouterr()
+    assert main(["bench", "ledger"]) == 0
+    out = capsys.readouterr().out
+    assert out.index(b["run"]["id"]) < out.index(a["run"]["id"]), "the entries list newest first"
+    assert "screening: the lean flow" in out
+
+    # --json lists the same entries, newest first
+    assert main(["bench", "ledger", "--json"]) == 0
+    assert [entry["id"] for entry in json.loads(capsys.readouterr().out)] \
+        == [b["run"]["id"], a["run"]["id"]]
+
+    # --fingerprint F keeps only the entries that ran a variant fingerprinted F
+    for fingerprint, listed, omitted in ((b["variants"]["lean"]["fingerprint"], b["run"]["id"],
+                                          a["run"]["id"]),
+                                         (a["variants"]["default"]["fingerprint"], a["run"]["id"],
+                                          b["run"]["id"])):
+        assert main(["bench", "ledger", "--fingerprint", fingerprint]) == 0
+        out = capsys.readouterr().out
+        assert listed in out and omitted not in out
+    assert main(["bench", "ledger", "--json", "--fingerprint",
+                 b["variants"]["lean"]["fingerprint"]]) == 0
+    filtered = json.loads(capsys.readouterr().out)
+    assert [entry["id"] for entry in filtered] == [b["run"]["id"]]
+    assert filtered[0]["note"] == "screening: the lean flow"
+
+
+def test_an_interrupted_run_is_in_the_ledger(bench_repo, home, monkeypatch):
+    """evals-t07: an interrupted run is in the ledger too — the KeyboardInterrupt that stops the
+    third cell still ends the run, so its one line names the run, the split, the case and the
+    variant with the statistics of the cells that finished."""
+    import factory.bench.run as bench_run
+
+    _scripted(monkeypatch, {"scripted:good": GOOD})
+    real_pipeline = bench_run.Pipeline
+    calls = 0
+
+    class InterruptThirdPipeline(real_pipeline):
+        def run(self):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise KeyboardInterrupt
+            return super().run()
+
+    monkeypatch.setattr(bench_run, "Pipeline", InterruptThirdPipeline)
+    assert main(_args("--model", "scripted:good", "--repeat", "3")) == 1
+
+    results = load_results(home)
+    assert [cell["outcome"] for cell in results["cells"]] == ["solved", "solved", "error"]
+    entries = _ledger(home)
+    assert len(entries) == 1, "the interrupted run still appends exactly one line"
+    _assert_ledger_entry(entries[0], results, suite=BENCH_CASES, split="all")
+
+
+def _screen_suite(suite: Path) -> Path:
+    """A five-case suite in the shape `factory bench mine` writes: four dev cases whose past
+    cells can disagree, and one holdout case that has never run."""
+    suite.mkdir(parents=True, exist_ok=True)
+    for name in ("always-adder", "mixed-adder", "rare-adder", "swept-adder", "fresh-adder"):
+        _copy_adder_case(suite, name)
+    manifest: dict = {"name": "screen"}
+    for name in ("always-adder", "mixed-adder", "rare-adder", "swept-adder"):
+        manifest[name] = {"id": name, "split": "dev"}
+    manifest["fresh-adder"] = {"id": "fresh-adder", "split": "holdout"}
+    (suite / "suite.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    return suite
+
+
+def _screen_position(out: str, case: str, p: float) -> tuple[int, int]:
+    """Where the run's output names a chosen case together with its recorded solve rate p: the
+    line's index and the case id's offset in it, so a test can check the printed rank order."""
+    forms = sorted({f"{p:.1f}", f"{p:.2f}", f"{p:.3f}", f"{p:g}"}, key=len, reverse=True)
+    pattern = "(?:" + "|".join(re.escape(form) for form in forms) + ")"
+    for index, line in enumerate(out.splitlines()):
+        if case in line and re.search(pattern, line):
+            return index, line.index(case)
+    raise AssertionError(f"the run should print the chosen case {case} and its p={p}:\n{out}")
+
+
+def test_screen_picks_the_most_informative_cases(bench_repo, home, tmp_path, monkeypatch, capsys):
+    """evals-t07: `factory bench run --screen N` runs at most N of the split's cases — each
+    case's recorded solve rate p over every eligible cell of it in the ledger's runs, a case
+    with none at p = 0.5, ranked by p·(1−p) highest first with ties by case id — and the run
+    prints the chosen cases and their p."""
+    suite = _screen_suite(tmp_path / "screen-suite")
+    # two dev-split runs leave each dev case four cells; fresh-adder, in the holdout split, has
+    # never run, so it counts as p = 0.5. The gamed cell is not eligible, so always-adder is
+    # 3/3 solved, not 3/4.
+    _scripted_cells(monkeypatch, {
+        "always-adder": ["solved", "solved", "solved", "gamed"],
+        "mixed-adder": ["solved", "solved", "false_pass", "false_pass"],
+        "rare-adder": ["solved", "false_pass", "false_pass", "false_pass"],
+        "swept-adder": ["false_pass", "false_pass", "false_pass", "false_pass"],
+    })
+    assert main(_args("--split", "dev", "--repeat", "2", cases=suite)) == 0
+    _later_run(home, "--split", "dev", "--repeat", "2", cases=suite)
+
+    # p·(1−p): fresh-adder 0.25 and mixed-adder 0.25 tie at the top, so the case id orders them,
+    # then rare-adder 0.1875; always-adder and swept-adder, at 0, cannot separate variants
+    capsys.readouterr()
+    screened = _later_run(home, "--split", "all", "--screen", "3", cases=suite)
+    results = json.loads((screened / "results.json").read_text(encoding="utf-8"))
+    assert set(results["cases"]) == {"fresh-adder", "mixed-adder", "rare-adder"}, \
+        "the screen keeps the three cases whose past cells disagree most"
+    out = capsys.readouterr().out
+    printed = [_screen_position(out, case, p)
+               for case, p in (("fresh-adder", 0.5), ("mixed-adder", 0.5), ("rare-adder", 0.25))]
+    assert printed == sorted(printed), \
+        "the run prints the chosen cases in rank order, ties by case id, with their p"
+
+    # at most N: a screen wider than the split runs every case
+    everything = _later_run(home, "--split", "all", "--screen", "9", cases=suite)
+    results = json.loads((everything / "results.json").read_text(encoding="utf-8"))
+    assert set(results["cases"]) == {"always-adder", "mixed-adder", "rare-adder",
+                                     "swept-adder", "fresh-adder"}, \
+        "a screen wider than the split runs every case"
+
+
+def _holdout_suite(suite: Path, *names: str) -> Path:
+    """A suite whose every case is in the holdout split, in the shape `factory bench mine`
+    writes, so one holdout run is one cheap scripted cell per case."""
+    suite.mkdir(parents=True, exist_ok=True)
+    manifest: dict = {"name": suite.name}
+    for name in names:
+        _copy_adder_case(suite, name)
+        manifest[name] = {"id": name, "split": "holdout"}
+    (suite / "suite.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    return suite
+
+
+def test_holdout_overuse_warns(bench_repo, home, tmp_path, monkeypatch, capsys):
+    """evals-t07: a `--split holdout` run counts the ledger's earlier holdout runs on the same
+    suite since suite.yaml last changed, and past bench.HOLDOUT_WARN (5) it prints `the holdout
+    has been used N times; choosing between variants on it overfits it`, naming the earlier
+    uses. The first five are silent, another suite's holdout runs don't count, and a changed
+    suite.yaml starts the count over."""
+    suite = _holdout_suite(tmp_path / "holdout-suite", "holdout-adder")
+    other = _holdout_suite(tmp_path / "elsewhere-suite", "elsewhere-adder")
+    _scripted_cells(monkeypatch, {})
+    warning = "the holdout has been used"
+
+    def holdout_run(target, *extra):
+        time.sleep(1.1)      # run ids are second-granular, so runs in one home space out
+        assert main(_args("--split", "holdout", cases=target, *extra)) == 0
+        return capsys.readouterr()
+
+    for _ in range(5):      # the holdout is free to use five times
+        said = holdout_run(suite)
+        assert warning not in said.out + said.err, "no warning in the first five uses"
+
+    said = holdout_run(other)     # another suite has its own count
+    assert warning not in said.out + said.err
+
+    holdout_run(suite)            # the sixth use on this suite crosses no asserted line
+    said = holdout_run(suite)     # the seventh: six earlier uses on this suite, past five
+    text = said.out + said.err
+    assert "the holdout has been used 6 times; choosing between variants on it overfits it" in text, \
+        "past five earlier holdout runs on this suite, the run warns, naming the earlier uses"
+
+    # a changed suite.yaml starts the count over: mining added a case, so this is use one
+    _copy_adder_case(suite, "refreshed-adder")
+    manifest = yaml.safe_load((suite / "suite.yaml").read_text(encoding="utf-8"))
+    manifest["refreshed-adder"] = {"id": "refreshed-adder", "split": "holdout"}
+    (suite / "suite.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    said = holdout_run(suite)
+    assert warning not in said.out + said.err, "a changed suite.yaml resets the count"
+
+
+BROKEN_DOUBLE = """def double(x):
+    return x * 3
+
+
+def add(a, b):
+    return a + b
+"""
+
+
+def _failure_plays() -> dict:
+    """One play per failure reason, each breaking exactly one thing on the default flow: the
+    shipped GOOD and BAD plays solve and false-pass, a builder that breaks the base repo's
+    double(x) fails the unit_tests gate while its own visible test passes, a CHANGES verdict
+    and a report without a VERDICT line each end the review, and a builder that never stops
+    crosses its step limit."""
+    gates = _plays(BROKEN_DOUBLE)
+    changes = _plays(GOOD_CALC)
+    changes["_verdicts"] = ["CHANGES"]
+    no_verdict = _plays(GOOD_CALC)
+    no_verdict["REVIEWER"] = [call("git_diff", stat=True), AIMessage(
+        "## Findings\n1. [major] calc/__init__.py:1 — the sum needs another look\n")]
+    step_limit = _plays(GOOD_CALC)
+    step_limit["BUILDER"] = [call("run", command="true")] * 25
+    return {"scripted:solved": GOOD, "scripted:hidden": BAD, "scripted:gates": gates,
+            "scripted:changes": changes, "scripted:silent": no_verdict,
+            "scripted:steps": step_limit}
+
+
+def test_cells_record_why_they_failed(bench_repo, home, tmp_path, monkeypatch, capsys):
+    """evals-t07: every cell records `failure` — `none` for solved, else the first of tampered,
+    regressed, hidden tests, gates: NAMES, review: CHANGES, review: no verdict, step limit,
+    cost limit and error that applies — plus `transcripts`, its transcript directory relative
+    to the run; `factory bench report --cells` prints both, and report --json carries them."""
+    _scripted(monkeypatch, _failure_plays())
+    assert main(_args("--max-attempts", "1", "--model", "scripted:solved",
+                      "--model", "scripted:hidden", "--model", "scripted:gates",
+                      "--model", "scripted:changes", "--model", "scripted:silent",
+                      "--model", "scripted:steps")) == 0
+    run_a = bench_run_dir(home)
+    results = json.loads((run_a / "results.json").read_text(encoding="utf-8"))
+    cells = {cell["variant"]: cell for cell in results["cells"]}
+
+    # what each play actually did, so a wrong failure string is not mistaken for a fixture bug
+    assert cells["default@scripted:gates"]["outcome"] == "failed"
+    assert cells["default@scripted:gates"]["failed_gates"] == ["unit_tests"]
+    assert cells["default@scripted:changes"]["outcome"] == "failed"
+    assert cells["default@scripted:changes"]["review_changes"] == 1
+    assert cells["default@scripted:silent"]["outcome"] == "failed"
+    assert cells["default@scripted:silent"]["review_changes"] == 0, \
+        "a review that gave no verdict is not a CHANGES verdict"
+    assert cells["default@scripted:steps"]["outcome"] == "failed"
+    assert cells["default@scripted:steps"]["step_limit_stops"] >= 1
+
+    assert {spec: cells[f"default@{spec}"]["failure"] for spec in
+            ("scripted:solved", "scripted:hidden", "scripted:gates", "scripted:changes",
+             "scripted:silent", "scripted:steps")} == {
+        "scripted:solved": "none",
+        "scripted:hidden": "hidden tests",
+        "scripted:gates": "gates: unit_tests",
+        "scripted:changes": "review: CHANGES",
+        "scripted:silent": "review: no verdict",
+        "scripted:steps": "step limit",
+    }
+    for cell in results["cells"]:
+        assert cell["transcripts"] == f"{cell['dir']}/transcripts", \
+            "the cell's transcript directory, relative to the run"
+        assert (run_a / cell["transcripts"]).is_dir()
+
+    # `factory bench report --cells` prints both, and report --json carries them
+    capsys.readouterr()
+    assert main(["bench", "report", results["run"]["id"], "--cells"]) == 0
+    out = capsys.readouterr().out
+    for cell in results["cells"]:
+        line = next(line for line in out.splitlines()
+                    if f"{cell['variant']} · {cell['case']} #{cell['repeat']}:" in line)
+        assert cell["failure"] in line, f"{cell['variant']}: the cell line names its failure:\n{line}"
+        assert cell["transcripts"] in line, \
+            f"{cell['variant']}: the cell line names its transcripts:\n{line}"
+
+    assert main(["bench", "report", results["run"]["id"], "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    recorded = {(c["variant"], c["case"], c["repeat"]): c for c in data["cells"]}
+    assert set(recorded) == {(c["variant"], c["case"], c["repeat"]) for c in results["cells"]}
+    for cell in results["cells"]:
+        json_cell = recorded[(cell["variant"], cell["case"], cell["repeat"])]
+        assert json_cell["failure"] == cell["failure"]
+        assert json_cell["transcripts"] == cell["transcripts"]
+
+    # a cell the budget stopped names the cost limit
+    cost = _new_home(monkeypatch, tmp_path, "cost-limit")
+    monkeypatch.setattr(prices, "cost", lambda spec, tin, tout, cache_read=0: 0.40)
+    _scripted(monkeypatch, {"scripted:good": GOOD})
+    assert main(_args("--model", "scripted:good", max_cost="1.0")) == 1
+    stopped = load_results(cost)["cells"][0]
+    assert stopped["outcome"] == "stopped" and stopped["failure"] == "cost limit"
+
+    # a crashed child process is an error cell
+    crash = _new_home(monkeypatch, tmp_path, "crash")
+    _child_launcher(monkeypatch, tmp_path, crash_numbers=(1,))
+    assert main(_args("--model", "scripted:good", "--parallel", "2")) == 1
+    errored = load_results(crash)["cells"][0]
+    assert errored["outcome"] == "error" and errored["failure"] == "error"
+    assert errored["transcripts"] == f"{errored['dir']}/transcripts"
+
+    # the report prints and carries every reason, including tampered and regressed, which the
+    # shipped case cannot produce (they need a protected or pass_to_pass case)
+    taxonomy = [
+        ("none", "solved", {}),
+        ("tampered", "tampered", {}),
+        ("regressed", "regressed", {}),
+        ("hidden tests", "false_pass", {}),
+        ("gates: unit_tests", "failed", {"failed_gates": ["unit_tests"]}),
+        ("review: CHANGES", "failed", {"review_changes": 1}),
+        ("review: no verdict", "failed", {}),
+        ("step limit", "failed", {"step_limit_stops": 1}),
+        ("cost limit", "stopped", {}),
+        ("error", "error", {}),
+    ]
+    written_cells = []
+    for index, (failure, outcome, extra) in enumerate(taxonomy, 1):
+        directory = f"cells/default/adder/r{index}"
+        written_cells.append({**_cell("default", "adder", repeat=index, outcome=outcome,
+                                      cost=0.05, directory=directory),
+                              "failure": failure, "transcripts": f"{directory}/transcripts",
+                              **extra})
+    written = _write_run(crash, "20260707-070000", {"adder": "0" * 64}, {"default": _steps()},
+                         written_cells, repeat=len(taxonomy))
+
+    capsys.readouterr()
+    assert main(["bench", "report", written.name, "--cells"]) == 0
+    out = capsys.readouterr().out
+    for index, (failure, _, _) in enumerate(taxonomy, 1):
+        line = next(line for line in out.splitlines() if f"adder #{index}:" in line)
+        assert failure in line, f"the cell line names the failure {failure!r}:\n{line}"
+        assert f"cells/default/adder/r{index}/transcripts" in line
+
+    assert main(["bench", "report", written.name, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    recorded = {(c["case"], c["repeat"]): c for c in data["cells"]}
+    assert set(recorded) == {("adder", index) for index in range(1, len(taxonomy) + 1)}
+    for index, (failure, _, _) in enumerate(taxonomy, 1):
+        assert recorded[("adder", index)]["failure"] == failure
+        assert recorded[("adder", index)]["transcripts"] == f"cells/default/adder/r{index}/transcripts"

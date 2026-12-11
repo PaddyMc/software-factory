@@ -276,10 +276,17 @@ def cell_lines(results: dict, run_dir: Path) -> list[str]:
             directory = "-"
         built = cell.get("candidates_built", 0)
         candidates = f", {built} candidates ({cell.get('candidates_passed', 0)} passed)" if built else ""
+        failure = cell.get("failure")
+        if failure is None:
+            failure = "none" if cell["outcome"] in ("solved", "held") else "error"
+        transcripts = cell.get("transcripts")
+        if transcripts is None and cell.get("dir"):
+            transcripts = f"{cell['dir']}/transcripts"
         lines.append(
             prefix + f"{cell['outcome']}, {attempts} attempt{'' if attempts == 1 else 's'}, "
             f"${float(cell.get('cost_usd') or 0.0):.2f}, "
-            f"{float(cell.get('seconds') or 0.0) / 60:.1f} min{candidates}, {directory}"
+            f"{float(cell.get('seconds') or 0.0) / 60:.1f} min{candidates}, {directory}, "
+            f"failure: {failure}, transcripts: {transcripts or '-'}"
         )
     return lines
 
@@ -473,15 +480,20 @@ def _comparison_record(a_id: str, a_variant: str, a_results: dict,
     return {"a": f"{a_id}:{a_variant}", "b": f"{b_id}:{b_variant}", **comparison}
 
 
-def report_data(run_id: str, results: dict) -> dict:
-    """Return one run's statistics and comparisons as a JSON-ready mapping."""
+def _report_variants(results: dict) -> dict:
     variant_ids = list(results.get("variants", {}))
     analyses = {variant: S.variant_stats(_cells_for(results, variant)) for variant in variant_ids}
     front = S.pareto(analyses)
-    variants = {
+    return {
         variant: _json_variant(results, variant, analyses[variant], variant in front)
         for variant in variant_ids
     }
+
+
+def report_data(run_id: str, results: dict) -> dict:
+    """Return one run's statistics and comparisons as a JSON-ready mapping."""
+    variant_ids = list(results.get("variants", {}))
+    variants = _report_variants(results)
     comparisons = []
     if variant_ids:
         first = variant_ids[0]
@@ -489,7 +501,76 @@ def report_data(run_id: str, results: dict) -> dict:
             _comparison_record(run_id, first, results, run_id, variant, results)
             for variant in variant_ids[1:]
         ]
-    return {"runs": [run_id], "variants": variants, "comparisons": comparisons}
+    return {"runs": [run_id], "variants": variants, "comparisons": comparisons,
+            "cells": [dict(cell) for cell in results.get("cells", [])]}
+
+
+def append_ledger(run_dir: Path, results: dict, *, suite: Path, split: str, note: str = "") -> dict:
+    """Append one run entry; variant statistics have the same shape as report --json."""
+    run_dir = Path(run_dir)
+    run = results["run"]
+    manifest = Path(suite) / "suite.yaml"
+    entry = {
+        "id": run["id"],
+        "started_at": run["started_at"],
+        "ended_at": run["ended_at"],
+        "note": note or "",
+        "suite": str(Path(suite).resolve()),
+        "split": split,
+        "suite_mtime": manifest.stat().st_mtime if manifest.is_file() else None,
+        "cases": list(results.get("cases", {})),
+        "variants": _report_variants(results),
+    }
+    line = json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n"
+    with (run_dir.parent / "ledger.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(line)
+    return entry
+
+
+def read_ledger(home: Path) -> list[dict]:
+    """Read ledger entries in append order, tolerating an absent ledger."""
+    path = Path(home) / "bench" / "ledger.jsonl"
+    if not path.is_file():
+        return []
+    entries = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise ReportError(f"{path}:{number}: invalid ledger JSON: {e}") from None
+        if not isinstance(entry, dict):
+            raise ReportError(f"{path}:{number}: ledger entry is not a mapping")
+        entries.append(entry)
+    return entries
+
+
+def ledger_entries(home: Path, fingerprint: str | None = None) -> list[dict]:
+    """Return ledger entries newest first, optionally selecting a variant fingerprint."""
+    entries = reversed(read_ledger(home))
+    if fingerprint is None:
+        return list(entries)
+    prefix = fingerprint.lower()
+    return [entry for entry in entries
+            if any(str(variant.get("fingerprint", "")).lower().startswith(prefix)
+                   for variant in entry.get("variants", {}).values())]
+
+
+def ledger_cells(home: Path, entry: dict) -> list[dict]:
+    """Load the detailed cells behind a ledger entry (or an embedded cells list)."""
+    if "cells" in entry:
+        cells = entry["cells"]
+        if not isinstance(cells, list):
+            raise ReportError(f"ledger entry {entry.get('id', '?')}: cells is not a list")
+        return cells
+    run_id = entry.get("id")
+    if not run_id:
+        return []
+    run_dir = Path(home) / "bench" / str(run_id)
+    if not (run_dir / "results.json").is_file():
+        return []
+    return load(run_dir).get("cells", [])
 
 
 def compare_data(a_id: str, a_results: dict, b_id: str, b_results: dict, *,

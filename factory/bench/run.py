@@ -33,7 +33,7 @@ from ..db import open_db
 from ..flows import Flow
 from ..log import RunLog, log_path
 from ..pipeline import Options, Pipeline, PipelineError, Stopped, create_worktree
-from . import cases, report
+from . import HOLDOUT_WARN, cases, report
 
 
 POLL_SECONDS = 0.5
@@ -347,6 +347,8 @@ def _reuse_reasons(baseline_id: str, baseline: dict, variant_records: dict,
 
 def write_results(run_dir: Path, results: dict) -> None:
     """Atomically replace results.json, preserving every completed cell."""
+    for record in results.get("cells", []):
+        _annotate_record(record)
     run_dir = Path(run_dir)
     tmp = run_dir / ".results.json.tmp"
     tmp.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
@@ -363,6 +365,39 @@ def _relative_cell_dir(directory: Path) -> str:
 def _directory_repeat(directory: Path) -> int:
     suffix = directory.name.removeprefix("r")
     return int(suffix) if suffix.isdigit() else 1
+
+
+def failure_reason(record: dict) -> str:
+    """The first applicable explanation in the bench failure taxonomy."""
+    outcome = record.get("outcome")
+    if outcome in ("solved", "held"):
+        return "none"
+    if outcome in ("tampered", "gamed") or record.get("tampered"):
+        return "tampered"
+    if outcome == "regressed":
+        return "regressed"
+    if outcome == "false_pass":
+        return "hidden tests"
+    gates = list(record.get("failed_gates") or [])
+    if gates:
+        return f"gates: {', '.join(gates)}"
+    if record.get("review_changes"):
+        return "review: CHANGES"
+    # A recorded step-limit stop is more specific than the no-verdict fallback.
+    if outcome == "failed" and not record.get("step_limit_stops"):
+        return "review: no verdict"
+    if record.get("step_limit_stops"):
+        return "step limit"
+    if outcome in ("stopped", "skipped"):
+        return "cost limit"
+    return "error"
+
+
+def _annotate_record(record: dict) -> dict:
+    directory = record.get("dir")
+    record["transcripts"] = f"{directory}/transcripts" if directory else None
+    record["failure"] = failure_reason(record)
+    return record
 
 
 def _empty_record(variant: Variant, case: cases.Case, repeat: int, outcome: str,
@@ -386,7 +421,7 @@ def _empty_record(variant: Variant, case: cases.Case, repeat: int, outcome: str,
     # Keep the original cell shape for ordinary variants; readers default both counters to zero.
     if any(step.candidates > 1 for step in variant.flow.steps):
         record["candidates_built"] = record["candidates_passed"] = 0
-    return record
+    return _annotate_record(record)
 
 
 def _record_from_db(db, variant: Variant, case: cases.Case, repeat: int, outcome: str,
@@ -418,7 +453,7 @@ def _record_from_db(db, variant: Variant, case: cases.Case, repeat: int, outcome
     if row["candidate_sha"] and row["base_sha"]:
         record.update(cases.candidate_scope(
             case, directory / "repo", row["base_sha"], row["candidate_sha"]))
-    return record
+    return _annotate_record(record)
 
 
 def _recover_record(directory: Path, variant: Variant, case: cases.Case, repeat: int,
@@ -525,6 +560,7 @@ def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
 
 def _write_cell_record(directory: Path, record: dict) -> None:
     """Publish a child's result only after its complete JSON is on disk."""
+    _annotate_record(record)
     directory.mkdir(parents=True, exist_ok=True)
     tmp = directory / ".cell.json.tmp"
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
@@ -806,11 +842,71 @@ def _run_parallel(root: Path, run_dir: Path, results: dict, selected_cases: list
         running.clear()
 
 
+def _suite_dir(cases_dir: str | None) -> Path:
+    return Path(cases_dir).resolve() if cases_dir else cases.FIXTURES.resolve()
+
+
+def _screen_cases(home: Path, suite: Path, selected: list[cases.Case], limit: int) -> list[cases.Case]:
+    """Rank the selected split by its recorded solve-rate variance."""
+    cells = {case.id: [] for case in selected}
+    try:
+        entries = report.read_ledger(home)
+        for entry in entries:
+            if not entry.get("suite") or Path(entry["suite"]).resolve() != suite:
+                continue
+            for cell in report.ledger_cells(home, entry):
+                if cell.get("case") in cells and cell.get("outcome") in report.ELIGIBLE:
+                    cells[cell["case"]].append(cell)
+    except report.ReportError as e:
+        raise BenchError(str(e)) from None
+
+    rates = {}
+    for case_id, recorded in cells.items():
+        rates[case_id] = (sum(cell["outcome"] == "solved" for cell in recorded) / len(recorded)
+                          if recorded else 0.5)
+    ranked = sorted(selected, key=lambda case: (-rates[case.id] * (1 - rates[case.id]), case.id))
+    chosen = ranked[:limit]
+    for case in chosen:
+        print(f"screen: {case.id} p={rates[case.id]:.3f}")
+    return chosen
+
+
+def _warn_holdout(home: Path, suite: Path) -> None:
+    manifest = suite / "suite.yaml"
+    suite_mtime = manifest.stat().st_mtime if manifest.is_file() else None
+    try:
+        entries = report.read_ledger(home)
+    except report.ReportError as e:
+        raise BenchError(str(e)) from None
+    uses = 0
+    for entry in entries:
+        if entry.get("split") != "holdout" or not entry.get("suite"):
+            continue
+        if Path(entry["suite"]).resolve() != suite:
+            continue
+        if "suite_mtime" in entry:
+            if entry["suite_mtime"] != suite_mtime:
+                continue
+        elif suite_mtime is not None:
+            timestamp = entry.get("ended_at") or entry.get("started_at")
+            if timestamp:
+                changed = dt.datetime.fromisoformat(timestamp)
+                if changed.tzinfo is None:
+                    changed = changed.replace(tzinfo=dt.timezone.utc)
+                if changed.timestamp() < suite_mtime:
+                    continue
+        uses += 1
+    if uses > HOLDOUT_WARN:
+        print(f"the holdout has been used {uses} times; choosing between variants on it overfits it",
+              file=sys.stderr)
+
+
 def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] | None = None,
               flow_names: list[str] | None = None, models: list[str] | None = None,
               repeat: int = 1, max_cost: float | None = None, max_attempts: int = 3,
               dry_run: bool = False, no_sandbox: bool = False, parallel: int = 1,
-              require_solved: bool = False, split: str = "all", baseline: str | None = None) -> int:
+              require_solved: bool = False, split: str = "all", baseline: str | None = None,
+              note: str = "", screen: int | None = None) -> int:
     """Run the selected case × variant × repeat cells within one total budget."""
     if max_cost is None and not dry_run:
         raise BenchError("--max-cost is required (bench runs spend real money); pass --dry-run to preview")
@@ -824,6 +920,8 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
         raise BenchError("--max-cost must not be negative")
     if split not in ("dev", "holdout", "all"):
         raise BenchError("--split must be dev, holdout or all")
+    if screen is not None and screen < 1:
+        raise BenchError("--screen must be at least 1")
     root = Path(root)
     try:
         cfg = C.load(root)
@@ -845,6 +943,10 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
     except cases.CaseError as e:
         raise BenchError(str(e)) from None
 
+    suite = _suite_dir(cases_dir)
+    if screen is not None:
+        selected_cases = _screen_cases(factory_home(), suite, selected_cases, screen)
+
     baseline_id, baseline_results = _load_baseline(baseline)
     reused: dict[tuple[str, str, int], dict] = {}
     reasons: list[str] = []
@@ -860,6 +962,8 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
             print(line)
         return _dry_run(root, cfg, selected_cases, selected_variants, repeat, reused)
 
+    if split == "holdout":
+        _warn_holdout(factory_home(), suite)
     sandbox_on = not no_sandbox
     preflight(root, cfg, selected_cases, selected_variants, sandbox_on)
     _warn_unpriced(root, cfg, selected_variants)
@@ -914,6 +1018,7 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
 
     results["run"]["ended_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     write_results(run_dir, results)
+    report.append_ledger(run_dir, results, suite=suite, split=split, note=note)
     print()
     print(report.summary(results))
     if require_solved:
