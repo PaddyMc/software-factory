@@ -398,8 +398,9 @@ def test_gate_failures_never_open_a_pr(factory_repo, home, fake_gh, monkeypatch)
     pr = (json.loads(fake_gh.read_text())["prs"].get("factory/demo-t01", {})
           if fake_gh.exists() else {})
     assert pr.get("isDraft", True)                     # a claim's draft at most, never a ready PR
-    head = git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()
-    assert head and head[0] != row["candidate_sha"]     # the claim commit, never the failed run's candidate
+    # The claim ended with its failed run (devbox-t09): the draft was closed and the branch deleted,
+    # so nothing of the run — the candidate least of all — is left on the origin.
+    assert git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01") == ""
 
 
 def test_rerun_replaces_a_finished_run_and_dependencies_need_a_pr(factory_repo, home, monkeypatch, capsys):
