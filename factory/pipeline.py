@@ -29,7 +29,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from . import agents, flows, globs, tools
+from . import agents, claims, flows, globs, tools
 from . import gates as G
 from . import github
 from . import prbody
@@ -165,6 +165,7 @@ class Options:
     resolution: Resolution | None = None   # resolve this PR's conflicts instead of building from the plan
     rework: Rework | None = None           # rework this open PR's head (its failing CI) instead of building from the plan
     flow: flows.Flow = flows.DEFAULT       # the agent flow a fresh build runs (rework entries are fixed)
+    claim: claims.Claim | None = None      # a fresh build's empty commit and draft PR, already on origin
 
 
 class State(TypedDict, total=False):
@@ -948,14 +949,26 @@ class Pipeline:
         def run():
             branch = branch_name(self.task.id)
             redo = self.opts.resolution or self.opts.rework  # replace exactly the PR head it resolved or reworked,
+            claim = self.opts.claim
             lease = (f"--force-with-lease=refs/heads/{branch}:{redo.old_candidate}"   # never a commit pushed since
-                     if redo else "--force-with-lease")
+                     if redo else f"--force-with-lease=refs/heads/{branch}:{claim.sha}" if claim
+                     else "--force-with-lease")
             git(self.wt, "push", "-q", lease, "-u", self.opts.remote, f"HEAD:refs/heads/{branch}")
+            from .stack import edit_pr
+            if claim:
+                # The draft already exists: only its verified title/body and draft state still change.
+                url = claim.url
+                if not edit_pr(self.wt, url, title=title, body=body):
+                    raise PipelineError(f"gh pr update failed for {url}")
+                try:
+                    claims.mark_ready(self.wt, url)
+                except claims.ClaimError as e:
+                    raise PipelineError(str(e)) from e
+                return url, "opened", url, s["sha"]
             # Only an OPEN PR is reused: `gh pr view <branch>` also matches closed/merged ones from earlier runs.
             existing = subprocess.run(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url",
                                        "-q", ".[0].url // empty"], cwd=self.wt, capture_output=True, text=True)
             if existing.returncode == 0 and existing.stdout.strip():
-                from .stack import edit_pr
                 url = existing.stdout.strip()
                 edit_pr(self.wt, url, body=body)
             else:

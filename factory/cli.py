@@ -13,7 +13,7 @@ import webbrowser
 from pathlib import Path
 
 from . import config as C
-from . import contracts, factory_home, github, land, promote, repo_root, version
+from . import claims, contracts, factory_home, github, land, promote, repo_root, version
 from . import gates as G
 from . import sandbox as S
 from . import observe
@@ -204,7 +204,12 @@ def cmd_run_one(a) -> int:
             candidate = home / "worktrees" / f"{task.id}.c{number}"
             if candidate.exists():
                 remove_worktree(candidate, root)
-    resolution = rework = None
+    # Whether this run already owns an open PR is decided before --force clears its fields. Such a run,
+    # like a resolve/rework or a --no-pr build, never takes a fresh build's claim.
+    open_pr_run = row["status"] in ("pr_open", "conflict", "ci_failed", "changes_requested") or \
+        (row["status"] == "failed" and bool(row["pr_url"]))
+    take_claim = not a.no_pr and not open_pr_run
+    claim = resolution = rework = None
     try:
         if row["status"] == "conflict" and (not a.force or fix_flow):  # --force rebuilds only other flows
             wt, base_sha, pr_base, trunk, stacked, resolution = _replay(db, root, home, row)
@@ -253,8 +258,17 @@ def cmd_run_one(a) -> int:
             else:
                 trunk = a.base or cfg.trunk or git(root, "rev-parse", "--abbrev-ref", "HEAD")
                 pr_base, start, merge = trunk, _tip_or_local(root, trunk), ()
+            if take_claim:
+                claim = claims.create(root, home, task, pr_base, start)
             wt, base_sha = create_worktree(root, home, task.id, start, merge)
     except PipelineError as e:
+        print(e, file=sys.stderr)
+        return 1
+    except claims.ClaimLost as e:
+        db.update(task.id, note=str(e))
+        print(e, file=sys.stderr)
+        return 75
+    except claims.ClaimError as e:
         print(e, file=sys.stderr)
         return 1
     if resolution:      # the open PR and its candidate stay until the resolution replaces them
@@ -266,8 +280,10 @@ def cmd_run_one(a) -> int:
         db.update(task.id, status="queued", attempts=0, note=None, progress=None)
     else:
         db.update(task.id, status="queued", branch=f"factory/{task.id}", base_ref=pr_base, base_sha=base_sha,
-                  trunk=trunk, stacked_on=",".join(stacked) or None, candidate_sha=None, pr_url=None,
-                  land_hold=None, land_holds=0, attempts=0, note=None, progress=None)
+                  trunk=trunk, stacked_on=",".join(stacked) or None, candidate_sha=None,
+                  pr_url=claim.url if claim else (row["pr_url"] if open_pr_run and not a.no_pr else None),
+                  land_hold=None, land_holds=0, attempts=0, note=None,
+                  progress=None)
     db.claim(task.id, os.getpid())
 
     def _stopped(signum, frame):
@@ -278,7 +294,7 @@ def cmd_run_one(a) -> int:
     opts = Options(base_ref=pr_base, max_attempts=a.max_attempts, open_pr=not a.no_pr,
                    skip_gates=tuple(x for x in a.skip_gates.split(",") if x), full_e2e=a.full_e2e,
                    max_cost=a.max_cost, config=cfg, stacked_on=tuple(f"{d['id']} ({d['pr_url']})" for d in deps),
-                   resolution=resolution, rework=rework, flow=flow)
+                   resolution=resolution, rework=rework, flow=flow, claim=claim)
     log = RunLog(log_path(home, task.id), echo=not a.quiet)
     log("run", f"=== {task.id}: worktree {wt} on factory/{task.id} from {pr_base} ({base_sha[:12]})"
                + (f", stacked on {', '.join(stacked)}" if stacked else "")
