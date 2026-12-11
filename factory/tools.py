@@ -7,6 +7,7 @@ Nobody gets commit, push, or database access.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -163,6 +164,24 @@ def denied_pattern(command: str, extra: tuple[str, ...] = ()) -> str | None:
     words = commands(command)
     return (next((p for p in DENIED_COMMANDS if any(re.match(p, w) for w in words)), None)
             or next((p for p in extra if re.search(p, command)), None))
+
+
+def one_line_shell_problem(command: str) -> str:
+    """Why `command` is not one complete line of shell, as `bash -n` (which parses and runs nothing) finds it,
+    or "". A heredoc's body needs lines of its own, and a note after a command is a syntax error."""
+    if "\n" in command:
+        return "it spans several lines"
+    try:
+        r = subprocess.run(["bash", "--noprofile", "--norc", "-n", "-c", command], capture_output=True, text=True,
+                           timeout=10, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+    except subprocess.TimeoutExpired:
+        return "bash could not parse it"
+    if "here-document" in r.stderr:
+        return "a heredoc's body can't follow on the same line"
+    if r.returncode:
+        first = (r.stderr.strip().splitlines() or ["bash could not parse it"])[0]
+        return re.sub(r"^bash: (?:-c: )?line \d+: ", "", first)
+    return ""
 
 
 class PathGuard:
