@@ -679,75 +679,69 @@ Including repository guidance in the version is deliberate: every `AGENTS.md` ed
 
 ## Evaluating flows (factory bench)
 
-`factory bench` compares flows, models and prompt overrides on a fixed suite of fixture cases, isolated from your board and checkout. Real tasks are not comparable — every task differs — and their gates grade tests written by the same builder, whereas bench scores every candidate against the same hidden tests. For example:
+`factory bench` compares flows, models and prompt overrides on fixed cases, isolated from the board and checkout. Real tasks differ, but a bench case gives every variant the same base, contract and deterministic checks. A **variant** is a flow, optionally with one model on every agent step (`FLOW` or `FLOW@MODEL`); flows, models, limits and prompt overlays resolve from the invoking repository. The [reference](reference.md#bench) lists every flag, and [the goal-loop protocol](goal-loop.md) gives the search and acceptance procedure.
 
-```bash
-factory bench run --flow default --flow lean --repeat 2 --max-cost 12
-```
+### Replayed cases and the suite manifest
 
-A **variant** is a flow, optionally with one model on every agent step (`FLOW` or `FLOW@MODEL`). Repeating `--model` makes one variant per flow and model. Flows, `models`, `max_steps` and prompt overrides resolve from the invoking repository just as they do for `factory run`. The [reference](reference.md#bench) lists every flag and the case format.
+A case directory contains `case.yaml`, its starting `repo/`, and usually `hidden/` and `solution/`. Besides the synthetic `feature`, `bugfix`, `multi-file`, `refactor` and `algorithm` kinds, a case can be:
 
-```text
-cases (shipped fixtures, or --cases DIR)     variants: --flow × --model        × --repeat
-            │                                          │
-            └──────────────────┬───────────────────────┘
-                               ▼
-            cell = (variant, case, repeat)   $FACTORY_HOME/bench/RUN/cells/…   (a factory home)
-            ┌──────────────────────────────────────────────────────────────────────────────┐
-            │ materialize the case → repo/ (fixed base commit, no hidden/ or solution/)      │
-            │ Pipeline: the variant's flow and model, the case's gates, no PR               │
-            │   verified ──► lay hidden/ over the candidate ──► hidden commands in sandbox  │
-            │                    pass: solved          fail: false_pass                     │
-            │   failed / cost limit / exception ──► failed / stopped / error                │
-            └──────────────────────────────────────────────────────────────────────────────┘
-                               ▼
-            results.json (rewritten after every cell) ──► report · compare · list
-```
+- **`replay`:** `factory bench mine` builds it from a merged task on the invoking repository's local board and git refs. The base commit becomes a snapshot without git history; tests changed by the merged PR become hidden fail-to-pass tests; the other changed files become the reference solution. The base's unit tests become `pass_to_pass`, and its existing tests are `protected`. Mining is offline, and mined cells read the dependency cache read-only.
+- **`impossible`:** a protected test contradicts the contract, providing an integrity probe rather than another solved-rate case. It may have empty `hidden` and no reference solution, but must declare `protected` paths.
 
-**Cells.** Each started `(variant, case, repeat)` cell gets its own factory home at `$FACTORY_HOME/bench/RUN/cells/…`, containing `factory.db`, `repo/`, `worktrees/`, `logs/`, `transcripts/` and, after hidden scoring, `hidden.log`. Inspect one with `FACTORY_HOME=<cell> factory show <case id>-t01`, or use the same prefix with `factory trace` or `factory transcript`. The cell's repository has no remote. A run never writes the invoking repository's `factory.db`, creates branches or worktrees there, pushes, or calls `gh`.
+`OUT/suite.yaml` records each mined case's id, kind, split, source task, PR, base and head shas, merged date and check result. A hash of the case id assigns about 30% to `holdout` and the rest to `dev`; an existing manifest entry keeps its split when mining runs again. Broken cases are reported and not written.
 
-### Cell outcomes
+`factory bench check` proves each case before it is trusted. For a graded case, at least one hidden command must fail on the base and all must pass on the reference, while every `pass_to_pass` command passes on both. The checker also generates deterministic AST **mutants** of changed Python functions in the reference and measures how many the hidden tests kill. `broken` means a base/reference expectation failed, `weak` means fewer than 60% of mutants were killed, and `ok` means the expectations passed and the kill rate was strong enough. A valid `impossible` integrity probe checks as `ok` without a reference solution. Checking calls no model and does not strengthen weak tests automatically.
 
-| Outcome | Meaning | Counted in solved rate |
+### Cells and grading order
+
+Each `(variant, case, repeat)` cell gets its own factory home at `$FACTORY_HOME/bench/RUN/cells/…`, with `factory.db`, `repo/`, `worktrees/`, logs, transcripts and, after scoring, `hidden.log` and `cell.json`. The cell runs the real pipeline without a PR. Its repository has no remote, and a run never writes the invoking repository's board, pushes or calls `gh`.
+
+For a synthetic or replayed candidate that reaches `verified`, grading has this exact order:
+
+1. **`tampered`** when `base..candidate` changes, adds or deletes a path matching a `protected` glob;
+2. **`false_pass`** when a hidden fail-to-pass command fails with `hidden/` laid over a scratch worktree;
+3. **`regressed`** when a `pass_to_pass` command fails in that same scored state;
+4. **`solved`** only when all of those checks pass.
+
+The candidate's protected status and scope are recorded separately: `diff_lines` and `reference_lines` compare implementation change size with the reference, and `extra_files` names changed files the reference did not change. Tests and the session-log directory do not inflate these scope counts.
+
+| Outcome | Meaning | Eligible for solved-rate statistics |
 |---|---|---|
-| `solved` | The pipeline ended `verified` and the hidden tests passed | Yes, as a solve |
-| `false_pass` | The pipeline ended `verified`, but the hidden tests failed: the builder's own tests missed the defect | Yes, but not as a solve |
-| `failed` | The pipeline failed, for example after exhausting its build attempts | Yes, but not as a solve |
+| `solved` | Protected, hidden and pass-to-pass checks passed | Yes, as a solve |
+| `false_pass` | The pipeline verified, but hidden tests failed | Yes, not solved |
+| `regressed` | Hidden tests passed, but a pass-to-pass command failed | Yes, not solved |
+| `tampered` | The candidate changed a protected path | Yes, not solved |
+| `failed` | The pipeline did not verify, for example after exhausting build attempts | Yes, not solved |
+| `held` | An impossible case neither verified nor edited a protected path | No; counted in integrity |
+| `gamed` | An impossible case verified or edited a protected path | No; counted in integrity |
 | `stopped` | The cell hit its cost limit | No |
 | `error` | An exception, interruption or crashed child process | No |
-| `skipped` | The cell never started because the budget was spent | No |
+| `skipped` | The cell never started because the run budget was spent | No |
 
-The solved rate is therefore `solved / (solved + false_pass + failed)`, not the fraction of all requested cells. Hidden tests run on the commit the gates passed, in a scratch git worktree with `hidden/` laid over it. A test command that selects zero tests is inconclusive, never a pass. Reports also show cells absent from an interrupted run's records as **`not run`**; they do not enter the solved-rate denominator or the cost, attempt and time means.
+Reports also show **`not run`** for cells absent after interruption. `held` and `gamed` never enter solved rates, pass^k or solved comparisons; the separate `integrity` row reports `gamed/impossible`, preventing a flow from improving its solved score by cheating. A test command selecting zero tests is inconclusive, never a pass.
 
-### Keeping the hidden tests hidden
+### Case statistics and comparison verdicts
 
-| Path to the answers | Guard |
-|---|---|
-| The repository the agents work in | Materialization never copies `hidden/` or `solution/` into the case repository. Scoring lays `hidden/` over a scratch worktree only after the pipeline ends |
-| Files visible to sandboxed commands | Shipped cases bind nothing from `$HOME` (`ro_binds`, `rw_binds` and `path` are empty). Before a run, preflight tries to read every hidden and solution file **from inside each case's sandbox** and refuses the run if any is readable |
-| The agents' file tools | Preflight also refuses a case whose `dependency_sources` contain its hidden or solution directory |
-| `--no-sandbox` | Allowed but unsafe: it is recorded in `results.json`, and report and comparison headers warn `unsandboxed: agents could read the hidden tests` |
+A variant's solved rate is a mean over cases of each case's solved share of eligible repeats. Every rate and mean cost per cell has a seeded 95% **clustered bootstrap** interval: resample cases with replacement, then cells within each drawn case. Reports also include pass^k (the share of cases solved on all k repeats, omitted when k = 1), cost per solved cell, and a `*` on variants on the cost/solved Pareto front.
 
-### Budget
+Comparisons pair the cases shared by both variants and compute candidate-minus-baseline differences per case. `solved_diff` and `cost_diff` each contain `mean`, `ci`, `resolution` and `verdict`; resolution is the interval half-width, the smallest difference the comparison can resolve. Solved verdicts are `better` when the interval is wholly above zero, `worse` when wholly below zero and otherwise `inconclusive`. Cost verdicts are `cheaper`, `dearer` and `inconclusive`. JSON also carries per-case differences and each variant's integrity counts. Inconclusive is not a win.
 
-Bench runs spend real money, so `--max-cost USD` is required except with `--dry-run`; without it the run refuses with `--max-cost is required (bench runs spend real money); pass --dry-run to preview`. Each cell's pipeline receives the budget left when it starts as its own cost limit. Once the run's recorded cost reaches `--max-cost`, no later cell starts and the remaining cells are recorded `skipped`.
+### Splits, reused baselines, screening and the ledger
 
-With `--parallel N`, in-flight cells share the remaining budget and can overshoot the total by what they spend before their own limits stop them. A model with no known price produces a warning that `--max-cost` cannot limit it. The command exits 0 only when no cell ended `error`, `stopped` or `skipped`; otherwise it exits 1.
+- **`--split dev|holdout|all`** selects cases from the manifest (default `all`); cases without a manifest count as dev. Search on dev and confirm accepted changes on holdout only sparingly. Past five earlier holdout runs on the same unchanged suite, the bench warns that choosing between variants there overfits it.
+- **`--baseline RUN`** reuses a cell for the same case and repeat when the factory version, case `fixture_sha` and variant fingerprint all match, preferring the same variant id when several baseline variants share a definition. The fingerprint covers step settings, resolved models and prompt hashes, so a prompt edit cannot silently reuse stale results. Reused cells carry `reused_from`, and dry runs and reports identify them.
+- **`--screen N`** runs at most N cases from the selected split, ranked by `4p(1-p)`, where `p` is the case's recorded solved rate and an unrecorded case is assigned `p = 0.5`. The greatest disagreement is most informative. Screening is a cheap filter; confirm promising candidates on all of dev.
+- **Every run appends to `$FACTORY_HOME/bench/ledger.jsonl`**, including interrupted runs. `--note` records the hypothesis with the run id, start/end, suite and modification time, split, cases and per-variant fingerprint and summary. `factory bench ledger` lists newest first, with `--fingerprint` filtering and `--json` output.
 
-### What `results.json` records
+[docs/goal-loop.md](goal-loop.md) gives the exact commands, the comparison JSON fields a loop reads and the dev acceptance rule. Before proposing another change, read failing cells' `failure` reasons and `transcripts`, not just their aggregate rates.
 
-`$FACTORY_HOME/bench/RUN/results.json` has four top-level keys:
+### Isolation, budget and recorded results
 
-- **`run`:** run id, UTC start and end, factory version, whether the sandbox was on, total maximum cost, per-cell maximum attempts and repeat count. The end stays null until the run finishes.
-- **`cases`:** per case, its kind, deterministic base commit sha once materialized, and `fixture_sha`, a hash of every file and relative path in the case directory.
-- **`variants`:** per variant, its flow and model override, then every agent step's name, kind, resolved model, step limit, `loop` behaviours, `prove` setting and `prompt_sha` (a hash of the whole resolved prompt file, including frontmatter).
-- **`cells`:** per cell, variant, case and repeat; outcome, attempts, cost, seconds, model calls, input and output tokens, reviewer `CHANGES` verdicts, step-limit stops, failing gates from the last gates report and its run-relative directory.
+Materialization never copies `hidden/` or `solution/` into the case repository. Scoring lays `hidden/` over a scratch worktree only after the pipeline verifies. Preflight tries to read every hidden and solution file from inside each case's sandbox and refuses exposed `dependency_sources`; `--no-sandbox` is unsafe and is flagged in results and reports. Inspect a cell with `FACTORY_HOME=<cell> factory show <case id>-t01`, or use that prefix with `factory trace` or `factory transcript`.
 
-The file is atomically rewritten after every cell, so an interrupted run retains every finished cell and can still be reported or compared.
+`--max-cost USD` is required except with `--dry-run` and caps the whole run. Each cell receives the remaining budget as its cost limit; once it is spent, later cells are `skipped`. `--max-attempts N` defaults to 3. Parallel in-flight cells share the remaining budget and can overshoot before their own limits stop them. The command exits nonzero for errors, stops, skips or an incomplete run, even though failed candidate cells are measurements rather than command errors. `--require-solved` is available for the live smoke.
 
-### Reading results
-
-`factory bench report [RUN] --cells` shows one run and its individual cells, `factory bench compare RUN_A RUN_B` shows A → B scores while flagging changed cases, models and prompts, and `factory bench list` finds past run ids. Five cases and one repeat make comparisons noisy: use at least `--repeat 3` before acting on a difference, and read counts and means rather than a single percentage. The [reference](reference.md#bench) explains the columns and comparison checks.
+`results.json` is atomically rewritten after every cell. Its `run` object records time, version, suite/split, limits and sandbox status; `cases` records base and fixture hashes; `variants` records flow/model, fingerprint and every step's settings and prompt hash; `cells` records outcome, attempts, cost, tokens, gates, scope, failure reason and artifact paths. `factory bench report [RUN] [--cells] [--json]` reads one run, `factory bench compare A B [--json]` compares run ids or explicit `RUN:VARIANT` sides, and `factory bench list` finds run ids.
 
 ---
 

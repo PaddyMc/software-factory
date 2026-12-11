@@ -23,7 +23,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 16 | Nothing reviews a change for security, and a builder can rewrite its reviewer's guidance. Planned: [security-review](docs/plans/security-review.md) | medium | 9, 14 |
 | ✓ | Plans can't be read on the web page, and a task doesn't link to the plan that explains it. Done: [The web page](docs/architecture.md#the-web-page) | — | — |
 | 18 | The backlog moves only while someone is at the terminal. Planned: [devbox](docs/plans/devbox.md) | medium | — |
-| 19 | The bench can't rank flows: every variant solves every shipped case, and comparisons have no error bars. Planned: [evals](docs/plans/evals.md) | medium | 8, 14 |
+| ✓ | The bench can't rank flows: every variant solves every shipped case, and comparisons have no error bars. Done: [evaluating flows](docs/architecture.md#evaluating-flows-factory-bench) and [the goal-loop protocol](docs/goal-loop.md) | — | — |
 | 20 | Follow a task’s agent thoughts across runs and retries in the terminal and web UI. [Thought timeline](docs/plans/thought-timeline.md) | small | 10, 12 (shipped) |
 | 21 | Nothing measures the factory against an outside benchmark, and the SWE-bench Verified target is retired. Planned: [external-evals](docs/plans/external-evals.md) | medium | 19 |
 | 22 | Agents can't look anything up: no web search or page reading, no planner shell, installed Python packages unreadable. Planned: [web-tools](docs/plans/web-tools.md) | medium | 16, 19 |
