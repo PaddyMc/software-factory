@@ -907,6 +907,23 @@ class Pipeline:
         out = self.role("verify", "verifying", s["attempt"], run, step=step.name)
         return {"verify": out.text, "summary": summary}
 
+    def _push_claimed(self, ref: str) -> None:
+        """Push over our own claim, but never over a claim another run has taken."""
+        claim = self.opts.claim
+        if claim is None:
+            raise PipelineError("no claim to push over")
+        claims.stop_heartbeat(claim)           # no heartbeat may land after the final PR update
+        claims.ensure(self.wt, claim)
+        branch = branch_name(self.task.id)
+        lease = f"--force-with-lease=refs/heads/{branch}:{claim.sha}"
+        try:
+            git(self.wt, "push", "-q", lease, "-u", self.opts.remote, f"{ref}:refs/heads/{branch}")
+        except PipelineError as e:
+            moved = claims.moved_note(self.wt, claim, self.opts.remote)
+            if moved:
+                raise claims.ClaimLost(moved) from e
+            raise
+
     def pr(self, s: State) -> State:
         added = {}
         if s.get("summary") is None:
@@ -926,14 +943,10 @@ class Pipeline:
             redo = self.opts.resolution or self.opts.rework  # replace exactly the PR head it resolved or reworked,
             claim = self.opts.claim
             if claim:
-                # A claimed rework is leased on its temporary claim, not on the head that claim replaced.
-                lease = f"--force-with-lease=refs/heads/{branch}:{claim.sha}"
-            elif redo:
-                lease = f"--force-with-lease=refs/heads/{branch}:{redo.old_candidate}"
+                self._push_claimed(s["sha"])
             else:
-                lease = "--force-with-lease"
-            git(self.wt, "push", "-q", lease, "-u", self.opts.remote,
-                f"{s['sha'] if claim else 'HEAD'}:refs/heads/{branch}")
+                lease = f"--force-with-lease=refs/heads/{branch}:{redo.old_candidate}" if redo else "--force-with-lease"
+                git(self.wt, "push", "-q", lease, "-u", self.opts.remote, f"HEAD:refs/heads/{branch}")
             from .stack import edit_pr
             if claim:
                 # The draft already exists: only its verified title/body and draft state still change.
@@ -988,9 +1001,7 @@ class Pipeline:
         claim = self.opts.claim
         url = claim.url if claim else self.db.task(self.task.id)["pr_url"]
         if claim:
-            branch = branch_name(self.task.id)
-            lease = f"--force-with-lease=refs/heads/{branch}:{claim.sha}"
-            git(self.wt, "push", "-q", lease, self.opts.remote, f"HEAD:refs/heads/{branch}")
+            self._push_claimed("HEAD")
             if not edit_pr(self.wt, url, body=claim.body):
                 raise PipelineError(f"gh pr update failed for {url}")
             try:
@@ -1178,8 +1189,8 @@ class Pipeline:
         try:
             return self.graph().invoke(
                 {}, config={"recursion_limit": (8 + len(self.opts.flow.steps)) * self.opts.max_attempts + 10})
-        except Stopped:
-            note = stopped_note()
+        except (Stopped, KeyboardInterrupt) as e:
+            note = stopped_note() if isinstance(e, Stopped) else "interrupted; run it again to start over"
             if self.run_id is not None and self.db.conn.execute(
                     "SELECT 1 FROM runs WHERE id=? AND ended_at IS NULL", (self.run_id,)).fetchone():
                 self.db.finish_run(self.run_id, "stopped", note)
