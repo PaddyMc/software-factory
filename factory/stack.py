@@ -31,7 +31,7 @@ import tempfile
 from pathlib import Path
 
 from .db import DB
-from .pipeline import branch_name, git
+from .pipeline import branch_name, git, remove_worktree
 
 PR_NUMBER = re.compile(r"/(\d+)/?$")
 
@@ -99,7 +99,7 @@ def rebase(root: Path, home: Path, task_id: str, candidate: str, old_base: str, 
     Returns the new candidate sha, or None when the commits do not apply cleanly (nothing is pushed)."""
     wt = home / "restack" / task_id
     if wt.exists():
-        git(root, "worktree", "remove", "--force", str(wt), check=False)
+        remove_worktree(wt, root)      # also a directory git no longer knows, left by an interrupted cleanup
     wt.parent.mkdir(parents=True, exist_ok=True)
     git(root, "worktree", "add", "-q", "--detach", str(wt), candidate)
     try:
@@ -112,7 +112,7 @@ def rebase(root: Path, home: Path, task_id: str, candidate: str, old_base: str, 
         git(wt, "push", "-q", f"--force-with-lease=refs/heads/{branch}:{candidate}", remote, f"HEAD:refs/heads/{branch}")
         return new
     finally:
-        git(root, "worktree", "remove", "--force", str(wt), check=False)
+        remove_worktree(wt, root)
 
 
 def restack(db: DB, root: Path, home: Path, task_id: str, remote: str = "origin") -> str | None:

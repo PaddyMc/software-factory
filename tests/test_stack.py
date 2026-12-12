@@ -96,6 +96,16 @@ def test_restack_conflict_marks_the_task_for_resolution(tmp_path, repo, fake_gh)
     assert stack.restack(db, repo, tmp_path, "demo-t02") is None              # only pr_open rows restack
 
 
+def test_restack_clears_a_leftover_directory_git_no_longer_knows(tmp_path, repo, fake_gh):
+    db, dep, task = _stacked_on_merged_dependency(tmp_path, repo, fake_gh, "dep\n")    # plain squash merge
+    git(repo, "push", "-q", "origin", f"{task}:refs/heads/factory/demo-t02")
+    stale = tmp_path / "restack" / "demo-t02"                 # an interrupted cleanup's files, without its .git
+    (stale / "factory").mkdir(parents=True)
+    (stale / "NEXT.md").write_text("left over\n")
+    assert stack.restack(db, repo, tmp_path, "demo-t02") == "demo-t02: rebased onto main, PR retargeted"
+    assert not stale.exists() and str(stale) not in git(repo, "worktree", "list")
+
+
 def test_replay_leaves_diff3_markers_and_a_brief(tmp_path, repo, fake_gh):
     db, dep, task = _stacked_on_merged_dependency(tmp_path, repo, fake_gh, "dep, then main\n")
     main = git(repo, "rev-parse", "main")
