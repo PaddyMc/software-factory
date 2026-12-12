@@ -235,16 +235,25 @@ def _running_elsewhere(row, running: dict) -> bool:
 
 
 def _ran_today(db: DB, row) -> bool:
-    """Any run of this task started since 00:00 UTC today, whoever started it."""
+    """Any run or failed claim since 00:00 UTC today, on this board or another."""
     midnight = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    if row["claim_failed_at"]:
+        try:
+            failed_at = dt.datetime.fromisoformat(row["claim_failed_at"].replace("Z", "+00:00"))
+            failed_at = failed_at.replace(tzinfo=dt.timezone.utc) if failed_at.tzinfo is None else failed_at
+            if failed_at.astimezone(dt.timezone.utc) >= midnight:
+                return True
+        except ValueError:
+            pass
     return db.conn.execute(
         "SELECT 1 FROM runs WHERE task_id=? AND started_at>=? LIMIT 1",
         (row["id"], midnight.isoformat(timespec="seconds")),
     ).fetchone() is not None
 
 
-def _startable(db: DB, cfg: Config, row, refused: set[str], running: dict) -> bool:
-    return (row["status"] in STARTABLE and row["id"] not in refused and row["id"] not in running
+def _startable(db: DB, cfg: Config, row, refused: set[str], running: dict, claim_lost: set[str]) -> bool:
+    return (row["status"] in STARTABLE and scheduler.live_claim(row) is None
+            and row["id"] not in refused and row["id"] not in running and row["id"] not in claim_lost
             and (row["status"] != "failed" or not _ran_today(db, row))
             and not gates.manual_reason(db.contract(row["id"]), cfg)
             and not _running_elsewhere(row, running) and db.ready(row["id"]))
@@ -253,7 +262,9 @@ def _startable(db: DB, cfg: Config, row, refused: set[str], running: dict) -> bo
 def _waiting_detail(db: DB, rows: list, refused: set[str], running: dict, started: set[str]) -> tuple[str, bool]:
     """Why this poll is idle. The bool says a process outside this worker is still running."""
     retries = sum(row["status"] == "failed" and _ran_today(db, row) for row in rows)
+    claimed = sum(scheduler.live_claim(row) is not None for row in rows)
     suffix = f"; {retries} failed task(s) retry after 00:00 UTC" if retries else ""
+    suffix += f"; {claimed} task(s) claimed by other boards" if claimed else ""
     for row in rows:
         if _running_elsewhere(row, running):
             return f"{row['id']} is running elsewhere (pid {row['pid']}){suffix}", True
@@ -293,12 +304,18 @@ def _last_stderr(proc) -> str:
             pass
 
 
-def _reap(db: DB, running: dict, refused: set[str]) -> None:
+def _reap(db: DB, running: dict, refused: set[str], claim_lost: set[str]) -> None:
     for task_id, proc in list(running.items()):
         if proc.poll() is None:
             continue
         running.pop(task_id)
         row = db.task(task_id)
+        if proc.returncode == 75:
+            note = (row["note"] or "").splitlines()[0] if row is not None and row["note"] else ""
+            reason = _last_stderr(proc)
+            scheduler.say(f"claimed  {task_id}: {note or reason or 'claim lost'}")
+            claim_lost.add(task_id)                 # retry only after a poll has refreshed the claim
+            continue
         status = row["status"] if row is not None else "unknown"
         scheduler.say(f"done  {task_id}: {status}")
         if status == "queued":
@@ -349,6 +366,7 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
     launch = launch or scheduler.default_launch(root)
     running: dict[str, object] = {}
     refused: set[str] = set()
+    claim_lost: set[str] = set()
     started: set[str] = set()
     budget_blocked = False
     last_waiting: str | None = None
@@ -359,6 +377,7 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
     def _load_board() -> None:
         nonlocal plans
         _refresh_board(root, db)
+        claim_lost.clear()
         if not a.plan:
             plans = selected_plans(root, cfg, [])
 
@@ -401,7 +420,7 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
                 next_poll = clock() + a.poll
                 polled = True
 
-            _reap(db, running, refused)
+            _reap(db, running, refused, claim_lost)
             _finish_update()
             draining = checkout.pending is not None
             rows = _tasks(db, plans)
@@ -414,7 +433,7 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
 
             while not draining and len(running) < a.parallel and not over_budget:
                 rows = _tasks(db, plans)
-                ready = [row for row in rows if _startable(db, cfg, row, refused, running)]
+                ready = [row for row in rows if _startable(db, cfg, row, refused, running, claim_lost)]
                 if not ready:
                     break
                 row = ready[0]
@@ -441,7 +460,7 @@ def run(root: Path, home: Path, a: argparse.Namespace, launch=None, clock=time.m
                     scheduler.say(f"retry  {row['id']} (failed: {note})")
 
             rows = _tasks(db, plans)
-            can_start = any(_startable(db, cfg, row, refused, running) for row in rows)
+            can_start = any(_startable(db, cfg, row, refused, running, claim_lost) for row in rows)
             detail, external = _waiting_detail(db, rows, refused, running, started)
             if draining:
                 state = "draining"

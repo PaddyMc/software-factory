@@ -14,6 +14,7 @@ conflicts resolved, and PRs whose CI fails (`ci_failed`) get the failures fixed.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import signal
 import subprocess
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from . import claims
 from .db import ACTIVE, DB, pid_alive
 from .observe import counts, human_secs, strip
 
@@ -55,11 +57,33 @@ def default_launch(repo: Path) -> Callable[[str, list[str]], subprocess.Popen]:
     return launch
 
 
+def live_claim(row) -> dict | None:
+    """Another board's recorded claim, unless its heartbeat is older than claims.TTL."""
+    if row is None or not row["claim"]:
+        return None
+    try:
+        block = json.loads(row["claim"])
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(block, dict):
+        return None
+    heard = block.get("heartbeat") or block.get("since")
+    if heard:
+        try:
+            at = dt.datetime.fromisoformat(str(heard).replace("Z", "+00:00"))
+        except ValueError:
+            return block                         # an unreadable heartbeat is not evidence it went stale
+        at = at.replace(tzinfo=dt.timezone.utc) if at.tzinfo is None else at
+        if (dt.datetime.now(dt.timezone.utc) - at).total_seconds() > claims.TTL:
+            return None
+    return block
+
+
 def startable(db: DB, plan: Plan, tid: str, started: set[str]) -> bool:
     """No PR yet (or one that conflicts or fails CI), not running, not started by this run, and every dependency
     merged or with an open PR. A task that failed in an earlier run starts again; one that fails in this run does not."""
     row = db.task(tid)
-    return (row is not None and tid not in started and tid not in plan.manual
+    return (row is not None and live_claim(row) is None and tid not in started and tid not in plan.manual
             and row["status"] in ("queued", "failed", "conflict", "ci_failed", "changes_requested") and db.ready(tid))
 
 
@@ -97,6 +121,9 @@ def run(db: DB, plan: Plan, launch: Callable[[str, list[str]], subprocess.Popen]
                 extra = row["pr_url"] if row["status"] == "pr_open" else (row["note"] or "").splitlines()[0][:140] if row["note"] else ""
                 if proc.returncode not in (0, 1) and not extra:
                     extra = (proc.stderr.read() if proc.stderr else "")[-300:].strip()
+                if proc.returncode == 75:
+                    say(f"claimed {tid}: {extra or 'claim lost'}")
+                    continue
                 cost = f" ${row['cost_usd']:.2f}" if row["cost_usd"] is not None else ""
                 say(f"done   {tid:<32} {row['status']:<9} {human_secs(clock() - t0)}{cost}  {extra}")
 
@@ -139,7 +166,10 @@ def summary(db: DB, plan: Plan) -> str:
     lines = [f"plan {plan.name}  {strip(db, rows)}  {counts(db, rows)} · ${total:.2f}"]
     for r in rows:
         st = r["status"]
-        if r["id"] in plan.manual and st not in ("pr_open", "merged"):
+        claim = live_claim(r)
+        if claim is not None:
+            what = f"claimed on {claim.get('host') or 'another board'}"
+        elif r["id"] in plan.manual and st not in ("pr_open", "merged"):
             what = f"manual: {plan.manual[r['id']]}"
         elif st == "pr_open":
             what = r["pr_url"] + (f"  stacked on {r['stacked_on']}" if r["stacked_on"] else "")
