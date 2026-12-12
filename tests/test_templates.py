@@ -734,3 +734,244 @@ def test_the_docs_describe_landing_and_promotion():
     # ------------------------------------------------------------------ the session log
     assert sorted((repo / "docs/sessions").glob("*-land-t09.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-land-t09.md)"
+
+
+# The worker, plan_flows and claims (devbox-t06), which devbox-t01…t11 shipped, are documented where a
+# user looks for them: the reference's commands, flags, config key and troubleshooting rows, the
+# architecture's worker and Claims sections and its Policy, the README's devbox walk-through, NEXT.md's
+# items 18 and 6, and the factory-ops skill, shipped as a template and copied into this repository,
+# where it stays identical to what ships.
+
+
+def test_the_docs_describe_the_worker():
+    """The worker is documented: the reference's `factory start` row carries every flag and its default,
+    plus `factory stop worker` and the `plan_flows` config key, and its troubleshooting table has a row
+    for a worker already running, the budget and every `not updating TRUNK` reason; the architecture has
+    a `## The worker` section (the poll, which tasks start, each plan's flow, the daily budget and its
+    bound, the daily retries, the checkout update with its draining and restart, worker.json and the
+    signals) and a Policy bullet on what the worker does unattended; the README walks a devbox; NEXT.md
+    marks item 18 done and keeps item 6's several-boxes sketch; the factory-ops skill answers running,
+    stopping and flow-choice requests; and the session log carries this task's entry."""
+    repo = PACKAGE.parent
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    commands = _table(_section(ref, "## Commands"))
+    start = next((row for row in commands if row.startswith("| `factory start")), None)
+    assert start is not None, "the Commands table has no `factory start` row"
+    for flag in ("--budget", "--plan", "--parallel", "--poll", "--until-idle", "--base", "--flow",
+                 "--model", "--max-cost", "--max-attempts", "--network-for", "--skip-gates",
+                 "--no-sandbox"):
+        assert flag in start, f"`factory start` is documented without its {flag} flag"
+    assert "required" in start, "the row doesn't say `--budget USD` is required"
+    assert "every plan" in start, "the `--plan` default (every plan) isn't documented"
+    assert re.search(r"\b3\b", start), "the `--parallel` default of 3 isn't documented"
+    assert "120" in start, "the `--poll` default of 120 seconds isn't documented"
+    assert any("worker" in row for row in commands if row.startswith("| `factory stop")), \
+        "`factory stop worker` isn't documented"
+
+    keys = _table(_section(ref, "## Configure a project"))
+    plan_flows = next((row for row in keys if row.startswith("| `plan_flows` |")), None)
+    assert plan_flows is not None, "the config table has no `plan_flows` row"
+    assert "flow" in plan_flows, "the `plan_flows` row doesn't give each plan its flow"
+
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any("a worker is already running on this board" in row for row in trouble), \
+        "no troubleshooting row for `a worker is already running on this board`"
+    assert any("budget reached" in row for row in trouble), \
+        "no troubleshooting row for `budget reached`"
+    for reason in ("the checkout has changes to tracked files", "commit(s) origin doesn't",
+                   "the checkout is on", "can't reach origin"):
+        assert any("not updating" in row and reason in row for row in trouble), \
+            f"no troubleshooting row for `not updating TRUNK: {reason}`"
+
+    # -------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    worker = _section(arch, "## The worker")
+    assert "--poll" in worker and "refresh" in worker and re.search(r"load|sync", worker, re.I), \
+        "the worker section doesn't describe the poll: load the contracts, refresh GitHub"
+    for status in ("queued", "conflict", "ci_failed", "changes_requested"):
+        assert status in worker, f"the worker section doesn't start a `{status}` task"
+    assert re.search(r"dependenc", worker, re.I), \
+        "the worker section doesn't say a task starts only once its dependencies hold"
+    assert "plan_flows" in worker, \
+        "the worker section doesn't say each task runs on its plan's flow, from `plan_flows`"
+    assert "--budget" in worker and "00:00 UTC" in worker, \
+        "the worker section doesn't describe the daily budget and its 00:00 UTC reset"
+    assert any(re.search(r"retr", line, re.I) and re.search(r"day", line, re.I)
+               for line in worker.splitlines()), \
+        "the worker section doesn't cover the daily retries of failed tasks"
+    assert "fast-forward" in worker and "drain" in worker and "restart" in worker, \
+        "the worker section doesn't describe updating the checkout: fast-forward, draining, restart"
+    assert "worker.json" in worker, "the worker section doesn't cover worker.json"
+    assert "SIGTERM" in worker and "Ctrl-C" in worker, \
+        "the worker section doesn't cover the SIGTERM and Ctrl-C signals"
+    assert any("--parallel" in line and re.search(r"budget", line, re.I)
+               and ("started" in line or "left" in line) for line in worker.splitlines()), \
+        "the worker section doesn't state the budget's bound: up to `--parallel` runs may each spend " \
+        "up to the budget that was left when they started"
+
+    policy = _section(arch, "## Policy")
+    bullets = [line for line in policy.splitlines() if re.search(r"worker", line, re.I)]
+    assert bullets, "the Policy doesn't cover the worker"
+    assert any("fast-forward" in b and "trunk" in b and re.search(r"budget", b, re.I)
+               and "unattended" in b and "commit" in b for b in bullets), \
+        "the Policy doesn't say the worker fast-forwards the main checkout's trunk and spends within " \
+        "the budget unattended, while agents still never commit to the checkout"
+
+    # ---------------------------------------------------------------------- README.md
+    devbox = _section((repo / "README.md").read_text(), "## Run it on a devbox")
+    for need in ("Linux", "bwrap", "uv", "git"):
+        assert need in devbox, f"the devbox section doesn't list {need} among what the box needs"
+    assert any(re.search(r"\bgh\b", line) and re.search(r"auth", line)
+               for line in devbox.splitlines()), \
+        "the devbox section doesn't say gh must be authenticated"
+    assert re.search(r"OPENROUTER_API_KEY|provider key", devbox), \
+        "the devbox section doesn't put the provider key in the worker's environment"
+    assert re.search(r"clone", devbox, re.I) and "--editable" in devbox, \
+        "the devbox section doesn't clone and install the factory editable"
+    assert "factory sync" in devbox, "the devbox section doesn't run `factory sync`"
+    assert "factory start --budget" in devbox, \
+        "the devbox section doesn't start the worker with `factory start --budget USD`"
+    assert re.search(r"tmux|screen|multiplexer", devbox, re.I), \
+        "the devbox section doesn't run the worker in a terminal multiplexer"
+    assert "factory web --no-open" in devbox and "ssh -L 8765:127.0.0.1:8765" in devbox, \
+        "the devbox section doesn't watch the board from another machine"
+    for how in ("tmux", "screen", "service"):
+        assert how in devbox, f"the devbox section doesn't offer {how} for keeping the worker alive"
+    assert any(re.search(r"several", line, re.I) and "backlog" in line
+               for line in devbox.splitlines()), \
+        "the devbox section doesn't say several boxes can work one backlog"
+    assert "own board" in devbox, "the devbox section doesn't give each box its own board"
+    assert any(re.search(r"claim", line, re.I) and "draft PR" in line
+               for line in devbox.splitlines()), \
+        "the devbox section doesn't say every run claims its task with a draft PR"
+    assert any("--budget" in line and "only" in line and re.search(r"box", line, re.I)
+               for line in devbox.splitlines()), \
+        "the devbox section doesn't say each box's `--budget` counts only that box's spend"
+
+    # ------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    rows = [line for line in nxt.splitlines()
+            if line.startswith("|") and "The backlog moves only while someone is at the terminal" in line]
+    assert rows, \
+        "NEXT.md's table has no item 18 row (the backlog moves only while someone is at the terminal)"
+    assert rows[0].startswith("| ✓ |"), "NEXT.md's item 18 isn't marked done"
+    assert "architecture.md#the-worker" in rows[0], \
+        "the done item doesn't link docs/architecture.md#the-worker"
+    item = _section(nxt, "## 18. Run the backlog unattended")
+    assert re.search(r"done|landed|shipped", item, re.I), \
+        "NEXT.md's item 18 section doesn't say the worker is done"
+    assert "architecture.md#the-worker" in item, \
+        "NEXT.md's item 18 section doesn't link docs/architecture.md#the-worker"
+    item6 = _section(nxt, "## 6. Runs need this machine")
+    assert any(re.search(r"several (boxes|boards)", line, re.I) and "backlog" in line
+               for line in item6.splitlines()), \
+        "item 6 doesn't say several boxes can share one backlog"
+    assert any(re.search(r"claim", line, re.I) and "backlog" in line
+               for line in item6.splitlines()), \
+        "item 6 doesn't say the backlog is shared through claims"
+    assert any("shared board" in line and "live view" in line for line in item6.splitlines()), \
+        "item 6 doesn't say a shared board stays open for one live view of every box"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    assert any("factory start" in row and "--budget" in row for row in requests), \
+        "no request row for running the backlog unattended with `factory start --budget USD`"
+    assert any("factory stop worker" in row for row in requests), \
+        "no request row for stopping the worker"
+    assert any("plan_flows" in row for row in requests), \
+        "no request row for choosing a plan's flow with plan_flows"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-devbox-t06.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-devbox-t06.md)"
+
+
+def test_the_docs_describe_claims():
+    """Claims are documented: the architecture has a `### Claims` section under `## The worker` — the
+    claim commit and its leased push, the draft PR and its claim block, which runs claim, the heartbeat
+    and the 30-minute take-over, how a failed or stopped run ends its claim, what other boards'
+    refreshes do with claims and the candidate marker, and exit status 75 — and its known limitations
+    no longer say two boards can run the same task at once; the reference says `factory run TASK` exits
+    75 when another board holds the task's claim, with a troubleshooting row for each claim message;
+    and the factory-ops skill answers for a task claimed by another board."""
+    repo = PACKAGE.parent
+
+    # -------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    worker = _section(arch, "## The worker")
+    assert re.search(r"^### Claims\s*$", worker, re.M), \
+        "the `## The worker` section has no `### Claims` subsection"
+    claims = _section("\n" + worker, "### Claims")
+    assert re.search(r"claim[- ]commit", claims), "the Claims section doesn't describe the claim commit"
+    assert re.search(r"leas", claims), "the Claims section doesn't describe the claim's leased push"
+    assert re.search(r"draft", claims, re.I), "the Claims section doesn't describe the draft PR"
+    assert any("claim" in line.lower() and "block" in line.lower() for line in claims.splitlines()), \
+        "the Claims section doesn't describe the draft PR's claim block"
+    assert any(re.search(r"claim", line, re.I) and "fresh" in line
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say a fresh build claims"
+    assert any(re.search(r"claim", line, re.I) and "rework" in line
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say a rework claims too"
+    assert "--no-pr" in claims and "bench" in claims, \
+        "the Claims section doesn't say `--no-pr` and bench runs never claim"
+    assert "heartbeat" in claims.lower(), "the Claims section doesn't cover the heartbeat"
+    assert re.search(r"30\D{0,3}min", claims, re.I), \
+        "the Claims section doesn't cover the 30-minute take-over of a silent claim"
+    assert any(re.search(r"claim", line, re.I) and re.search(r"fail|stop", line, re.I)
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say how a failed or stopped run ends its claim"
+    assert any(re.search(r"clos", line, re.I) and re.search(r"draft", line, re.I)
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say a failed fresh build closes its draft"
+    assert re.search(r"old head|head back", claims), \
+        "the Claims section doesn't say a failed rework puts the PR's old head back"
+    assert any("refresh" in line and re.search(r"claim", line, re.I)
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say what other boards' refreshes do with claims"
+    assert any("candidate" in line and "marker" in line for line in claims.splitlines()), \
+        "the Claims section doesn't say what other boards' refreshes do with the candidate marker"
+    assert re.search(r"\b75\b", claims), "the Claims section doesn't cover exit status 75"
+
+    limits = _section(arch, "## Known limitations and next steps")
+    assert not re.search(r"two boards can run the same task", limits, re.I), \
+        "the known limitations still say two boards can run the same task at once"
+    assert any(re.search(r"draft", line, re.I) and re.search(r"unclaim", line, re.I)
+               for line in limits.splitlines()), \
+        "the known limitations don't say a repository without draft PRs runs unclaimed"
+    assert any(re.search(r"claim", line, re.I) and re.search(r"dismiss", line, re.I)
+               and re.search(r"approv", line, re.I) and re.search(r"stale", line, re.I)
+               for line in limits.splitlines()), \
+        "the known limitations don't say a rework's claim commit can dismiss approvals where branch " \
+        "protection dismisses stale reviews"
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    assert any(re.search(r"(exit|return)\w*[^0-9\n]{0,20}75", line) and re.search(r"claim", line, re.I)
+               for line in ref.splitlines()), \
+        "docs/reference.md doesn't say `factory run TASK` exits 75 when another board holds the task's claim"
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any(re.search(r"claimed by .{1,30} since", row) for row in trouble), \
+        "no troubleshooting row for `claimed by HOST since`"
+    assert any("taken over by" in row and "nothing pushed" in row for row in trouble), \
+        "no troubleshooting row for `the claim was taken over by HOST; nothing pushed`"
+    assert any("refused a draft PR" in row for row in trouble), \
+        "no troubleshooting row for `GitHub refused a draft PR`"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    claimed = [row for row in requests
+               if re.search(r"claim|another board|other board", row.split("|", 2)[1], re.I)]
+    assert claimed, "no request row for a task claimed by another board"
+    assert any(re.search(r"30\D{0,12}min", row) for row in claimed), \
+        "the claimed-task row doesn't say a run takes over a claim silent for 30 minutes"
+    assert any(re.search(r"host|since", row, re.I) for row in claimed), \
+        "the claimed-task row doesn't say what the claim says"
