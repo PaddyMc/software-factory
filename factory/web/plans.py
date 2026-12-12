@@ -184,7 +184,7 @@ def _task_row(db, task: contracts.Task, by_id, link, term) -> str:
         state = views.status_html(info)
         ident = (f'<a class="id" href="/tasks/{quote(task.id, safe="")}">'
                  f'{views.esc(task.id)}</a>')
-        why = _link_ids(db.readiness(task.id), by_id) if info.kind == "waiting" else ""
+        why = _link_ids(db.readiness(task.id), by_id) if info.kind == "waiting" or row["claim"] else ""
         url = views.safe_url(row["pr_url"])
         number = views._pr_number(url)
         if url and number:

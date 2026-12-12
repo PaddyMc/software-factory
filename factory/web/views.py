@@ -244,7 +244,7 @@ def _running_row(db: DB, row, info: Status) -> str:
 def _plan_task_row(db: DB, row, info: Status) -> str:
     goal = _goal(db, row)
     why = ""
-    if info.kind == "waiting":
+    if info.kind == "waiting" or row["claim"]:
         why = f'<div class="why">{esc(db.readiness(row["id"]))}</div>'
     attempts = row["attempts"] or 0
     builds = f"{attempts} build" if attempts == 1 else f"{attempts} builds" if attempts else ""

@@ -1032,6 +1032,7 @@ class Pipeline:
         cleaned = self._cleaned_reviews(s)
         pointers = {step.name: f"factory show {t.id} --step {step.name}" for step in review_steps}
         tail = f"The planner's plan and every agent's full report: `factory show {t.id}`"
+        marker = prbody.candidate_marker(s["sha"])
         summary = s.get("summary")
         if summary is None:                  # also make direct pr_body callers safe on a verify-less flow
             summary = prbody.fallback_summary(t, self._changed_files(s), self._capped_reviews(cleaned))
@@ -1070,9 +1071,9 @@ class Pipeline:
 
         test_block = acceptance_tests_block(prbody.BLOCK_LIMIT) if test_report else ""
 
-        def assemble(with_tail: bool = True) -> str:
+        def assemble(with_tail: bool = True, with_marker: bool = True) -> str:
             # HTML closes a formatting element at the end of the document. Leaving `sub` open keeps
-            # the pointer in the footer while preserving t01's pin that it is the body's final text.
+            # the pointer in the footer; the candidate marker remains the body's final line.
             end = "<sub>" + footer + (" · " + tail if with_tail else "")
             return "\n\n".join([
                 *([f"**Stacked** on {', '.join(self.opts.stacked_on)}: merge those first. This PR shows only "
@@ -1089,7 +1090,7 @@ class Pipeline:
                 task_block,
                 *([test_block] if test_report else []),
                 *blocks.values(),
-                "---\n\n" + end,
+                "---\n\n" + end + ("\n\n" + marker if with_marker else ""),
             ])
 
         longest = sorted(review_steps, key=lambda step: len(cleaned[step.name]), reverse=True)
@@ -1121,10 +1122,11 @@ class Pipeline:
                  *([shrink_test, replace_test] if test_report else []), replace_task, replace_gates]
 
         def last_resort() -> str:
-            room = prbody.BODY_LIMIT - len(tail) - 2
+            suffix = "\n\n" + tail + "\n\n" + marker
+            room = prbody.BODY_LIMIT - len(suffix)
             if room < 0:                 # only a monkeypatched, impossibly small body limit
-                return (assemble(False) + "\n\n" + tail)[:max(0, prbody.BODY_LIMIT)]
-            return prbody.cap(assemble(False), room, f"factory show {t.id}") + "\n\n" + tail
+                return (assemble(False, False) + suffix)[:max(0, prbody.BODY_LIMIT)]
+            return prbody.cap(assemble(False, False), room, f"factory show {t.id}") + suffix
 
         return prbody.fit(assemble, steps, prbody.BODY_LIMIT, last_resort)
 

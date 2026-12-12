@@ -29,6 +29,7 @@ from .db import ACTIVE, open_db, pid_alive
 
 PREFIX = "<!-- factory-claim "
 CLAIM_RE = re.compile(r"^<!-- factory-claim (\{.*\}) -->")
+FAILED_RE = re.compile(r"^<!-- factory-claim-failed (\{.*\}) -->")
 RECENT = 1800                 # a claim commit with no PR is a leftover after this many seconds
 HEARTBEAT = 300               # the claiming run rewrites its heartbeat this often
 TTL = 1800                    # a heartbeat older than this lets another run take the claim over
@@ -84,6 +85,19 @@ def parse(body: str | None) -> dict | None:
     except json.JSONDecodeError:
         return None
     return block if isinstance(block, dict) else None
+
+
+def failed_at(body: str | None) -> str | None:
+    """The timestamp in a failed-claim block at the very start of a closed PR's body."""
+    m = FAILED_RE.match((body or "").splitlines()[0] if body else "")
+    if not m:
+        return None
+    try:
+        block = json.loads(m.group(1))
+    except json.JSONDecodeError:
+        return None
+    at = block.get("at") if isinstance(block, dict) else None
+    return str(at) if at else None
 
 
 def _now() -> str:

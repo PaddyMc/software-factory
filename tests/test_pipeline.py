@@ -23,6 +23,14 @@ from conftest import TASK
 SKIP = "unit_tests,e2e_tests"   # the toy repo has no Cargo workspace
 SANDBOX = [] if shutil.which("bwrap") else ["--no-sandbox"]
 
+
+def _before_candidate(body: str) -> str:
+    """The report before the candidate marker the refresh uses to recognise a factory push."""
+    before, separator, marker = body.rpartition("\n\n<!-- factory-candidate ")
+    assert separator and re.fullmatch(r"[0-9a-f]{40} -->", marker)
+    return before
+
+
 # A third, independent task: demo-t02 stacks on demo-t01, so something else is needed to
 # exercise a run of a task with no open dependency.
 TRUNK_PLAN = TASK + """- id: demo-t03
@@ -265,7 +273,7 @@ def test_a_huge_review_still_opens_a_pr_that_fits(factory_repo, home, fake_gh, m
     assert "DRAFT-ONE" not in body and "DRAFT-TWO" not in body and "DRAFT-THREE" in body
     note = re.search(r"… kept (\d+) of (\d+) characters: factory show demo-t01 --step review", body)
     assert note and int(note.group(1)) < int(note.group(2)) == len(third)
-    assert body.endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
+    assert _before_candidate(body).endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
     review = next(r for r in db.runs("demo-t01") if r["role"] == "review")
     assert review["report"] == huge
 
@@ -278,7 +286,7 @@ def test_the_pr_body_leaves_out_the_plan(factory_repo, home, fake_gh, monkeypatc
     body = json.loads(fake_gh.read_text())["prs"]["factory/demo-t01"]["body"]
     assert "<summary>Plan</summary>" not in body
     assert "**Files**: src/greet.txt" not in body
-    assert body.endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
+    assert _before_candidate(body).endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
     plan = next(r for r in open_db(home).runs("demo-t01") if r["role"] == "plan")
     assert plan["report"] == plays["PLANNER"][-1].content
 
@@ -315,7 +323,7 @@ def test_the_pr_shows_what_changed_and_what_to_check(factory_repo, home, fake_gh
     assert body.index("## What changed") < body.index("## What to check") < body.index("## Gates")
     assert "## Verifier report" not in body and "TITLE: Adds the greeting" not in body
     assert "Reviewer report (review)" in body
-    assert body.endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
+    assert _before_candidate(body).endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
     assert seen["summary"].title == "Adds the greeting"
     verify = next(r for r in open_db(home).runs("demo-t01") if r["role"] == "verify" and r["step"] == "verify")
     assert verify["report"] == plays["VERIFIER"][-1].content.strip()
@@ -347,13 +355,13 @@ def test_the_pr_body_reads_in_a_fixed_order(factory_repo, home, fake_gh, monkeyp
     assert "**Non-goals**\n\n- Anything else" in body
     assert "**Acceptance criteria**\n\n- src/greet.txt says hello" in body
     assert "**Verification commands**\n\n- `grep -q hello src/greet.txt`" in body
-    footer = body.rsplit("\n---\n\n", 1)[1]
+    footer = _before_candidate(body).rsplit("\n---\n\n", 1)[1]
     assert footer.startswith("<sub>Factory task `demo-t01`")
     assert "**Flow** `default`: plan, build, review, gates, verify" in footer
     assert f"Candidate `{candidate}` on base `main` (`{row['base_sha'][:12]}`)" in footer
     assert " · $0.00 · The planner's plan and every agent's full report: `factory show demo-t01`" in footer
     assert "\n" not in footer
-    assert body.endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
+    assert _before_candidate(body).endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
 
 
 def test_an_unparseable_summary_falls_back(factory_repo, home, fake_gh, monkeypatch):
@@ -1818,7 +1826,7 @@ def test_a_body_over_the_limit_falls_back_to_one_liners_and_a_capped_body(factor
     body = json.loads(fake_gh.read_text())["prs"]["factory/demo-t01"]["body"]
     assert len(body) <= 400
     assert re.search(r"… kept \d+ of \d+ characters: factory show demo-t01\n", body)
-    assert body.endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
+    assert _before_candidate(body).endswith("The planner's plan and every agent's full report: `factory show demo-t01`")
     db = open_db(home)
     for step, report in reports.items():
         run = next(r for r in db.runs("demo-t01") if r["role"] == "review" and r["step"] == step)
