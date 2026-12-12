@@ -11,6 +11,7 @@ How the factory takes a task contract to a pull request. To install and run it, 
 - **Isolation.** Agent commands and gates run under bubblewrap: read-only host, empty `$HOME`, `/tmp` and `/run`, cleared environment, no network unless asked. File tools stay in the worktree (reads also reach `dependency_sources`), and never write `.git`.
 - **Scope is the reviewer's call.** The builder may edit any file in the worktree; the contract's goal and non-goals bound the change, and unrelated edits are findings.
 - **Settings come from the main checkout,** never from a task worktree, so an agent can't weaken its own gates or change its own prompt.
+- **The worker maintains the checkout unattended.** `factory start` fast-forwards the main checkout's trunk and spends within its daily `--budget` without supervision. Agents themselves still never commit to the checkout, push, merge or see secrets; the foreground worker owns the checkout update and the task children own their worktrees.
 
 ---
 
@@ -271,6 +272,44 @@ Review and merge from the bottom of each stack up. After each merge, run `factor
 A stacked PR merged before a refresh moved it lands in its dependency's branch, not the trunk. Refresh counts the task as merged only once the PR's changes reached the trunk. If the dependency's PR merges after it, that merge carries its changes along. While the dependency's PR is still open, the task stays `pr_open` with a note saying it waits for that PR. If the dependency's PR had already merged or closed, nothing will carry its changes, so the task becomes `conflict`: running it replays its own commits onto the trunk in a new PR. Changes that reached the trunk some other way, such as a commit landed by hand, also count as merged.
 
 The run ends when nothing more can start, and prints each task's outcome and the PRs in merge order. Run the plan again to continue: tasks with PRs are kept, failed tasks run again, and tasks that waited on them start once they have PRs. `abandoned` tasks (holds) are skipped. Tasks whose verification the factory refuses are reported as manual.
+
+---
+
+## The worker
+
+`factory start --budget USD` is one foreground worker for a board, not a daemon or a service manager. At startup and every `--poll` seconds (120 by default) it loads and syncs the contracts, refreshes GitHub, and selects the plans named by repeated `--plan` options, or every plan by default. Only one live worker may own a board; `worker.json` identifies it, but a file whose pid is dead is stale rather than a lock.
+
+A selected task can start when it is `queued`, `conflict`, `ci_failed` or `changes_requested`, when every dependency is merged or has an open PR, and when it is not held, already running here or elsewhere, or covered by another board's live claim. A `failed` task is also eligible for its daily retry, described below. The worker starts ready tasks in plan order, up to `--parallel` child processes at once. Each child is the same `factory run TASK --quiet` pipeline as a foreground run: it makes one worktree and one PR, including conflict resolution and CI or review rework.
+
+Each task uses its plan's flow from `plan_flows`, falling back to `flow`; the worker's `--flow` overrides both. `--base`, `--model`, `--max-cost`, `--max-attempts`, `--skip-gates` and `--no-sandbox` pass through to every child, `--network-for` enables network only for its named tasks, and the reference lists every flag and default. `--until-idle` exits 0 once nothing is running, draining or able to start; without it the worker waits for later contract edits, merges, reviews, retries and claims.
+
+### Budget and daily retries
+
+`--budget` is required and counts this board's priced spend since 00:00 UTC. Once that spend reaches the budget the worker starts nothing until 00:00 UTC, while runs already in flight finish. A run with a model that has no price is warned about and excluded from this accounting. Each child gets a cost cap of the budget left when it starts, or the smaller `--max-cost` when one was supplied. The bound is deliberately loose: up to `--parallel` runs may each spend up to the budget that was left when they started, so concurrent runs can overshoot the daily total. The budget does not include another box's board or its runs.
+
+A `failed` task gets at most one automatic retry per UTC day. Any run or failed claim recorded since 00:00 UTC suppresses another start until the next day; this includes failures recorded on another board. A task whose child leaves it `queued` is refused for the rest of that worker process rather than spun in a tight loop.
+
+### Updating the checkout
+
+Every poll fetches `origin/TRUNK`, where TRUNK is `--base` or the checkout's current branch. The worker retains an update only when the main checkout is on TRUNK, has no changes to tracked files, and has no commits that origin lacks. It then fast-forwards with `git merge --ff-only` only after the whole board has drained: no live task run here or on another board remains. It reloads the contracts and board after the merge. If the changed paths include the editable factory package inside this checkout, it uses `execv` to restart on the new code while keeping its pid and `worker.json`; changes to `pyproject.toml` or `uv.lock` instead require the operator to reinstall changed dependencies.
+
+Unsafe checkouts are left untouched. Once per distinct reason the worker logs `not updating TRUNK: can't reach origin`, `the checkout is on BRANCH`, `the checkout has changes to tracked files`, `it has N commit(s) origin doesn't`, or `merge failed`. A pending fast-forward pauses new starts while existing runs drain; a fresh safety check runs after draining and before merging.
+
+### State and signals
+
+`$FACTORY_HOME/worker.json` (by default `~/.factory/worker.json`) contains the worker's pid, start and update times, daily budget, selected plans, current state and human-readable detail. Its state is `waiting`, `working`, `draining` or `budget`. Waiting detail distinguishes unmet dependencies, open PRs, tasks running elsewhere, claims on other boards and failed tasks awaiting their next daily retry. The file is replaced atomically only when its meaningful contents change and is removed on an ordinary exit.
+
+`factory stop worker` sends SIGTERM (then SIGKILL after `--wait`, if necessary). On SIGTERM the worker terminates its task children, waits for them, exits 1 and removes `worker.json`. Ctrl-C is deliberately different: the worker exits 0 and leaves task runs alive so they can still finish and open their PRs. A crash can leave a stale file, but the next worker or stop command reclaims it.
+
+### Claims
+
+- **Which runs claim.** Before any agent runs, every fresh build claims its task, and every resolve, conflict, CI or review rework and `--force` rebuild claims its existing PR. `--no-pr` runs and bench runs never claim. A worker child follows these same rules.
+- **The claim commit and leased push.** The run creates an empty claim commit with `git commit-tree`, subject `factory: claim TASK [skip ci]` and `Factory-Board` and `Factory-Host` trailers. A fresh build's commit sits on its base; a rework's sits on the PR's old head, which remains the base its agents build from. No branch is checked out and the main checkout's index and files do not move. The push to `factory/TASK` uses `git push --force-with-lease`, leased on the expected old head or on the branch's absence, so exactly one racing board can win. A stale claim's parent, not the stale claim commit, becomes a take-over commit's parent.
+- **The draft PR and claim block.** A fresh claim push is ahead of its base, so the run can open a draft PR with `gh pr create --draft`. Its body's first-line `<!-- factory-claim {…} -->` claim block records `board`, `host`, `kind`, `since` and `heartbeat`, with prose naming the host and start time; a board's stable random id lives in `$FACTORY_HOME/board-id`. A rework converts the existing PR to a draft and adds the same block while preserving the old body. When gates pass, the final candidate push is leased on the claim commit and replaces it, so the claim is never one of the PR's commits; the block is removed and the PR becomes ready for review.
+- **Heartbeat and take-over.** A background thread rewrites only the block's `heartbeat` every 5 minutes and stops rather than overwriting another run's block. A heartbeat, or `since` before the first heartbeat, silent for more than 30 minutes lets another run take the claim over. On the claim's own board, a missing or dead run also makes it stale. The take-over push is leased on the current claim commit, so only one contender wins; the winner rewrites the block and comments whose claim it replaced and when that claim went silent. Network failures delay a heartbeat but never stop the task itself.
+- **A failed or stopped run ends its claim.** The heartbeat stops first. For a fresh build the factory closes the draft PR, replaces its block with a `factory-claim-failed` marker, comments with the failure and deletes the branch with a lease on the claim commit. For a failed or stopped rework it puts the PR's old head and body back, marks it ready again and comments; no candidate replaces the old head. If another board already took over, cleanup refuses to touch that PR.
+- **What other boards refresh.** Every `factory status --refresh` and worker poll records another board's claim block and PR URL on the local task, never its own board's claim, and a claimed `conflict`, `ci_failed` or `changes_requested` task is shown as `pr_open` while the other board works. Live claims keep schedulers from starting a duplicate. The candidate marker is trusted independently: a refresh adopts a foreign PR head as the new candidate only when the PR body's final candidate marker names that exact head. A closed PR's failed-claim marker records its latest failure time for the daily-retry rule.
+- **Losing a race.** If another board holds a live claim, `factory run TASK` prints the holder and PR and exits with status 75 before agents start. A worker or plan scheduler skips that task until a later refresh changes the claim. If a take-over wins while a run is finishing, the old run's leased candidate push fails with `the claim was taken over by HOST; nothing pushed` rather than overwriting the new holder.
 
 ---
 
@@ -815,7 +854,8 @@ The agent interface is a single seam: a role receives a `Ctx` with `log`, `progr
 - **Conflicts and CI failures are found on refresh, not live.** GitHub computes `mergeable` lazily, so a PR that just started conflicting may show up one `status --refresh` later.
 - **Restacked PRs aren't re-gated by the build flow.** After a rebase the PR comment names the commit the gates ran on. CI runs on the new one, and a refresh marks it `ci_failed` if that fails. Before landing it, `factory land` runs the gates at any head whose newest passing gate run does not name that head.
 - **A CI fix is gated, but the gates can't run CI's own checks.** The builder is told to reproduce each failure with `run`, and CI on the new head decides. A fix that doesn't hold shows up red again on the next refresh.
-- **Two boards can run the same task at once.** Nothing claims a task across boards. Planned: a draft PR as the claim.
+- **A repository without draft PRs runs unclaimed.** GitHub can refuse drafts on private repositories without a paid plan. The candidate PR still opens, but that run cannot exclude another board.
+- **A rework's claim commit can dismiss approvals where branch protection dismisses stale reviews.** The same protection can dismiss the approval again when the candidate replaces the claim. A repository whose reviews must survive either disables that protection or cannot use claims.
 - **A PR stacked on several dependencies is taken up as stacked on the one it targets**, since the others are merged into its branch and the PR doesn't name them.
 - **A PR taken up from GitHub treats the reviews that existed at take-up as addressed**; a watermarked review before the take-up never triggers a rework.
 - **Before/after comparisons by prompt version are confounded by the task mix.** Later tasks differ and few runs share a version, so `factory stats` gives signals, not proof, until `factory bench` replays fixed cases under different prompts and models; see [Measuring the factory](#measuring-the-factory).

@@ -1,6 +1,6 @@
 # Factory: what's next
 
-Gaps found by comparing the factory with similar projects (2026-10-31). This list is not backlog: executable work is a task contract in a repository's plans. Smaller known limitations (the reviewer runs before the gates, context cost, the builder re-exploring what the planner read, two boards running one task) are in the [Known limitations](docs/architecture.md#known-limitations-and-next-steps).
+Gaps found by comparing the factory with similar projects (2026-10-31). This list is not backlog: executable work is a task contract in a repository's plans. Smaller known limitations (the reviewer runs before the gates, context cost, the builder re-exploring what the planner read, runs staying unclaimed where draft PRs are disabled) are in the [Known limitations](docs/architecture.md#known-limitations-and-next-steps).
 
 | # | Gap | Effort | Depends on |
 |---|---|---|---|
@@ -10,7 +10,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | Nothing measures the factory itself. Done: `factory stats` ([Measuring the factory](docs/architecture.md#measuring-the-factory)) and `factory bench` ([Evaluating flows](docs/architecture.md#evaluating-flows-factory-bench)) | — | — |
 | 4 | Learn from feedback. Planned as a knowledge crew: [wiki](docs/plans/wiki.md) | medium | 1, 3 |
 | 5 | Steer a running agent. Planned: [steer](docs/plans/steer.md) | small | flow-tuning |
-| 6 | Runs need this machine | large | a shared board |
+| 6 | Runs need this machine. Several boxes can share one backlog through [claims](docs/architecture.md#claims); a **shared board** for one live view of every box stays open | large | — |
 | ✓ | Reshape the agent flow. Done: [Agent flows](docs/architecture.md#agent-flows) | — | — |
 | ✓ | Compare flows and setups. Done: [Evaluating flows (factory bench)](docs/architecture.md#evaluating-flows-factory-bench) | — | — |
 | ✓ | The steps of a flow are still the first version's. Done: [The strict flow](docs/architecture.md#the-strict-flow) | — | — |
@@ -22,7 +22,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 15 | Specify the shipped factory for implementers. Planned in [factory-spec](docs/plans/factory-spec.md) | medium | shipped factory |
 | 16 | Nothing reviews a change for security, and a builder can rewrite its reviewer's guidance. Planned: [security-review](docs/plans/security-review.md) | medium | 9, 14 |
 | ✓ | Plans can't be read on the web page, and a task doesn't link to the plan that explains it. Done: [The web page](docs/architecture.md#the-web-page) | — | — |
-| 18 | The backlog moves only while someone is at the terminal. Planned: [devbox](docs/plans/devbox.md) | medium | — |
+| ✓ | The backlog moves only while someone is at the terminal. Done: [the worker](docs/architecture.md#the-worker) | — | — |
 | 19 | The bench can't rank flows: every variant solves every shipped case, and comparisons have no error bars. Planned: [evals](docs/plans/evals.md) | medium | 8, 14 |
 | 20 | Follow a task’s agent thoughts across runs and retries in the terminal and web UI. [Thought timeline](docs/plans/thought-timeline.md) | small | 10, 12 (shipped) |
 | 21 | Nothing measures the factory against an outside benchmark, and the SWE-bench Verified target is retired. Planned: [external-evals](docs/plans/external-evals.md) | medium | 19 |
@@ -128,7 +128,7 @@ Later, holdout tests could be written at plan time by `/plan-workstream` and kep
 
 **Sketch.** First, a shared board: state in a server database (Postgres, say) instead of the local SQLite file, so agents run on a cloud box while you watch from the laptop. Keep the offline bubblewrap sandbox. The box needs dependencies fetched ahead of time, since the sandbox is offline, and its own `gh` login. Lowest priority: local runs are a deliberate trade for the offline sandbox.
 
-[Item 18](#18-run-the-backlog-unattended) covers the part that needs neither a shared board nor hosted workspaces: long-running workers on one or more remote boxes, watched with `factory web` over `ssh -L`. Each run claims its task with a draft PR, so several boards can share one backlog through GitHub. The shared board stays open for one live view of every box and one budget across them.
+[Item 18](#18-run-the-backlog-unattended) covers the part that needs neither a shared board nor hosted workspaces: long-running workers on one or more remote boxes, watched with `factory web` over `ssh -L`. Each run claims its task with a draft PR, so several boxes can share one backlog through claims. The shared board stays open for one live view of every box and one budget across them.
 
 ## 7. Reshape the agent flow
 
@@ -246,6 +246,8 @@ The [factory-spec plan](docs/plans/factory-spec.md) covers the behavior shipped 
 - Board cards, task breadcrumbs and spec refs link into the plan pages.
 
 ## 18. Run the backlog unattended
+
+**Done.** [The worker](docs/architecture.md#the-worker) polls every selected plan, enforces each box's daily budget, retries failures, fast-forwards a clean trunk after draining and restarts for editable factory updates. [Claims](docs/architecture.md#claims) coordinate boards with draft PRs. Keeping the box alive remains the operator's job.
 
 **Gap.** The backlog moves only while someone is at the terminal:
 - `factory run PLAN` runs one plan and ends when nothing more can start. A task whose dependency is in another plan waits until someone reruns its plan.
