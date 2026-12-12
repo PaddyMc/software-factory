@@ -39,7 +39,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import agents, contracts, worker
+from factory import agents, claims, contracts, worker
 from factory.cli import main
 from factory.db import open_db
 from factory.pipeline import stopped_note
@@ -233,19 +233,20 @@ class Child:
 
     It claims its task as a real child does, runs for `seconds` of fake time, then ends on the
     board as `outcome` says: "pr" (a PR, stacked on the task's open dependencies), "failed", or
-    "queued" (refused before it began: the task stays queued and the child's stderr says why).
+    "queued" (refused before it began: the task stays queued and the child's stderr says why), or
+    "claimed" (it lost the claim race: exit 75, the task staying queued with the claim's note).
     """
 
     def __init__(self, db, clock, task_id, args, sha, seconds=10.0, outcome="pr", cost=None,
-                 stderr=""):
+                 stderr="", note=""):
         self.db, self.clock, self.task_id, self.args = db, clock, task_id, args
         self.sha = sha
         self.launched_at, self.ends_at = clock.t, clock.t + seconds
-        self.outcome, self.cost = outcome, cost
+        self.outcome, self.cost, self.note = outcome, cost, note
         self.terminated = False
         self.finished_at, self.returncode = None, None
         self.stderr = io.StringIO(stderr)
-        if outcome == "queued":          # a refused child never claims its task
+        if outcome in ("queued", "claimed"):   # a refused or claim-losing child never claims its task
             self.run_id = None
         else:
             self.run_id = db.start_run(task_id, "build", 1, model="openrouter:z-ai/glm-5.3")
@@ -263,6 +264,10 @@ class Child:
         self.finished_at = self.clock.t
         if self.outcome == "queued":     # refused: the task stays queued, the stderr explains
             self.returncode = 1
+            return
+        if self.outcome == "claimed":    # the race was lost: exit 75, as claims.ClaimLost does
+            self.db.update(self.task_id, note=self.note, progress=None)
+            self.returncode = 75
             return
         if self.run_id is not None:
             self.db.finish_run(self.run_id, "committed")
@@ -302,11 +307,12 @@ class Child:
 class Launcher:
     """launch(task_id, args) as the worker calls it: one recorded fake child per task it starts."""
 
-    def __init__(self, db, clock, sha, seconds=10.0, outcome="pr", cost=None, stderr=""):
+    def __init__(self, db, clock, sha, seconds=10.0, outcome="pr", cost=None, stderr="", note=""):
         self.db, self.clock, self.sha = db, clock, sha
         self.seconds, self.outcome, self.cost, self.stderr = seconds, outcome, cost, stderr
+        self.note = note
         self.children = []
-        self.overrides = {}              # task id -> per-child seconds/outcome/cost/stderr
+        self.overrides = {}              # task id -> per-child seconds/outcome/cost/stderr/note
 
     def __call__(self, task_id, args):
         over = self.overrides.get(task_id, {})
@@ -314,7 +320,8 @@ class Launcher:
                       seconds=over.get("seconds", self.seconds),
                       outcome=over.get("outcome", self.outcome),
                       cost=over.get("cost", self.cost),
-                      stderr=over.get("stderr", self.stderr))
+                      stderr=over.get("stderr", self.stderr),
+                      note=over.get("note", self.note))
         self.children.append(child)
         return child
 
@@ -1315,3 +1322,173 @@ def test_start_refuses_up_front_like_a_plan_run(repo, home, fake_gh, capsys, mon
     assert main(["start", "--budget", "5", "--until-idle"]) == 1
     assert "flow tested has a test step: set test_paths in .factory/config.yaml" in _said(capsys)
     assert open_db(home).runs("a-t01") == []            # nothing was started
+
+
+# --------------------------------------------------------------- claims (devbox-t11)
+
+def _claim_block(host="devbox-b", board="0ee33bad3f7c", when=None):
+    """Another board's claim block, as its claiming run leaves it at the head of a draft PR's body."""
+    if when is None:
+        when = dt.datetime.now(dt.timezone.utc)
+    since = when.isoformat(timespec="seconds") if isinstance(when, dt.datetime) else str(when)
+    return {"board": board, "host": host, "kind": "build", "since": since, "heartbeat": since}
+
+
+def _claimed_pr(fake_gh, task_id, block):
+    """A draft PR on factory/TASK carrying `block`'s claim, as GitHub would list it."""
+    s = json.loads(fake_gh.read_text()) if fake_gh.is_file() else {"prs": {}, "calls": []}
+    pr = {"url": f"https://github.test/pr/{len(s['prs']) + 1}", "state": "OPEN", "base": "main",
+          "title": f"factory/{task_id}",
+          "body": f"<!-- factory-claim {json.dumps(block)} -->\n"
+                  f"The factory is building this task on {block['host']} since "
+                  f"{block['since'][11:16]} UTC. This draft becomes ready when its gates pass.\n",
+          "isDraft": True}
+    s["prs"][f"factory/{task_id}"] = pr
+    fake_gh.write_text(json.dumps(s))
+    return pr
+
+
+def _claim_over(fake_gh, task_id):
+    """The claiming board's draft PR closes carrying no failed-claim block, so its claim is gone."""
+    s = json.loads(fake_gh.read_text())
+    s["prs"][f"factory/{task_id}"].update(state="CLOSED", isDraft=False, body="")
+    fake_gh.write_text(json.dumps(s))
+
+
+def test_the_claimed_draft_pr_fixture_is_recorded_and_goes_silent(repo, home, board, fake_gh):
+    """What the tests below build on: a draft PR on factory/TASK whose body starts with another
+    board's claim block is recorded by a refresh as that board's claim — never taken up as this
+    board's PR — and readiness names the holder while the heartbeat is within claims.TTL, offering
+    the claim to a run only once the heartbeat is older."""
+    _plans(repo, alpha=_task("a-t01"))
+    board.sync(contracts.load_all(repo))
+    pr = _claimed_pr(fake_gh, "a-t01", _claim_block())
+    assert main(["status", "--refresh"]) == 0                     # as the worker's own refresh does
+    row = board.task("a-t01")
+    assert row["status"] == "queued" and not row["pr_url"]       # the claimed draft is not taken up
+    recorded = json.loads(row["claim"])
+    assert recorded["host"] == "devbox-b" and recorded["url"] == pr["url"]
+    assert board.readiness("a-t01").startswith("claimed on devbox-b since")
+
+    silent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=claims.TTL + 60)
+               ).isoformat(timespec="seconds")
+    _claimed_pr(fake_gh, "a-t01", _claim_block(when=silent))
+    body = json.loads(fake_gh.read_text())["prs"]["factory/a-t01"]["body"]
+    assert claims.parse(body)["heartbeat"] == silent             # the edit aged the PR's bytes
+    assert main(["status", "--refresh"]) == 0
+    assert board.readiness("a-t01").startswith("claim on devbox-b silent since")
+
+
+def test_the_worker_skips_tasks_claimed_by_other_boards(repo, home, board, fake_gh, capsys):
+    """A task whose recorded claim heartbeats within claims.TTL — another board's live claim, as the
+    refresh records it — never starts, while the rest of the board runs; once nothing can start, the
+    worker's waiting line ends with how many tasks other boards claim."""
+    _plans(repo, alpha=_task("a-t01") + _task("a-t02"))
+    board.sync(contracts.load_all(repo))
+    _claimed_pr(fake_gh, "a-t01", _claim_block())              # devbox-b's live claim on a-t01
+    clock = Clock()
+    launcher = Launcher(board, clock, sha=_sha(repo), seconds=10.0)
+    assert worker.run(repo, home, _args(budget=100.0), launch=launcher,
+                      clock=clock.time, sleep=clock.sleep) == 0
+    out = capsys.readouterr().out
+
+    assert launcher.started == ["a-t02"]                       # the claimed task never starts
+    assert _events(out, "start", "a-t01") == []
+    row = board.task("a-t01")
+    assert row["status"] == "queued" and not row["pr_url"]     # left where the refresh recorded it
+    lines = _waiting_lines(out)
+    assert len(lines) == 1                                    # said once, at the idle poll
+    assert lines[0].endswith("1 task(s) claimed by other boards")
+
+
+def test_a_stale_claim_is_startable(repo, home, board, fake_gh, capsys):
+    """A task whose recorded claim is older than claims.TTL is startable under the other rules, so
+    the worker starts it and its run takes the claim over."""
+    _plans(repo, alpha=_task("a-t01"))
+    board.sync(contracts.load_all(repo))
+    silent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=claims.TTL + 60)
+              ).isoformat(timespec="seconds")
+    _claimed_pr(fake_gh, "a-t01", _claim_block(when=silent))   # devbox-b went silent mid-claim
+    clock = Clock()
+    launcher = Launcher(board, clock, sha=_sha(repo), seconds=10.0)
+    assert worker.run(repo, home, _args(budget=100.0), launch=launcher,
+                      clock=clock.time, sleep=clock.sleep) == 0
+    out = capsys.readouterr().out
+
+    assert launcher.started == ["a-t01"]                      # its run takes the claim over
+    assert len(_events(out, "start", "a-t01")) == 1
+    row = board.task("a-t01")
+    assert row["status"] == "pr_open" and row["pr_url"]
+
+
+def test_a_child_that_lost_its_claim_is_tried_again_later(repo, home, board, fake_gh, capsys):
+    """A child that exits 75 — it lost a race the refresh hadn't seen yet — is logged
+    `claimed TASK: NOTE`, counts as neither refused nor failed, and is started again at a later
+    poll once the refresh no longer records a live claim."""
+    _plans(repo, alpha=_task("a-t01"))
+    board.sync(contracts.load_all(repo))
+    note = (f"claimed by devbox-b since {dt.datetime.now(dt.timezone.utc):%H:%M} UTC: "
+            "https://github.test/pr/9")
+    holder = []                # [launcher], so the clock's sleep hooks reach the launcher they wind
+    clock = Clock(on_sleep=_chain(
+        _do_at(2.0, lambda: _claimed_pr(fake_gh, "a-t01", _claim_block())),   # the race, still unseen
+        _do_at(45.0, lambda: (_claim_over(fake_gh, "a-t01"),                   # devbox-b's claim ends…
+                              holder[0].overrides.update({"a-t01": {"seconds": 10.0, "outcome": "pr"}}))),
+        _halt_at(80.0),                       # a daemon worker would keep waiting; that's enough
+    ))
+    launcher = Launcher(board, clock, sha=_sha(repo))
+    holder.append(launcher)
+    launcher.overrides["a-t01"] = {"seconds": 10.0, "outcome": "claimed", "note": note,
+                                  "stderr": note + "\n"}
+    with pytest.raises(Halted):               # no --until-idle: it waits, and the later poll retries
+        worker.run(repo, home, _args(budget=100.0, poll=30.0, until_idle=False), launch=launcher,
+                   clock=clock.time, sleep=clock.sleep)
+    out = capsys.readouterr().out
+
+    assert launcher.started == ["a-t01", "a-t01"]             # tried again once the claim is gone
+    assert launcher.children[1].launched_at >= 60.0           # never before the poll that saw it gone
+    claimed = _events(out, "claimed", "a-t01")
+    assert len(claimed) == 1 and claimed[0].endswith(f"a-t01: {note}")
+    assert "stayed queued" not in out                          # the exit is neither a refusal…
+    assert _events(out, "retry", "a-t01") == []               # …nor a failure
+    assert board.task("a-t01")["status"] == "pr_open"         # and the later run ends with its PR
+
+
+def test_a_claim_that_failed_today_on_another_board_waits_for_tomorrow(repo, home, board, capsys):
+    """devbox-t03's daily rule also counts a claim that failed today — on any board — as a run that
+    started today: a failed task whose claim_failed_at is since 00:00 UTC today waits for tomorrow,
+    even though none of this board's own runs started today."""
+    _plans(repo, alpha=_task("a-t01") + _task("a-t02"))
+    board.sync(contracts.load_all(repo))
+    yesterday = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat(timespec="seconds")
+    rid = board.start_run("a-t01", "build", 1, model="openrouter:z-ai/glm-5.3")
+    board.claim("a-t01", os.getpid())                         # it ran here yesterday, and failed
+    board.finish_run(rid, "failed")
+    board.conn.execute("UPDATE runs SET started_at=? WHERE id=?", (yesterday, rid))
+    board.conn.commit()
+    # …and its claim failed today, on another board: the refresh keeps the time on this board.
+    board.update("a-t01", status="failed", note="the build failed", progress=None, pid=None,
+                 claim_failed_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
+
+    clock = Clock()
+    launcher = Launcher(board, clock, sha=_sha(repo), seconds=10.0)
+    assert worker.run(repo, home, _args(budget=100.0), launch=launcher,
+                      clock=clock.time, sleep=clock.sleep) == 0
+    out = capsys.readouterr().out
+    assert launcher.started == ["a-t02"]                      # a-t01 waits for tomorrow
+    assert _events(out, "start", "a-t01") == []
+    lines = _waiting_lines(out)
+    assert len(lines) == 1 and lines[0].endswith("1 failed task(s) retry after 00:00 UTC")
+    assert board.task("a-t01")["status"] == "failed"
+
+    # Once the failed claim is yesterday's, the daily rule lets the task run again.
+    board.update("a-t01", claim_failed_at=yesterday)
+    capsys.readouterr()
+    clock2 = Clock()
+    launcher2 = Launcher(board, clock2, sha=_sha(repo), seconds=10.0)
+    assert worker.run(repo, home, _args(budget=100.0), launch=launcher2,
+                      clock=clock2.time, sleep=clock2.sleep) == 0
+    out2 = capsys.readouterr().out
+    assert launcher2.started == ["a-t01"]                      # retried once the day rolls over
+    assert len(_events(out2, "retry", "a-t01")) == 1
+    assert board.task("a-t01")["status"] == "pr_open"
