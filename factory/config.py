@@ -11,6 +11,7 @@ cannot weaken its own gates.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -71,6 +72,9 @@ class LandConfig:
     method: str = "squash"
     max_holds: int = 2
     require_checks: bool = True
+    max_fixes: int = 2
+    fix_max_cost: float = 3.0
+    fix_parallel: int = 2
 
 
 @dataclass(frozen=True)
@@ -180,7 +184,8 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
         land = d["land"]
         if not isinstance(land, dict):
             raise ConfigError("land must be a mapping")
-        _known(land, {"release", "method", "max_holds", "require_checks"}, "land")
+        _known(land, {"release", "method", "max_holds", "require_checks", "max_fixes", "fix_max_cost",
+                      "fix_parallel"}, "land")
         release = str(land.get("release") or "main")
         method = land.get("method", "squash")
         if method not in ("squash", "merge", "rebase"):
@@ -191,6 +196,15 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
         require_checks = land.get("require_checks", True)
         if type(require_checks) is not bool:
             raise ConfigError("land.require_checks must be a boolean")
+        max_fixes = land.get("max_fixes", 2)
+        if type(max_fixes) is not int or max_fixes < 0:
+            raise ConfigError("land.max_fixes must be a non-negative integer")
+        fix_max_cost = land.get("fix_max_cost", 3.0)
+        if type(fix_max_cost) not in (int, float) or not math.isfinite(fix_max_cost) or fix_max_cost <= 0:
+            raise ConfigError("land.fix_max_cost must be a positive number")
+        fix_parallel = land.get("fix_parallel", 2)
+        if type(fix_parallel) is not int or fix_parallel <= 0:
+            raise ConfigError("land.fix_parallel must be a positive integer")
         trunk = kw.get("trunk")
         if trunk is None:
             raise ConfigError("land needs trunk: the branch factory PRs target and factory land merges into")
@@ -198,7 +212,8 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
             raise ConfigError(f"land.release must differ from trunk ({trunk}): "
                               "landing would merge into the release branch unattended")
         kw["land"] = LandConfig(release=release, method=method, max_holds=max_holds,
-                                require_checks=require_checks)
+                                require_checks=require_checks, max_fixes=max_fixes,
+                                fix_max_cost=float(fix_max_cost), fix_parallel=fix_parallel)
     from . import flows as F                                  # lazy: flows.py imports ConfigError from this module
     defined = F.parse_flows(d["flows"]) if d.get("flows") is not None else {}
     kw["flows"] = {**defined, "default": F.DEFAULT, "strict": F.STRICT, "fix": F.FIX}  # built-ins always exist

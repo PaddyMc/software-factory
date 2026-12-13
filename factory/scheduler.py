@@ -49,7 +49,8 @@ def plan_pid_file(home: Path, name: str) -> Path:
 
 def default_launch(repo: Path) -> Callable[[str, list[str]], subprocess.Popen]:
     def launch(task_id: str, args: list[str]) -> subprocess.Popen:
-        return subprocess.Popen([sys.executable, "-m", "factory.cli", "run", task_id, "--quiet", *args],
+        quiet = () if "--quiet" in args else ("--quiet",)
+        return subprocess.Popen([sys.executable, "-m", "factory.cli", "run", task_id, *quiet, *args],
                                 cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, start_new_session=True, text=True)
     return launch
@@ -93,6 +94,9 @@ def run(db: DB, plan: Plan, launch: Callable[[str, list[str]], subprocess.Popen]
                     continue
                 del running[tid]
                 row = db.task(tid)
+                if row["status"] not in ACTIVE:
+                    db.update(tid, pid=None)
+                    row = db.task(tid)
                 results[tid] = row["status"]
                 extra = row["pr_url"] if row["status"] == "pr_open" else (row["note"] or "").splitlines()[0][:140] if row["note"] else ""
                 if proc.returncode not in (0, 1) and not extra:
