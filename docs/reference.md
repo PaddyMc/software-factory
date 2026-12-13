@@ -275,7 +275,7 @@ Useful `run` flags:
 | `--flow NAME` | The agent flow to run (a key of `flows`; default: the config's `flow`) |
 | `--model M` | Override every step's model |
 | `--max-attempts N` | Build attempts (default 3) |
-| `--max-cost USD` | Abort the task above this cost |
+| `--max-cost USD` | Abort the run once it has spent more than this; what the task's earlier runs cost doesn't count |
 | `--network` | Allow network in the sandbox |
 | `--no-pr` | Stop after the gates pass, without pushing |
 | `--skip-gates a,b` | Skip the named gates |

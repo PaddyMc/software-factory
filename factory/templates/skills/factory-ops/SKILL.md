@@ -79,7 +79,7 @@ These are read-only and safe to run, as are `top --once`, `logs`, `transcript`, 
 | New work | `/plan-workstream` (Codex: `$plan-workstream`) → plan PR → `factory sync` → `factory run PLAN` |
 | Several boards | One board per `FACTORY_HOME`. Parallelism comes from `--parallel` and concurrent plan runs. Use a separate `FACTORY_HOME` for experiments |
 | Several people, one backlog | Each keeps their own board; never commit `factory.db`. `factory sync && factory status --refresh` takes up the open and merged `factory/*` PRs others opened. Nothing claims a task across boards, so agree who runs which plan |
-| Costs | `--max-cost USD` caps each task; `top` and `status` show spend. Keep the provider's credits topped up |
+| Costs | `--max-cost USD` caps what each run of a task spends; `top` and `status` show spend. Keep the provider's credits topped up |
 | Models, step limits | `models:` and `max_steps:` per role (`plan`, `test`, `build`, `review`, `verify`, `select`, `land`) in `.factory/config.yaml`; one-off `--model provider:model` |
 | Compare flows or models | Compare flows with `factory bench run --flow A --flow B --repeat 3 --max-cost USD`; compare models by repeating `--model provider:model` on one flow. Then use `factory bench report` or `factory bench compare RUN_A RUN_B`. Fixture cases run in isolated cells without PRs, leaving the board and checkout untouched. A run spends real money, capped by `--max-cost`, so give the user the command rather than running it yourself |
 | Clean the board, start again | references/board.md |

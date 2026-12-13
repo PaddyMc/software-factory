@@ -1476,7 +1476,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("target", help="a plan (path, or file name without .md) or a task id")
     s.add_argument("--parallel", type=int, default=3, help="plan run: max tasks running at once")
     s.add_argument("--network-for", help="plan run: comma list of task ids that get --network")
-    s.add_argument("--max-cost", type=float, help="abort a task once it has cost this many USD")
+    s.add_argument("--max-cost", type=float,
+                   help="abort a task's run once it has spent this many USD (earlier runs don't count)")
     s.add_argument("--base", help="base branch for the worktree and PR (default: trunk, else current branch)")
     s.add_argument("--model", help="override every role's model, e.g. openrouter:z-ai/glm-5.3")
     s.add_argument("--max-attempts", type=int, default=3, help="max build attempts (review/gate loops)")
@@ -1503,7 +1504,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--base", help="base branch for the worktree and PR (default: trunk, else current branch)")
     s.add_argument("--flow", help="the agent flow to run (a key of `flows`; default: each plan's flow)")
     s.add_argument("--model", help="override every role's model, e.g. openrouter:z-ai/glm-5.3")
-    s.add_argument("--max-cost", type=float, help="abort a task once it has cost this many USD")
+    s.add_argument("--max-cost", type=float,
+                   help="abort a task's run once it has spent this many USD (earlier runs don't count)")
     s.add_argument("--max-attempts", type=int, default=3, help="max build attempts (review/gate loops)")
     s.add_argument("--network-for", help="comma list of task ids that get --network")
     s.add_argument("--skip-gates", default="", help="comma list, e.g. e2e_tests (recorded in the PR body)")
