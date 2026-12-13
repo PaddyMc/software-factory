@@ -730,6 +730,37 @@ def test_conflict_that_now_replays_cleanly_goes_straight_to_the_gates(factory_re
     assert git(factory_repo, "rev-parse", f"{db.task('demo-t01')['candidate_sha']}^") == new_main
 
 
+def test_a_failed_resolution_leaves_the_board_on_the_prs_head_and_base(factory_repo, home, fake_gh, monkeypatch):
+    from factory import prices
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    pr = open_db(home).task("demo-t01")
+    _push_to_main(factory_repo, "upstream.txt", "merged elsewhere\n", "other work (#7)")
+    _push_to_main(factory_repo, "src/greet.txt", "hi there\n", "more work (#8)")
+    _github_says(fake_gh, "factory/demo-t01", mergeable="CONFLICTING")
+    assert main(["status", "--refresh"]) == 0
+
+    # The resolution fails at its first model call; the PR keeps its head, and so does the board.
+    monkeypatch.setattr(prices, "cost", lambda spec, tin, tout, cache_read=0: 1.00)
+    with pytest.raises(Exception, match="cost limit exceeded"):
+        main(["run", "demo-t01", "--skip-gates", SKIP, "--max-cost", "0.5", *SANDBOX])
+    row = open_db(home).task("demo-t01")
+    assert row["status"] == "failed"
+    assert (row["base_sha"], row["candidate_sha"]) == (pr["base_sha"], pr["candidate_sha"])
+
+    # Sent back to resolution (by hand, or by land), it replays only the task's change: main's work stays.
+    open_db(home).update("demo-t01", status="conflict")
+    monkeypatch.setattr(prices, "cost", lambda spec, tin, tout, cache_read=0: 0.0)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("write_file", path="src/greet.txt", content="hi there\nhello\n"),
+                        AIMessage("Kept main's line and re-applied the greeting.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    candidate = open_db(home).task("demo-t01")["candidate_sha"]
+    assert git(factory_repo, "show", f"{candidate}:upstream.txt") == "merged elsewhere"
+    assert git(factory_repo, "show", f"{candidate}:src/greet.txt") == "hi there\nhello"
+
+
 def test_run_builds_on_origin_even_when_the_local_trunk_is_behind(factory_repo, home, fake_gh, monkeypatch, tmp_path):
     other = tmp_path / "other"
     git(tmp_path, "clone", "-q", str(tmp_path / "origin.git"), str(other))

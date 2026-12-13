@@ -271,6 +271,10 @@ def cmd_run_one(a) -> int:
     except claims.ClaimError as e:
         print(e, file=sys.stderr)
         return 1
+    # The open PR's head and the base it was built on. A resolution or rework moves both on the board as it
+    # goes; if it fails they go back, so the board never pairs the PR's head with a base it wasn't built on.
+    pr_head = ({"base_sha": row["base_sha"], "candidate_sha": row["candidate_sha"]}
+               if resolution or rework else None)
     if resolution:      # the open PR and its candidate stay until the resolution replaces them
         deps = [db.task(d) for d in stacked]
         db.update(task.id, status="queued", base_ref=pr_base, base_sha=base_sha, trunk=trunk,
@@ -314,6 +318,8 @@ def cmd_run_one(a) -> int:
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
         log.close()
+        if pr_head and db.task(task.id)["status"] == "failed":
+            db.update(task.id, **pr_head)
     row = db.task(task.id)
     if resolution and row["status"] == "failed":
         db.update(task.id, note=f"{row['note']}\n\nThe PR still holds {resolution.old_candidate[:12]}, which conflicts "

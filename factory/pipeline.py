@@ -306,6 +306,12 @@ def replay_worktree(root: Path, home: Path, task_id: str, old_base: str, candida
     wt = home / "worktrees" / task_id
     if wt.exists():
         raise PipelineError(f"worktree {wt} exists from a previous run; `factory clean {task_id}` first")
+    # The squash is old_base's tree -> candidate's tree. Unless the PR head was built on old_base, that also
+    # undoes everything old_base has and the head lacks, and replays it onto the new base as part of the task.
+    if subprocess.run(["git", "merge-base", "--is-ancestor", old_base, candidate], cwd=root).returncode != 0:
+        raise PipelineError(f"cannot replay {task_id}: its PR head {candidate[:12]} was not built on its recorded "
+                            f"base {old_base[:12]}, so the replay would also undo the changes between them. The "
+                            f"board is out of step with the PR: `factory run {task_id} --force` rebuilds it")
     wt.parent.mkdir(parents=True, exist_ok=True)
     squash = git(root, "commit-tree", f"{candidate}^{{tree}}", "-p", old_base, "-m", "task change")
     git(root, "worktree", "add", "-q", "-B", branch_name(task_id), str(wt), onto)

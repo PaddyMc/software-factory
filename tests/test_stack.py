@@ -106,6 +106,51 @@ def test_restack_clears_a_leftover_directory_git_no_longer_knows(tmp_path, repo,
     assert not stale.exists() and str(stale) not in git(repo, "worktree", "list")
 
 
+def test_replay_refuses_a_head_not_built_on_its_recorded_base(tmp_path, repo, fake_gh):
+    # The board says the PR was built on `upstream`, but its head was built before it. Replaying
+    # upstream..head would undo upstream's change and pass that off as part of the task.
+    head = _commit(repo, "pr", "task.txt", "task\n")
+    (repo / "upstream.txt").write_text("merged elsewhere\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "upstream (#9)")
+    upstream = git(repo, "rev-parse", "HEAD")
+    with pytest.raises(PipelineError, match=f"its PR head {head[:12]} was not built on its recorded base "
+                                            f"{upstream[:12]}"):
+        replay_worktree(repo, tmp_path, "demo-t02", upstream, head, upstream, "main")
+    assert not (tmp_path / "worktrees/demo-t02").exists()
+
+
+def test_restack_waits_while_its_dependency_is_running(tmp_path, repo, fake_gh):
+    # A run on demo-t01 moves its board candidate before the PR has it; demo-t02 waits for the push.
+    dep = _commit(repo, "dep", "dep.txt", "dep\n")
+    git(repo, "checkout", "-q", "-b", "task", dep)
+    (repo / "task.txt").write_text("task\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "task")
+    task = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "dep2", dep)
+    (repo / "dep.txt").write_text("dep, reworked\n")
+    git(repo, "commit", "-q", "-am", "rework")
+    moved = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "push", "-q", "origin", f"{task}:refs/heads/factory/demo-t02")
+    db = open_db(tmp_path)
+    for t in parse_text(plan_text(TASK), "docs/plans/demo/demo.md"):
+        db.upsert_task(t)
+    db.update("demo-t01", status="verifying", candidate_sha=moved, pr_url="https://github.test/pr/1")
+    db.update("demo-t02", status="pr_open", candidate_sha=task, base_sha=dep, pr_url="https://github.test/pr/2",
+              base_ref="factory/demo-t01", stacked_on="demo-t01", trunk="main")
+    fake_gh.write_text(json.dumps({"calls": [], "prs": {}}))
+
+    assert stack.restack(db, repo, tmp_path, "demo-t02") is None
+    assert db.task("demo-t02")["candidate_sha"] == task and db.task("demo-t02")["base_sha"] == dep
+    assert git(repo, "ls-remote", "origin", "refs/heads/factory/demo-t02").split()[0] == task
+
+    db.update("demo-t01", status="pr_open")                     # the run pushed its candidate
+    assert stack.restack(db, repo, tmp_path, "demo-t02") == "demo-t02: rebased onto demo-t01"
+    assert db.task("demo-t02")["base_sha"] == moved
+
+
 def test_replay_leaves_diff3_markers_and_a_brief(tmp_path, repo, fake_gh):
     db, dep, task = _stacked_on_merged_dependency(tmp_path, repo, fake_gh, "dep, then main\n")
     main = git(repo, "rev-parse", "main")
