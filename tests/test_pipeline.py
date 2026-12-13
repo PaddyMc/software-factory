@@ -547,6 +547,41 @@ def test_max_cost_aborts_a_run(factory_repo, home, fake_gh, monkeypatch):
     assert row["status"] == "failed" and "cost limit exceeded" in row["note"] and row["pr_url"] is None
 
 
+def test_max_cost_counts_only_what_this_run_spends(factory_repo, home, fake_gh, monkeypatch):
+    # factory land starts each fix with `--max-cost land.fix_max_cost`. A task whose earlier runs already
+    # cost more than that must still get the fix's whole budget, not fail before the fix starts.
+    from factory import prices
+    monkeypatch.setattr(prices, "cost", lambda spec, tin, tout, cache_read=0: 1.00)
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    before = open_db(home).task("demo-t01")["cost_usd"]
+    assert before > 2.0
+
+    _push_to_main(factory_repo, "src/greet.txt", "hi there\n", "other work (#7)")
+    _github_says(fake_gh, "factory/demo-t01", mergeable="CONFLICTING")
+    assert main(["status", "--refresh"]) == 0
+    monkeypatch.setattr(prices, "cost", lambda spec, tin, tout, cache_read=0: 0.10)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("read_file", path="src/greet.txt"),
+                        call("write_file", path="src/greet.txt", content="hi there\nhello\n"),
+                        AIMessage("Kept main's line and re-applied the greeting.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, "--max-cost", "2.0", *SANDBOX]) == 0
+    row = open_db(home).task("demo-t01")
+    assert row["status"] == "pr_open" and before < row["cost_usd"] < before + 2.0
+
+    # The cap still stops a run that spends past it on its own.
+    _push_to_main(factory_repo, "src/greet.txt", "hi again\n", "more work (#8)")
+    _github_says(fake_gh, "factory/demo-t01", mergeable="CONFLICTING")
+    assert main(["status", "--refresh"]) == 0
+    monkeypatch.setattr(prices, "cost", lambda spec, tin, tout, cache_read=0: 1.00)
+    _use_model(monkeypatch, plays | {"BUILDER": [call("read_file", path="src/greet.txt"),
+                                                 call("write_file", path="src/greet.txt", content="hi again\nhello\n"),
+                                                 AIMessage("Re-applied the greeting.\nRESULT: DONE")]})
+    with pytest.raises(Exception, match=r"cost limit exceeded: this run spent \$2\.\d\d > \$1\.50"):
+        main(["run", "demo-t01", "--skip-gates", SKIP, "--max-cost", "1.5", *SANDBOX])
+
+
 def test_run_target_is_a_task_or_a_plan(factory_repo, home, monkeypatch, capsys):
     assert main(["run", "nope-t99"]) == 2
     assert "nope-t99 is neither a task id nor a plan" in capsys.readouterr().err

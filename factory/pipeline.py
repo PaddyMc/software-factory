@@ -159,7 +159,7 @@ class Options:
     skip_gates: tuple[str, ...] = ()
     full_e2e: bool = False
     remote: str = "origin"
-    max_cost: float | None = None          # abort the task once its recorded cost exceeds this (USD)
+    max_cost: float | None = None          # abort once this run has spent more than this (USD); earlier runs don't count
     config: Config = field(default_factory=Config)   # loaded from the main checkout, never the worktree
     stacked_on: tuple[str, ...] = ()       # open dependency PRs this task is built on ("task-t01 (url)")
     resolution: Resolution | None = None   # resolve this PR's conflicts instead of building from the plan
@@ -341,6 +341,10 @@ class Pipeline:
         self.transcript: Path | None = None
         self.pr_url: str | None = None
         self.run_id: int | None = None
+        # --max-cost caps what this run spends. A rework or retry of a task whose earlier runs already
+        # cost more than the cap (a fix factory land starts, say) still gets the whole budget.
+        self.cost_before = db.conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE task_id=?",
+                                           (task.id,)).fetchone()[0]
         # A build that leaves HEAD at the base (or the PR head being reworked) changed nothing. A fresh
         # flow with a test step gets a second no-change baseline once its acceptance tests are committed.
         self.start_sha = opts.rework.old_candidate if opts.rework else base_sha
@@ -391,9 +395,9 @@ class Pipeline:
         if not self.db.progress(self.task.id, self.run_id, text, steps, tin, tout, cost, refused):
             self.log("board", "board busy: skipped a progress update")
         if self.opts.max_cost is not None:
-            spent = self.db.task(self.task.id)["cost_usd"] or 0.0
+            spent = (self.db.task(self.task.id)["cost_usd"] or 0.0) - self.cost_before
             if spent > self.opts.max_cost:
-                raise PipelineError(f"cost limit exceeded: ${spent:.2f} > ${self.opts.max_cost:.2f}")
+                raise PipelineError(f"cost limit exceeded: this run spent ${spent:.2f} > ${self.opts.max_cost:.2f}")
 
     def role(self, role: str, status: str, attempt: int, fn, flow: str | None = None, step: str | None = None,
              candidate: int | None = None):
