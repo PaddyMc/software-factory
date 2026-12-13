@@ -31,7 +31,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
 | 26 | Nothing reviews a promotion as a whole: each task is reviewed alone, and `dev` goes into `main` on a list of tasks. Planned: [release-review](docs/plans/release-review.md) | medium | 23 (shipped) |
-| 27 | `factory land` waits on every blocked PR: a conflict, failing CI, a hold or a branch behind `dev` needs someone to run `factory run`. Planned: [land-fix](docs/plans/land-fix.md) | medium | 23 (shipped) |
+| ✓ | 27. [Land fixes what blocks a merge](docs/architecture.md#fixes). Done: `factory land` replays behind PRs without an agent and starts capped background fix flows for conflicts, failing CI and HOLDs; human review requests and cap handoffs stay with a person | — | — |
 | 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
 | 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
 | 30 | `factory status` shows too much: every task of every plan, 179 lines on this board, 133 of them merged, held or waiting. Planned: [compact-status](docs/plans/compact-status.md) | small | — |
@@ -344,7 +344,7 @@ A real PR-description task took 17.1 minutes under `default` and 46.5 under `str
 
 ## 27. Land fixes what blocks a merge
 
-`factory land` merges only PRs that are already mergeable. A conflict with `dev`, a failing check or a lander HOLD waits until someone runs `factory run`, and with `dev` requiring up-to-date branches every PR is behind after each landing. The [land-fix plan](docs/plans/land-fix.md) has land clear these itself. It replays the next PR to land onto `dev` without an agent. Conflicts, failing CI and holds get a quick built-in `fix` flow: a fixer makes the smallest change, the gates run, and a fix reviewer checks it. Land starts these in the background within cost and count caps, and lands the fixed PR after its CI and the lander. Human review requests still go to `factory run`.
+**Done.** [Fixes](docs/architecture.md#fixes) describes the shipped behaviour from the [land-fix plan](docs/plans/land-fix.md). `factory land` replays an otherwise-ready PR that is behind `dev` without an agent and carries an unchanged patch's `MERGE` forward. Conflicts, failing CI and lander HOLDs get the built-in `fix` flow: a fixer makes the smallest change, the gates run, and a fix reviewer checks it. Land starts these in the background within `land.max_fixes`, `land.fix_max_cost`, `land.fix_parallel` and `land.max_holds`, then lands the fixed PR only after its CI, head gates and the lander pass. Human review requests, someone else's push and either rework cap still go to a person.
 
 ## 28. Agents lose the output `run` cuts
 
