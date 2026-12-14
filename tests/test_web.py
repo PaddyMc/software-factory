@@ -272,8 +272,9 @@ def test_plans_show_one_square_per_task_and_finished_plans_collapse(home, repo):
     db.close()
 
     _, _, body = _get(App(home, repo))
-    assert '<details class="plan" id="plan-mix" open>' in body
-    mix = re.search(r'<details class="plan" id="plan-mix" open>(.*?)</summary>', body, re.S).group(1)
+    assert '<details class="plan" id="plan-mix">' in body
+    assert '<details class="plan" id="plan-mix" open>' not in body
+    mix = re.search(r'<details class="plan" id="plan-mix">(.*?)</summary>', body, re.S).group(1)
     strip = re.search(r'<span class="strip"[^>]*>(.*?)</span>', mix, re.S).group(1)
     assert re.findall(r'<i class="([^"]+)"></i>', strip) == ["s-merged", "s-attn", "s-failed", "s-waiting"]
     assert 'aria-label="1 merged, 1 CI failing, 1 failed, 1 waiting"' in mix
@@ -284,6 +285,100 @@ def test_plans_show_one_square_per_task_and_finished_plans_collapse(home, repo):
     assert '<details class="finished" id="finished" open>' not in body
     assert '<details class="plan" id="plan-done">' in body
     assert body.index('id="finished"') < body.index('id="plan-done"')
+
+
+# ------------------------------- every plan starts closed (compact-status-t03)
+
+
+def test_board_starts_every_plan_closed_with_all_task_links(home, repo):
+    db = _board(home, [
+        _contract("live-t01", depends=["live-t03"]), _contract("live-t02", depends=["live-t01"]),
+        _contract("live-t03"), _contract("live-t04", depends=["live-t02"]),
+    ], "docs/plans/live/live.md")
+    db.update("live-t01", status="failed", note="gates failed")
+    db.update("live-t02", status="pr_open", pr_url="https://github.test/pr/3")
+    db.update("live-t03", status="building")
+    db.claim("live-t03", os.getpid())
+    _add(db, [_contract("idle-t01"), _contract("idle-t02", depends=["idle-t01"])],
+         "docs/plans/idle/idle.md")
+    _add(db, [_contract("fin-t01"), _contract("fin-t02", depends=["fin-t01"])],
+         "docs/plans/fin/fin.md")
+    db.update("fin-t01", status="merged")
+    db.update("fin-t02", status="merged")
+    db.close()
+
+    _, _, body = _get(App(home, repo))
+    tags = re.findall(r"<details\b[^>]*>", body)
+    assert tags and not any(re.search(r"\bopen\b", tag) for tag in tags)
+
+    plans = re.search(r'<section class="block" aria-labelledby="h-plans">(.*?)</section>',
+                      body, re.S).group(1)
+    heading = re.search(r'<h2 id="h-plans">(.*?)</h2>', plans, re.S).group(1)
+    assert '<span class="count">3</span>' in heading
+    assert plans.index('id="plan-live"') < plans.index('id="plan-idle"')
+    assert plans.index('id="plan-idle"') < plans.index('id="finished"')
+    assert plans.index('id="finished"') < plans.index('id="plan-fin"')
+
+    live = re.search(r'<details class="plan" id="plan-live">(.*?)</details>', plans, re.S).group(1)
+    assert '<span class="plan-name">live</span>' in live
+    assert live.count("<summary>") == 1
+    assert re.findall(r'<a class="id" href="/tasks/([^"]+)">([^<]+)</a>', live) == [
+        ("live-t03", "live-t03"), ("live-t01", "live-t01"),
+        ("live-t02", "live-t02"), ("live-t04", "live-t04")]
+    assert '<div class="goal" title="Goal for live-t03">Goal for live-t03</div>' in live
+    assert "waits for live-t02 (pr_open)" in live
+
+    idle = re.search(r'<details class="plan" id="plan-idle">(.*?)</details>', plans, re.S).group(1)
+    assert re.findall(r'<a class="id" href="/tasks/([^"]+)">([^<]+)</a>', idle) == [
+        ("idle-t01", "idle-t01"), ("idle-t02", "idle-t02")]
+
+    fin = re.search(r'<details class="plan" id="plan-fin">(.*?)</details>', plans, re.S).group(1)
+    assert re.findall(r'<a class="id" href="/tasks/([^"]+)">([^<]+)</a>', fin) == [
+        ("fin-t01", "fin-t01"), ("fin-t02", "fin-t02")]
+
+    needs = re.search(r'<section class="block" aria-labelledby="h-you">(.*?)</section>',
+                      body, re.S).group(1)
+    assert '<h2 id="h-you">Needs you <span class="count">2</span></h2>' in needs
+    assert re.findall(r'<a class="id" href="/tasks/([^"]+)">([^<]+)</a>', needs) == [
+        ("live-t01", "live-t01"), ("live-t02", "live-t02")]
+
+    running = re.search(r'<section class="block" aria-labelledby="h-run">(.*?)</section>',
+                        body, re.S).group(1)
+    assert '<h2 id="h-run">Running <span class="count">1</span></h2>' in running
+    assert re.findall(r'<a class="id" href="/tasks/([^"]+)">([^<]+)</a>', running) == [
+        ("live-t03", "live-t03")]
+    assert '<main class="wrap" data-refresh="2">' in body
+
+
+def test_board_keeps_plan_actions_and_links_to_search(home, repo):
+    db = _board(home, [_contract("act-t01"), _contract("act-t02", depends=["act-t01"])])
+    db.update("act-t01", cost_usd=1.25)
+    db.update("act-t02", cost_usd=0.5)
+    _add(db, [_contract("stuck-t01"), _contract("stuck-t02", depends=["stuck-t01"])],
+         "docs/plans/stuck/stuck.md")
+    db.update("stuck-t01", status="pr_open", pr_url="https://github.test/pr/7")
+    db.close()
+
+    _, _, body = _get(App(home, repo))
+    heading = re.search(r'<h2 id="h-plans">(.*?)</h2>', body, re.S).group(1)
+    assert '<span class="count">2</span>' in heading
+    assert re.search(r'<a[^>]*href="/plans"[^>]*>Search plans</a>', heading)
+    assert '<details class="plan" id="plan-stuck" open>' not in body
+    assert body.index('id="plan-stuck"') < body.index('id="plan-demo"')
+
+    demo = re.search(r'<details class="plan" id="plan-demo">(.*?)</summary>', body, re.S).group(1)
+    assert '<span class="plan-name">demo</span>' in demo
+    assert 'aria-label="1 ready, 1 waiting"' in demo
+    assert '<span class="plan-counts">0 of 2 merged, 1 ready, 1 waiting</span>' in demo
+    assert ('<span class="plan-end"><a class="btn btn-quiet" href="/plans/demo">Read the plan</a>'
+            '<span class="num">$1.75</span>'
+            '<a class="btn" href="/run?plan=demo">Run plan</a></span>') in demo
+
+    stuck = re.search(r'<details class="plan" id="plan-stuck">(.*?)</summary>', body, re.S).group(1)
+    assert '<span class="plan-counts">0 of 2 merged, 1 PR open, 1 waiting</span>' in stuck
+    assert "Read the plan" not in stuck
+    assert "Run plan" not in stuck
+    assert body.count("Read the plan") == 1
 
 
 def test_empty_board_says_how_to_load_plans(home, repo):
