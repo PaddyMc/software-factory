@@ -228,7 +228,8 @@ def case_split(case: Case) -> str:
 def materialize(case: Case, dest: Path) -> str:
     """Create the case's starting repository and return its deterministic base commit."""
     dest = Path(dest)
-    shutil.copytree(case.repo_dir, dest)
+    # Copy links as links: following them would commit a file or directory in their place.
+    shutil.copytree(case.repo_dir, dest, symlinks=True)
     config_path = dest / C.CONFIG_PATH
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(yaml.safe_dump(case.config, sort_keys=True, default_flow_style=False),
