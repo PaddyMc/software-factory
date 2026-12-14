@@ -74,6 +74,8 @@ def detail(db: DB, row) -> str:
         elif idle is not None and idle >= 120:
             parts.append(f"quiet {human_secs(idle)}")
         return " · ".join(p for p in parts if p)
+    if row["claim"]:
+        return db.readiness(row["id"])
     if st in ("queued", "failed"):
         ready = db.readiness(row["id"])
         return ready + (f" · last run: {failing_summary(row['note'])}" if st == "failed" and row["note"] else "")
