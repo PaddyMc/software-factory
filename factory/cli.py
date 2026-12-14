@@ -1727,10 +1727,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--max-cost", type=float,
                    help="abort a task's run once it has spent this many USD (earlier runs don't count)")
     s.add_argument("--max-attempts", type=int, default=3, help="max build attempts (review/gate loops)")
+    s.add_argument("--network", action="store_true", help="allow network inside every task's sandbox")
     s.add_argument("--network-for", help="comma list of task ids that get --network")
     s.add_argument("--skip-gates", default="", help="comma list, e.g. e2e_tests (recorded in the PR body)")
     s.add_argument("--no-sandbox", action="store_true", help="run commands without bubblewrap (unsafe)")
-    s.set_defaults(fn=cmd_start, network=False, no_pr=False, full_e2e=False, notify=False)
+    s.set_defaults(fn=cmd_start, no_pr=False, full_e2e=False, notify=False)
 
     s = sub.add_parser("bench", help="evaluate agent flows and models on fixture cases")
     bench_sub = s.add_subparsers(dest="bench_cmd", required=True)

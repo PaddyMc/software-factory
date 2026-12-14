@@ -456,6 +456,20 @@ def test_each_task_gets_its_plans_flow_and_a_max_cost_within_the_budget(repo, ho
     assert "--network" in launcher.args("b-t01") and "--network" not in launcher.args("a-t01")
 
 
+def test_network_reaches_every_child_once(repo, home, board, capsys):
+    """--network gives every child --network, once, even for a task --network-for also names.
+    (--network-for alone is the test above's: only its named tasks get network.)"""
+    _plans(repo, alpha=_task("a-t01"), beta=_task("b-t01"))
+    board.sync(contracts.load_all(repo))
+    clock = Clock()
+    launcher = Launcher(board, clock, sha=_sha(repo), seconds=5.0)
+    assert worker.run(repo, home, _args(budget=100.0, network=True, network_for="b-t01"),
+                      launch=launcher, clock=clock.time, sleep=clock.sleep) == 0
+    assert launcher.started == ["a-t01", "b-t01"]
+    for tid in ("a-t01", "b-t01"):
+        assert launcher.args(tid).count("--network") == 1
+
+
 def test_dependents_start_once_their_dependency_has_a_pr(repo, home, board, capsys, monkeypatch,
                                                          tmp_path):
     """A dependent starts only once its dependency has an open PR, stacked on it; while the
@@ -1277,18 +1291,19 @@ def test_start_takes_its_flags_and_refuses_an_unknown_plan_or_budget(repo, home,
     (home / "worker.json").unlink(missing_ok=True)
     assert seen["budget"] == 5.0 and seen["plan"] == []
     assert seen["parallel"] == 3 and seen["poll"] == 120
-    assert seen["until_idle"] is False
+    assert seen["until_idle"] is False and seen["network"] is False
 
     assert main(["start", "--budget", "5", "--plan", "alpha", "--plan", "beta", "--parallel", "2",
                  "--poll", "30", "--until-idle", "--base", "dev", "--model", "openrouter:m/x",
-                 "--max-cost", "2.5", "--max-attempts", "2", "--network-for", "a-t01",
+                 "--max-cost", "2.5", "--max-attempts", "2", "--network", "--network-for", "a-t01",
                  "--skip-gates", "unit_tests", "--no-sandbox"]) == 0
     (home / "worker.json").unlink(missing_ok=True)
     assert seen["plan"] == ["alpha", "beta"] and seen["parallel"] == 2 and seen["poll"] == 30
     assert seen["until_idle"] is True
     assert seen["base"] == "dev" and seen["model"] == "openrouter:m/x"
     assert seen["max_cost"] == 2.5 and seen["max_attempts"] == 2
-    assert seen["network_for"] == "a-t01" and seen["skip_gates"] == "unit_tests"
+    assert seen["network"] is True and seen["network_for"] == "a-t01"
+    assert seen["skip_gates"] == "unit_tests"
     assert seen["no_sandbox"] is True and seen["flow"] is None
 
     capsys.readouterr()                          # an unknown --plan names the mistake
