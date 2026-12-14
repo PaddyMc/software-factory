@@ -55,6 +55,22 @@ CREATE TABLE IF NOT EXISTS runs (
     tokens_out INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id, id);
+CREATE TABLE IF NOT EXISTS land_tasks (
+    task_id    TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    code       TEXT NOT NULL,
+    checked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS land_instances (
+    board      TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    checked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS land_cache (
+    id         INTEGER PRIMARY KEY CHECK (id=1),
+    fetched_at TEXT NOT NULL
+);
 """
 # Columns added after the first release; ALTERed into older databases on open.
 MIGRATIONS = {
