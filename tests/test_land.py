@@ -10,6 +10,7 @@ and changes nothing: no refresh, no comment, no merge, no model, the board untou
 import json
 import re
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -712,7 +713,9 @@ def test_watch_repeats_the_pass_and_one_land_runs_per_board(live_land, home, mon
             raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "_refresh", counted_refresh)
-    monkeypatch.setattr(cli.time, "sleep", stop_after_two)
+    # Replace the CLI's module reference, not process-wide time.sleep: an unrelated background
+    # sleeper must not consume this watch test's passes or raise its KeyboardInterrupt.
+    monkeypatch.setattr(cli, "time", SimpleNamespace(sleep=stop_after_two))
     assert main(["land", "--watch", "--poll", "0.01"]) == 0
     assert len(refreshes) == 2 and sleeps == [0.01, 0.01]
     assert not (home / "land.pid").exists()
@@ -732,7 +735,7 @@ def test_watch_repeats_the_pass_and_one_land_runs_per_board(live_land, home, mon
         default_poll.append(seconds)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli.time, "sleep", stop_first)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(sleep=stop_first))
     assert main(["land", "--watch"]) == 0
     assert default_poll == [120]
     assert not (home / "land.pid").exists()
