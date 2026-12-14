@@ -987,12 +987,26 @@ def cmd_status(a) -> int:
         print(worker)
     if not rows:
         print(f"no tasks in {a.plan}" if a.plan else "no tasks yet — `factory sync` loads every contract from the plans")
+    compact = not a.plan and not a.verbose
+    done, hidden = [], 0
     for name, rs in observe.plan_groups(db, rows):
+        if compact and all(r["status"] in observe.DONE for r in rs):
+            done.append(name)
+            hidden += len(rs)
+            continue
         print(f"{name}  {observe.strip(db, rs)}  {observe.counts(db, rs)}")
         for r in rs:
+            if compact and not observe.needs_attention(db, r):
+                hidden += 1
+                continue
             cost = f"${r['cost_usd']:.2f}" if r["cost_usd"] is not None else ""
             status = "DEAD" if observe.liveness(r) else r["status"]
             print(f"  {r['id']:<32} {status:<10} builds={r['attempts']:<2} {cost:>6} {_detail(db, r)}")
+    if done:
+        print(f"done: {', '.join(done)} ({len(done)} plan{'s' if len(done) != 1 else ''})")
+    if hidden:
+        print(f"{hidden} task{'s' if hidden != 1 else ''} hidden (merged, held or waiting): "
+              "factory status -v lists every task")
     return 0
 
 
@@ -1862,6 +1876,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--refresh", action="store_true",
                    help="pick up merged/closed PRs and PRs opened elsewhere from GitHub, move stacked PRs "
                         "whose dependencies merged, and mark PRs that conflict or fail CI")
+    s.add_argument("-v", "--verbose", action="store_true", help="list every plan and task, including finished ones")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_status)
 

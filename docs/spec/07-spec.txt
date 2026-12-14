@@ -26,7 +26,7 @@ underlying behavior is specified.
 | `factory prompt ROLE` | Print the selected role prompt, including a repository override when one exists. | `03-spec.txt`, agents and prompts |
 | `factory validate-plan [PLAN…]` | Parse the selected plans and report contract, dependency and flow-validation errors without running tasks. | `01-spec.txt`, plans and contracts |
 | `factory sync` | Parse configured plans and upsert their contracts on the local board. New tasks become `queued`; existing status and history are retained. Contracts no longer present are reported as orphaned, not deleted. | `01-spec.txt`; `02-spec.txt`, board/scheduling |
-| `factory status [PLAN]` | Print the stored board, grouped by plan, or its JSON representation. `--refresh` additionally reconciles GitHub and dead processes. | Section 4; `06-spec.txt` for PR rework |
+| `factory status [PLAN] [-v\|--verbose]` | Print the compact stored board, the full board with `-v`/`--verbose`, or the full selected plan when named; JSON always contains every selected row. `--refresh` additionally reconciles GitHub and dead processes before display filtering. | Section 4; `06-spec.txt` for PR rework |
 | `factory land --dry-run` | Read the selected plans' open factory PRs and print whether each is ready or what it waits for, without changing the board or GitHub. | `docs/plans/land.md`; `factory/land.py:readiness` |
 | `factory promote [--dry-run]` | Open or update the single PR from the land trunk to its release branch, listing the tasks and other commits to promote. | `docs/plans/land.md`, promotion; `factory/promote.py` |
 | `factory run TARGET` | Run one task or supervise a plan. Targets may be task ids or plan names/paths; options select flows, attempts, parallelism, network access, cost limits and plan subsets. | `03-spec.txt`, flows; `02-spec.txt`, scheduling |
@@ -76,12 +76,32 @@ first implementation. Dependency and scheduler behavior is pinned by
 
 4. Board reads and refresh
 
-Plain `factory status` is a **stored-board read**. It prints the current rows,
-progress, costs, readiness and process-liveness annotations; it neither calls
-GitHub nor reconciles task status. “Read-only” here describes operator state,
-not SQLite's connection mode. `factory top` and ordinary web page reads follow
-the same no-remote-refresh rule. A stale active row may therefore display
-`DEAD` without yet being changed to `failed`.
+Plain `factory status` is a **stored-board read**. It neither calls GitHub nor
+reconciles task status. “Read-only” here describes operator state, not SQLite's
+connection mode. `factory top` and ordinary web page reads follow the same
+no-remote-refresh rule. A stale active row may therefore display `DEAD` without
+yet being changed to `failed`.
+
+The plain terminal listing is compact. It keeps the worker line first when
+present and each unfinished plan's existing summary, with counters over every
+task in that plan. Task lines retain their dependency order and format, but only
+dead processes, active runs, `pr_open`, `conflict`, `ci_failed`,
+`changes_requested` and `failed` rows, plus queued rows that are ready or carry
+a recorded claim, are listed. Live and silent claim details remain visible even
+when dependencies are unmet; readiness is checked only for queued rows and can
+never expose a merged or abandoned row.
+
+Plans containing only merged or abandoned tasks have no separate summary: one
+trailing `done: NAME[, NAME…] (N plans)` line groups them in name order (with
+`1 plan` for one). Every omitted task is counted once in the final
+`N tasks hidden (merged, held or waiting): factory status -v lists every task`
+line, using `1 task hidden` for one and omitting the line when none are hidden.
+The `done:` line is omitted when there are no finished plans.
+
+`-v` and `--verbose` print the previous full listing, including every plan and
+task, without either footer. A plan name or path always selects that full
+listing, even for a finished plan. `--json`, with or without `-v`, emits every
+selected row as JSON and no worker, plan, task, done or hidden text lines.
 
 `factory status --refresh` is deliberately different. It may:
 

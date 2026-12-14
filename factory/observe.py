@@ -107,6 +107,16 @@ def counts(db: DB, rows) -> str:
     return " · ".join([f"{c['merged']}/{len(rows)} merged"] + rest)
 
 
+def needs_attention(db: DB, row) -> bool:
+    """Whether plain status lists this task, including claimed work that is still waiting."""
+    if liveness(row):
+        return True
+    status = row["status"]
+    if status in ACTIVE + ("pr_open", "conflict", "ci_failed", "changes_requested", "failed"):
+        return True
+    return status == "queued" and bool(row["claim"] or db.ready(row["id"]))
+
+
 def plan_groups(db: DB, rows) -> list[tuple[str, list]]:
     """[(plan name, its tasks in dependency order)], plans sorted by name."""
     by: dict[str, list] = {}
