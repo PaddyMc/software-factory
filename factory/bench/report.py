@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .. import factory_home
 from . import stats as S
 
 
@@ -271,7 +272,10 @@ def cell_lines(results: dict, run_dir: Path) -> list[str]:
         directory = cell.get("dir")
         if directory:
             path = Path(directory)
-            directory = str(path if path.is_absolute() else run_dir / path)
+            base = run_dir
+            if cell.get("reused_from"):
+                base = factory_home() / "bench" / cell["reused_from"]
+            directory = str(path if path.is_absolute() else base / path)
         else:
             directory = "-"
         built = cell.get("candidates_built", 0)

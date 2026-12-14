@@ -1752,3 +1752,75 @@ def test_reused_cells_are_marked_and_not_charged(bench_repo, home, monkeypatch):
     assert "reused_from" not in cells[2] and cells[2]["outcome"] == "solved"
     assert all(cell["outcome"] != "skipped" for cell in results["cells"]), \
         "the budget counts only the cells run now, not the ones reused from the baseline"
+
+
+def test_renamed_variant_reuses_under_its_own_id_and_reports_baseline_dir(
+        bench_repo, home, monkeypatch, capsys):
+    """A matching definition reused under a new id still belongs to this run's variant."""
+    import factory.bench.run as bench_run
+
+    ran = []
+
+    def fake(root, case, variant, directory, **_):
+        number = int(directory.name.removeprefix("r"))
+        ran.append((variant.id, case.id, number))
+        relative = Path("cells") / variant.id / case.id / f"r{number}"
+        return _cell(variant.id, case.id, repeat=number, cost=0.0, directory=str(relative))
+
+    monkeypatch.setattr(bench_run, "run_cell", fake)
+    assert main(_args()) == 0
+    baseline = bench_run_dir(home)
+    baseline_results = json.loads((baseline / "results.json").read_text())
+
+    # The flow's name is not part of its definition: an alias with identical steps reuses the cell.
+    with (bench_repo / ".factory/config.yaml").open("a") as f:
+        f.write("  renamed: [plan, build, review, gates, verify]\n")
+    reuse = _later_run(home, "--flow", "renamed", "--baseline", baseline.name)
+    results = json.loads((reuse / "results.json").read_text())
+    assert results["variants"]["renamed"]["fingerprint"] == \
+        baseline_results["variants"]["default"]["fingerprint"]
+    baseline_cell = baseline_results["cells"][0]
+    assert results["cells"] == [{
+        **baseline_cell, "variant": "renamed", "reused_from": baseline.name,
+    }]
+    assert ran == [("default", "adder", 1)]
+
+    capsys.readouterr()
+    assert main(["bench", "report", reuse.name, "--cells"]) == 0
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("renamed "))
+    assert row.split()[1] == "1" and "1/1 100%" in row
+    assert "not run:" not in out
+    assert str(baseline / baseline_cell["dir"]) in out
+    assert str(reuse / baseline_cell["dir"]) not in out
+
+
+def test_unmeasured_baseline_cells_run_again(bench_repo, home, monkeypatch):
+    """Budget stops, interruptions and errors are not measurements to copy into a new run."""
+    import factory.bench.run as bench_run
+
+    outcomes = ("skipped", "stopped", "error")
+    ran = []
+
+    def unmeasured(root, case, variant, directory, **_):
+        number = int(directory.name.removeprefix("r"))
+        ran.append((variant.id, case.id, number))
+        return _cell(variant.id, case.id, repeat=number, outcome=outcomes[number - 1], cost=0.0)
+
+    monkeypatch.setattr(bench_run, "run_cell", unmeasured)
+    assert main(_args("--repeat", "3")) == 1
+    baseline = bench_run_dir(home)
+    assert [cell["outcome"] for cell in load_results(home)["cells"]] == list(outcomes)
+
+    def solved(root, case, variant, directory, **_):
+        number = int(directory.name.removeprefix("r"))
+        ran.append((variant.id, case.id, number))
+        return _cell(variant.id, case.id, repeat=number, cost=0.0)
+
+    monkeypatch.setattr(bench_run, "run_cell", solved)
+    reuse = _later_run(home, "--repeat", "3", "--baseline", baseline.name)
+    results = json.loads((reuse / "results.json").read_text())
+    expected = [("default", "adder", number) for number in range(1, 4)]
+    assert ran == expected * 2
+    assert [cell["outcome"] for cell in results["cells"]] == ["solved"] * 3
+    assert all("reused_from" not in cell for cell in results["cells"])

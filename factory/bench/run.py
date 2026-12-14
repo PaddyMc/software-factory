@@ -303,6 +303,8 @@ def _reused_cells(baseline_id: str, baseline: dict, variant_records: dict,
     fingerprints = _baseline_fingerprints(baseline)
     available: dict[tuple[str, str, int], list[dict]] = {}
     for cell in baseline.get("cells", []):
+        if cell.get("outcome") in ("skipped", "stopped", "error"):
+            continue
         fingerprint = fingerprints.get(cell.get("variant"))
         if fingerprint is None:
             continue
@@ -322,7 +324,10 @@ def _reused_cells(baseline_id: str, baseline: dict, variant_records: dict,
                     continue
                 # Prefer the same id when several baseline variants share a definition.
                 cell = next((cell for cell in matches if cell.get("variant") == variant_id), matches[0])
-                reused[variant_id, case_id, number] = {**cell, "reused_from": baseline_id}
+                reused[variant_id, case_id, number] = {
+                    **cell, "variant": variant_id, "case": case_id, "repeat": number,
+                    "reused_from": baseline_id,
+                }
     return reused
 
 
