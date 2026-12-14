@@ -389,6 +389,7 @@ The status goes on the trunk head, which is the promotion PR's head, so the PR s
 - **Related:**
   - [security-review](security-review.md): a security reviewer of one task. The releaser could later look for security problems across a release, but this plan doesn't.
   - [factory-spec](factory-spec.md): owns `docs/spec/`, which this plan doesn't update.
+  - [tag-gate](tag-gate.md): a live build of a shipped project through land and promote, run after the promotion merges, that gates the release tag. The releaser reviews the promotion PR before it merges. They don't touch the same files.
 - **Overlaps, with no ordering:** `devbox-t01`, `devbox-t02`, `steer-t01` and `security-review-t06` change `factory/cli.py`; `steer-t01` and `devbox-t02` change `factory/db.py`; flow-tuning and security-review tasks change `factory/agents.py`. The factory's conflict resolution handles these.
 
 ## Notes / Out of Scope
