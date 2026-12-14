@@ -22,7 +22,7 @@ from langchain_core.messages import AIMessage
 
 from factory import agents, contracts, globs
 from factory import sandbox as S
-from factory.bench import cases
+from factory.bench import cases, check
 from factory.cli import main
 from factory.db import open_db
 from conftest import git
@@ -135,8 +135,12 @@ def unit_tests(pytest_bin):
     return ["pytest -q 'tests/test_*.py'"]
 
 
+DEMO_CONFIG_COMMENT = "# The demo's settings: a mined case keeps this file verbatim.\n"
+
+
 def _demo_config(pytest_bin):
-    return ("name: demo\n"
+    return (DEMO_CONFIG_COMMENT
+            + "name: demo\n"
             "session_log: docs/sessions\n"
             "test_paths:\n"
             "  - tests/**\n"
@@ -359,6 +363,17 @@ def test_a_merged_task_becomes_a_case_without_history(board, home, capsys):
     assert "alpha-t01" in capsys.readouterr().out
 
 
+def test_a_mined_case_keeps_the_repository_config_as_written(board, tmp_path):
+    """Tests may read the repository's own config, comments included: a case must not rewrite it."""
+    out = tmp_path / "mined"
+    assert main(["bench", "mine", str(out), "--task", "alpha-t01"]) == 0
+    repo = tmp_path / "materialized"
+    cases.materialize(cases.load_case(out / "alpha-t01"), repo)
+    written = (board.repo / ".factory/config.yaml").read_text(encoding="utf-8")
+    assert written.startswith(DEMO_CONFIG_COMMENT)
+    assert (repo / ".factory/config.yaml").read_text(encoding="utf-8") == written
+
+
 def test_hidden_and_solution_split_the_merged_diff(board, tmp_path):
     out = tmp_path / "mined"
     assert main(["bench", "mine", str(out), "--task", "alpha-t01"]) == 0
@@ -419,6 +434,21 @@ def test_a_broken_case_is_not_written(board, home, tmp_path, capsys):
     assert not list(out.glob("*/case.yaml"))
     manifest = out / "suite.yaml"
     assert not manifest.is_file() or "omega-t01" not in manifest.read_text(encoding="utf-8")
+
+
+def test_a_change_that_updates_an_existing_test_is_checked_with_the_update(board, tmp_path):
+    """A merged change may change behaviour and the test that pinned it: check it as merged."""
+    out = tmp_path / "mined"
+    assert main(["bench", "mine", str(out), "--task", "alpha-t01"]) == 0
+    case_dir = out / "alpha-t01"
+    (case_dir / "solution/calc/__init__.py").write_text(
+        CALC_HEAD.replace("return x * 2", "return [x, x]"), encoding="utf-8")
+    (case_dir / "hidden/tests/test_calc.py").write_text(
+        CALC_TEST_HEAD.replace("double(2), 4", "double(2), [2, 2]"), encoding="utf-8")
+    assert (case_dir / "repo/tests/test_calc.py").read_text(encoding="utf-8") == CALC_TEST_BASE
+
+    result = check.check_case(cases.load_case(case_dir), mutant_limit=0)
+    assert result.verdict != "broken", result.line()
 
 
 def test_splits_are_stable_across_mining(board, tmp_path):
