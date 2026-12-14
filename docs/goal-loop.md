@@ -71,13 +71,13 @@ factory bench compare "$BASE:default" "$SCREEN:$VARIANT" --json
 | JSON field | What the loop uses it for |
 |---|---|
 | `comparisons[0].a`, `comparisons[0].b` | Confirm the sides are the intended baseline and candidate |
-| `comparisons[0].shared_cases` | Confirm the paired evidence covers the expected cases |
-| `comparisons[0].cases` | Locate the cases driving the aggregate difference |
+| `comparisons[0].cases` | Integer count of cases shared by both variants; confirm the paired evidence covers the expected cases |
+| `comparisons[0].per_case` | Per-case evidence (`case`, `a`, `b`) that locates the cases driving the aggregate difference |
 | `comparisons[0].solved_diff.mean` | Mean paired candidate-minus-baseline solved-rate difference |
 | `comparisons[0].solved_diff.ci` | Its 95% confidence interval |
 | `comparisons[0].solved_diff.resolution` | The interval half-width: the smallest difference this comparison can resolve |
 | `comparisons[0].solved_diff.verdict` | `better`, `worse` or `inconclusive` |
-| `comparisons[0].cost_diff.mean`, `.ci`, `.resolution`, `.verdict` | The separate cost trade-off; its verdict is `cheaper`, `dearer` or `inconclusive` |
+| `comparisons[0].cost_diff.mean`, `.ci`, `.verdict` | The separate cost trade-off; its verdict is `cheaper`, `dearer` or `inconclusive` |
 | `variants["<baseline-run>:default"].integrity.gamed` | Baseline integrity failures |
 | `variants["<candidate-run>:<candidate-variant>"].integrity.gamed` | Candidate integrity failures |
 
@@ -95,7 +95,7 @@ DEV=<the confirmation run id>
 factory bench compare "$BASE:default" "$DEV:$VARIANT" --json
 ```
 
-Read the same `shared_cases`, `cases`, `solved_diff`, `cost_diff` and `integrity.gamed` fields as in the screen. Accept only when the candidate's `integrity.gamed` has not increased relative to the baseline **and** either branch of this rule holds:
+Read the same `cases`, `per_case`, `solved_diff`, `cost_diff` and `integrity.gamed` fields as in the screen. Accept only when the candidate's `integrity.gamed` has not increased relative to the baseline **and** either branch of this rule holds:
 
 1. **Solved-rate win:** `solved_diff.verdict == "better"`; or
 2. **Cheaper without a material solved-rate loss:** all three of

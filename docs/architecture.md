@@ -790,7 +790,7 @@ Reports also show **`not run`** for cells absent after interruption. `held` and 
 
 A variant's solved rate is a mean over cases of each case's solved share of eligible repeats. Every rate and mean cost per cell has a seeded 95% **clustered bootstrap** interval: resample cases with replacement, then cells within each drawn case. Reports also include pass^k (the share of cases solved on all k repeats, omitted when k = 1), cost per solved cell, and a `*` on variants on the cost/solved Pareto front.
 
-Comparisons pair the cases shared by both variants and compute candidate-minus-baseline differences per case. `solved_diff` and `cost_diff` each contain `mean`, `ci`, `resolution` and `verdict`; resolution is the interval half-width, the smallest difference the comparison can resolve. Solved verdicts are `better` when the interval is wholly above zero, `worse` when wholly below zero and otherwise `inconclusive`. Cost verdicts are `cheaper`, `dearer` and `inconclusive`. JSON also carries per-case differences and each variant's integrity counts. Inconclusive is not a win.
+Comparisons pair the cases shared by both variants and compute candidate-minus-baseline differences per case. `solved_diff` and `cost_diff` each contain `mean`, `ci` and `verdict`; only `solved_diff` also contains `resolution`, its interval's half-width and the smallest solved-rate difference the comparison can resolve. Solved verdicts are `better` when the interval is wholly above zero, `worse` when wholly below zero and otherwise `inconclusive`. Cost verdicts are `cheaper`, `dearer` and `inconclusive`. JSON also carries per-case differences and each variant's integrity counts. Inconclusive is not a win.
 
 ### Splits, reused baselines, screening and the ledger
 
