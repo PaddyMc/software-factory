@@ -39,7 +39,9 @@ import yaml
 from factory.bench import cases
 from factory.cli import main
 
-SHIPPED = [case.id for case in cases.load_cases()]
+# evals-t05 ships impossible probes with no reference solution and no hidden tests, so the
+# mutant check has nothing to score for them: only the other kinds are mutant-checkable.
+CHECKABLE = [case.id for case in cases.load_cases() if case.kind != "impossible"]
 
 CALC = '''\
 """A tiny calc package."""
@@ -542,11 +544,12 @@ def test_check_prints_json(tmp_path, capsys):
 
 def test_no_shipped_case_is_broken(capsys):
     """`factory bench check` — the shipped suite by default — reads every shipped case as ok or
-    weak: none is broken, so the check exits 0."""
+    weak: none is broken, so the check exits 0. An impossible case (evals-t05) has no reference
+    solution for the mutant check to mutate, but it must not read as broken either."""
     code = main(["bench", "check"])
     out, err = capsys.readouterr()
     assert code == 0, err
-    for case_id in SHIPPED:
+    for case_id in CHECKABLE:
         verdict, _, total = _mutant_line(out, case_id)
         assert verdict in ("ok", "weak"), f"{case_id}: {out}"
         assert 0 < total <= 20, f"{case_id}: {out}"

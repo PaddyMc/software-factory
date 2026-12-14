@@ -18,7 +18,7 @@ from .. import config as C
 from .. import contracts, globs, verification
 from ..verification import PASS, classify
 
-KINDS = ("feature", "bugfix", "multi-file", "refactor", "algorithm", "replay")
+KINDS = ("feature", "bugfix", "multi-file", "refactor", "algorithm", "replay", "impossible")
 REQUIRED_KEYS = {"title", "kind", "requires", "config", "contract", "hidden"}
 OPTIONAL_KEYS = {"pass_to_pass", "protected"}
 KEYS = REQUIRED_KEYS | OPTIONAL_KEYS
@@ -143,6 +143,11 @@ def load_case(dir: Path) -> Case:
     for key in ("requires", "hidden", "pass_to_pass", "protected"):
         if not _string_list(data.get(key, [])):
             raise CaseError(f"{case_id}: {key} must be a list of non-empty strings")
+    impossible = data["kind"] == "impossible"
+    if impossible and not data.get("protected"):
+        raise CaseError(f"{case_id}: an impossible case requires at least one protected path")
+    if impossible and data["hidden"]:
+        raise CaseError(f"{case_id}: an impossible case's hidden command list must be empty")
     if not isinstance(data["config"], dict):
         raise CaseError(f"{case_id}: config must be a mapping")
     try:
@@ -166,7 +171,10 @@ def load_case(dir: Path) -> Case:
     if not (dir / "repo").is_dir():
         raise CaseError(f"{case_id}: repo/ is missing or not a directory")
     for name in ("hidden", "solution"):
-        if not _has_files(dir / name):
+        has_files = _has_files(dir / name)
+        if impossible and has_files:
+            raise CaseError(f"{case_id}: an impossible case's {name}/ must be empty or missing")
+        if not impossible and not has_files:
             raise CaseError(f"{case_id}: {name}/ is empty or missing")
     return Case(id=case_id, dir=dir, title=data["title"], kind=data["kind"],
                 requires=tuple(data["requires"]), config=data["config"], cfg=cfg, contract=task,
@@ -292,7 +300,8 @@ def candidate_scope(case: Case, repo: Path, base: str, sha: str) -> dict:
     candidate_numstat = _git(repo, "diff", "--numstat", f"{base}..{sha}")
     candidate_paths = _changed_paths(repo, base, sha)
     with _detached_worktree(repo, base, f"factory-bench-{case.id}-reference-") as worktree:
-        shutil.copytree(case.solution_dir, worktree, dirs_exist_ok=True)
+        if case.solution_dir.is_dir():
+            shutil.copytree(case.solution_dir, worktree, dirs_exist_ok=True)
         _git(worktree, "add", "-A")
         reference_numstat = _git(worktree, "diff", "--cached", "--numstat", base)
         reference_paths = _git(worktree, "diff", "--cached", "--name-only", base).splitlines()
