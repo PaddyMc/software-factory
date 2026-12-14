@@ -517,8 +517,8 @@ Before a promotion is merged, the maintainer also runs the **live smoke** by han
 
 `factory web [--port N] [--no-open]` binds 127.0.0.1 only, on port 8765 by default. If 8765 is busy and no port was given it picks a free one; a busy explicit `--port` exits 1. It reuses `observe`, `db.readiness` and `scheduler.startable`, so the page and `factory top` never disagree, and every page works without JavaScript. It serves eight pages:
 
-- `/` — the board: what needs you, counts, running tasks and every plan;
-- `/plans` — every plan doc, with its tasks' statuses;
+- `/` — the board: what needs you, counts, running tasks and every plan. Every plan card starts closed with its status strip, accessible counts, cost and eligible actions in the summary; its single native toggle reveals every task in dependency order. Live plans stay first, finished plans keep their stable counted group, and **Search plans** links to `/plans`. Live refresh restores each card's open or closed state by its stable ID;
+- `/plans` — every plan doc, with its tasks' statuses, searchable by name, title, repository-relative path or defined task ID. Ordinary browsing folds unchanged, valid, fully finished plans into a counted group; a nonblank search reveals every match, including finished plans, and an ID-only match links to that task's anchor;
 - `/plans/NAME` — the plan rendered, with its contracts as task rows and their statuses, task ids and other plans linked, and a notice when the plan and the board disagree;
 - `/tasks/TASK` — the next step and note, contract, runs with reports, and the last 200 log lines;
 - `/tasks/TASK/runs/RUN` — one agent run's transcript;

@@ -642,14 +642,14 @@ def board(db: DB, cfg: Config, home: Path, port: int | None, token: str = "",
             finished.append((name, rs))
         else:
             remaining.append((name, rs))
-    plans = "".join(_plan(db, cfg, name, rs, True, plan_links) for name, rs in live)
+    plans = "".join(_plan(db, cfg, name, rs, False, plan_links) for name, rs in live)
     plans += "".join(_plan(db, cfg, name, rs, False, plan_links) for name, rs in remaining)
     if finished:
         finished_plans = "".join(_plan(db, cfg, name, rs, False, plan_links) for name, rs in finished)
         label = "1 finished plan" if len(finished) == 1 else f"{len(finished)} finished plans"
         plans += f'<details class="finished" id="finished"><summary>{esc(label)}</summary>{finished_plans}</details>'
     content += f"""<section class="block" aria-labelledby="h-plans">
-  <h2 id="h-plans">Plans <span class="count">{esc(len(groups))}</span> <span class="aside">One square per task, in the order they run.</span></h2>
+  <h2 id="h-plans">Plans <span class="count">{esc(len(groups))}</span> <a href="/plans">Search plans</a> <span class="aside">One square per task, in the order they run.</span></h2>
   {plans}
 </section>
 """
