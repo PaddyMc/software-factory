@@ -91,13 +91,15 @@ def check_case(case: cases.Case, mutant_limit: int = DEFAULT_MUTANTS) -> CheckRe
 
         with cases._detached_worktree(repo, base, f"factory-bench-check-{case.id}-solution-") as worktree:
             shutil.copytree(case.solution_dir, worktree, dirs_exist_ok=True)
+            # The reference is graded as a candidate is: its tests laid over it, then both suites.
+            # A change that updates an existing test would otherwise run that test's old version.
+            shutil.copytree(case.hidden_dir, worktree, dirs_exist_ok=True)
             box = make_sandbox(worktree)
             pass_to_pass = cases._score_commands(case.pass_to_pass, box)
             if not pass_to_pass.passed:
                 command = _first_not_passed(pass_to_pass)
                 return _broken(case, "pass_to_pass", "solution",
                                f"{command.cmd!r} was {command.outcome}; expected all commands to pass")
-            shutil.copytree(case.hidden_dir, worktree, dirs_exist_ok=True)
             hidden = cases._score_commands(case.hidden, box)
             if not hidden.passed:
                 command = _first_not_passed(hidden)

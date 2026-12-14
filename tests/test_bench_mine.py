@@ -22,7 +22,7 @@ from langchain_core.messages import AIMessage
 
 from factory import agents, contracts, globs
 from factory import sandbox as S
-from factory.bench import cases
+from factory.bench import cases, check
 from factory.cli import main
 from factory.db import open_db
 from conftest import git
@@ -419,6 +419,21 @@ def test_a_broken_case_is_not_written(board, home, tmp_path, capsys):
     assert not list(out.glob("*/case.yaml"))
     manifest = out / "suite.yaml"
     assert not manifest.is_file() or "omega-t01" not in manifest.read_text(encoding="utf-8")
+
+
+def test_a_change_that_updates_an_existing_test_is_checked_with_the_update(board, tmp_path):
+    """A merged change may change behaviour and the test that pinned it: check it as merged."""
+    out = tmp_path / "mined"
+    assert main(["bench", "mine", str(out), "--task", "alpha-t01"]) == 0
+    case_dir = out / "alpha-t01"
+    (case_dir / "solution/calc/__init__.py").write_text(
+        CALC_HEAD.replace("return x * 2", "return [x, x]"), encoding="utf-8")
+    (case_dir / "hidden/tests/test_calc.py").write_text(
+        CALC_TEST_HEAD.replace("double(2), 4", "double(2), [2, 2]"), encoding="utf-8")
+    assert (case_dir / "repo/tests/test_calc.py").read_text(encoding="utf-8") == CALC_TEST_BASE
+
+    result = check.check_case(cases.load_case(case_dir), mutant_limit=0)
+    assert result.verdict != "broken", result.line()
 
 
 def test_splits_are_stable_across_mining(board, tmp_path):
