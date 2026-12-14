@@ -214,6 +214,72 @@ def test_a_claimed_pr_is_not_marked_for_rework(factory_repo, home, fake_gh, tmp_
     assert row["claim"] is None
 
 
+def test_a_failed_tasks_open_pr_records_a_rework_claim(factory_repo, home, fake_gh, tmp_path, monkeypatch):
+    """A failed rework keeps its open PR and its failed status. Another board's claim on that PR is
+    still recorded, without adopting the PR or moving the candidate, and clears when its block goes."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    db = open_db(home)
+    db.update("demo-t01", status="failed", note="the rework failed")
+    before = dict(db.task("demo-t01"))
+    board_b = _other_board(tmp_path)
+    claim = claims.rework(factory_repo, board_b, db.contract("demo-t01"), before["candidate_sha"], "resolve")
+    assert claim is not None
+    block = claims.parse(_pr(fake_gh, "factory/demo-t01")["body"])
+
+    assert main(["status", "--refresh"]) == 0
+    row = db.task("demo-t01")
+    assert {k: json.loads(row["claim"])[k] for k in block} == block
+    for column in ("status", "pr_url", "candidate_sha", "base_sha", "base_ref", "note"):
+        assert row[column] == before[column]
+    assert db.readiness("demo-t01").startswith(f"claimed on {block['host']} since ")
+
+    _github_says(fake_gh, "factory/demo-t01", body=claim.body, isDraft=False)
+    assert main(["status", "--refresh"]) == 0
+    row = db.task("demo-t01")
+    assert row["claim"] is None
+    for column in ("status", "pr_url", "candidate_sha", "base_sha", "base_ref", "note"):
+        assert row[column] == before[column]
+
+
+def test_a_gh_outage_keeps_a_recorded_claim(factory_repo, home, fake_gh, tmp_path, monkeypatch):
+    """A failed factory-PR listing says nothing about a claim: the last recorded block stays until a
+    successful listing establishes that the PR no longer carries it."""
+    assert main(["sync"]) == 0
+    db = open_db(home)
+    board_b = _other_board(tmp_path)
+    assert claims.create(factory_repo, board_b, db.contract("demo-t01"), "main",
+                         git(factory_repo, "rev-parse", "origin/main")) is not None
+    assert main(["status", "--refresh"]) == 0
+    recorded = db.task("demo-t01")["claim"]
+    assert recorded is not None
+
+    monkeypatch.setattr("factory.cli._factory_pr_list", lambda root: None)
+    assert main(["status", "--refresh"]) == 0
+    assert db.task("demo-t01")["claim"] == recorded
+
+
+def test_a_dependent_does_not_restack_onto_a_claimed_candidate(home, repo, fake_gh, monkeypatch):
+    """A claimed dependency's newly recorded head is not something a dependent stacks on while the
+    claim lasts; its restack waits for the claim block to go."""
+    db, task = _moved_stack(home, repo, fake_gh)
+    monkeypatch.chdir(repo)
+    before = dict(db.task("demo-t02"))
+    pr_before = _pr(fake_gh, "factory/demo-t02")
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    block = {"board": "another-board", "host": "board-b", "kind": "resolve",
+             "since": now, "heartbeat": now}
+    _github_says(fake_gh, "factory/demo-t01", body=_claim_line(block), isDraft=True,
+                 commits=[{"oid": db.task("demo-t01")["candidate_sha"]}])
+
+    assert main(["status", "--refresh"]) == 0
+    assert db.task("demo-t01")["claim"] is not None
+    row = db.task("demo-t02")
+    assert row["candidate_sha"] == task and row["candidate_sha"] == before["candidate_sha"]
+    assert row["base_sha"] == before["base_sha"]
+    assert _pr(fake_gh, "factory/demo-t02") == pr_before
+
+
 def test_another_boards_factory_push_becomes_the_candidate(factory_repo, home, fake_gh, monkeypatch):
     """Every push the factory makes to a task's PR — its own pr step, a restack — leaves the PR's body
     ending with a marker naming the pushed head, and a head the refresh finds that differs from the

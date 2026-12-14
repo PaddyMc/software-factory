@@ -573,19 +573,29 @@ def _take_marked_candidate(db, row, pr: dict, root: Path, remote: str = "origin"
 
 def _adopt(db, root: Path, home: Path, remote: str = "origin") -> None:
     """Take up factory PRs this board didn't open: another maintainer's runs, or this board's before a reset.
-    A queued or failed task with an open or merged PR on factory/<task> becomes pr_open or merged, so everyone
-    working from the same GitHub repo sees the same board. Holds (abandoned) and running tasks are left alone."""
+    A queued or failed task without a PR takes up an open or merged one on factory/<task>. A foreign claim on
+    a waiting draft or a failed task's existing open PR is only recorded, leaving its status and candidate alone.
+    Holds (abandoned) and running tasks are left alone."""
     from . import reviews
     from .pipeline import PipelineError, branch_name, git
     from .stack import landing
     rows = db.tasks()
     waiting = [r for r in rows if r["status"] in ("queued", "failed") and not r["pr_url"]]
+    failed_with_prs = [r for r in rows if r["status"] == "failed" and r["pr_url"]]
     listed = _factory_pr_list(root) if rows else None
     by_id = {row["id"]: row for row in rows}
     for pr in listed or []:
         if pr["state"] == "CLOSED" and (row := by_id.get(pr["headRefName"].removeprefix("factory/"))):
             _record_failed_claim(db, row, pr)
+    if listed is None:
+        return                           # an outage says nothing about which claims still exist
     prs = _factory_prs(listed)
+    for row in failed_with_prs:
+        pr = prs.get(row["id"])
+        if pr is not None and pr["state"] == "OPEN":
+            _save_claim(db, row, pr, home)
+        elif row["claim"]:
+            db.update(row["id"], claim=None)
     for row in waiting:
         pr = prs.get(row["id"])
         if pr is None:
@@ -760,8 +770,11 @@ def _refresh(db) -> None:
                         db.update(row["id"], status="pr_open", note=None)
                         print(f"{row['id']}: CI no longer fails", file=sys.stderr)
     from .stack import restack
-    for row in db.tasks():          # by id, so a plan's stack moves bottom-up
-        if row["status"] in ("pr_open", "ci_failed", "changes_requested") and row["stacked_on"] and not row["claim"]:
+    tasks = db.tasks()
+    claimed = {row["id"] for row in tasks if row["claim"]}
+    for row in tasks:               # by id, so a plan's stack moves bottom-up
+        if row["status"] in ("pr_open", "ci_failed", "changes_requested") and row["stacked_on"] and not row["claim"] \
+                and not claimed.intersection(row["stacked_on"].split(",")):
             msg = restack(db, repo_root(), home, row["id"])
             if msg:
                 print(msg, file=sys.stderr)
