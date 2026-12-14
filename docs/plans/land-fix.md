@@ -304,7 +304,7 @@ land:
 ## Cross-Workstream Coordination
 
 - **Depends on:** [land](land.md) (done): `factory land`, holds as rework, the restack's rebase.
-- **Required by:** [land-handoffs](land-handoffs.md): reports land's fixes as `fixing`, and the fix cap and a reviewer's request as cases that need a person, with their next step.
+- **Required by:** [land-handoffs](land-handoffs.md): reports land's fixes as `fixing`, and the fix cap and a reviewer's request as cases that need a person, with their next step. It also moves the hold and fix counts into a record on GitHub, so `land.max_holds` and `land.max_fixes` hold across every machine running land.
 - **Related:** [devbox](devbox.md). Its worker (`factory start`) starts conflict, CI and review reworks with each plan's full flow, and its claims (devbox-t08) keep two boards from building one task. A task land is fixing has a live process, so the worker skips it, and the leased pushes keep a lost race harmless.
 - **Overlaps, with no ordering:** release-review-t01 to t04 change `factory/agents.py`, `factory/config.py`, `factory/flows.py`, `factory/db.py`, `factory/cli.py`, `factory/land.py`, `tests/conftest.py` and `tests/fake_model.py`. devbox and security-review tasks change `factory/cli.py`, `factory/config.py` and `factory/pipeline.py`. The factory's conflict resolution handles these.
 

@@ -36,7 +36,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
 | 30 | `factory status` shows too much: every task of every plan, 179 lines on this board, 133 of them merged, held or waiting. Planned: [compact-status](docs/plans/compact-status.md) | small | — |
 | 31 | Nothing checks a release end to end with real models before it is tagged: CI's end-to-end test is scripted, and the live smoke builds one function by hand and never lands or promotes. Planned: [tag-gate](docs/plans/tag-gate.md) | medium | 23 (shipped) |
-| 32 | Land doesn't say what it needs from you: a PR it leaves to a person gets one terse line in its terminal, and `factory status` and the web page never show it. Planned: [land-handoffs](docs/plans/land-handoffs.md) | medium | 23, 27 (shipped), 30 |
+| 32 | Land doesn't say what it needs from you: a PR it leaves to a person gets one terse line in its terminal, `factory status`, the web page and other machines' lands never see it, and each machine counts holds and fixes on its own. Planned: [land-handoffs](docs/plans/land-handoffs.md) | medium | 18, 23, 27 (shipped), 30 |
 
 ## 1. Act on human PR review comments
 
@@ -389,9 +389,10 @@ On this repository's board (2026-11-30), 87 of 3,364 `run` calls were cut: 37 di
 
 ## 32. Land doesn't say what it needs from you
 
-**Gap.** When `factory land` can't move a PR without a person, it prints one line such as `evals-t05: human: changes .github/workflows/ci.yml`, once, with no link, no next step and nothing about the PRs stacked behind it. A reviewer's change request, a lander with no verdict, a refused merge, missing CI and land crashing all read as plain waiting or leave no trace. Nothing is saved, so `factory status` shows such a PR as `pr_open`. The web page asks you to merge every open PR, including those land merges itself.
+**Gap.** When `factory land` can't move a PR without a person, it prints one line such as `evals-t05: human: changes .github/workflows/ci.yml`, once, with no link, no next step and nothing about the PRs stacked behind it. Several other cases read as plain waiting or leave no trace: a reviewer's change request, a lander with no verdict, a refused merge, missing CI, and land crashing. Nothing is shared. `factory status` shows such a PR as `pr_open`, the web page asks you to merge every open PR, and another machine's land knows nothing of it. Each board also counts holds and fixes on its own, so two lands can each spend the full fix cap on one PR.
 
-**Plan.** [docs/plans/land-handoffs.md](docs/plans/land-handoffs.md) (planned 2026-12-14, tasks `land-handoffs-t01`…`t06`; t01 is ready now):
-- Every case where land stops for a person gets a fixed reason and next step, and each land pass saves every open PR's state, the trunk's and its own on the board.
-- Land prints a "needs you" block (PR, why, what to do, what it blocks) when a case appears, a line when it clears, a reminder at most every 30 minutes, and a summary after a one-shot pass.
-- `factory status`, `factory show` and the web page read the saved record. The web page's Needs you lists only what needs you, and PRs land is handling move to a Landing section.
+**Plan.** [docs/plans/land-handoffs.md](docs/plans/land-handoffs.md) (planned 2026-12-14, tasks `land-handoffs-t01`…`t09`; t01 is ready now):
+- Every case where land stops for a person gets a fixed reason and next step.
+- Land shares each open PR's record on GitHub, with its hold and fix counts, under `refs/factory/land/tasks/`, along with each land instance's state under `refs/factory/land/boards/`. Leased pushes keep concurrent lands from losing an update, so the caps hold across machines.
+- A PR that needs you gets one land comment, edited in place, and the `factory: needs you` label. Land prints a "needs you" block (PR, why, what to do, what it blocks) and a reminder at most every 30 minutes.
+- Every board's refresh caches the records. `factory status`, `factory show` and the web page read that cache. The web page's Needs you lists only what needs you, and PRs land is handling move to a Landing section.

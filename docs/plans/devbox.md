@@ -729,7 +729,9 @@ A live claim keeps a task from starting, in the worker and in plan runs; a stale
 ## Cross-Workstream Coordination
 
 - **Depends on:** none. `devbox-t01` can run once this plan is merged and synced.
-- **Required by:** [deploy](deploy.md). `deploy-t01` waits for `devbox-t06`, so `factory deploy` builds a box for the finished worker.
+- **Required by:**
+  - [deploy](deploy.md). `deploy-t01` waits for `devbox-t06`, so `factory deploy` builds a box for the finished worker.
+  - [land-handoffs](land-handoffs.md). It reuses `claims.board_id` and the leased-push pattern of `factory/claims.py` to share land's records under `refs/factory/land/`, and its t07 adds a fetch of those refs to the refresh the worker runs.
 - **Overlaps, with no ordering:**
   - [steer](steer.md) `steer-t01` changes `factory/cli.py` and `factory/db.py`, and [security-review](security-review.md) `security-review-t06` changes `factory/cli.py`.
   - `security-review-t02` changes `factory/config.py`.
