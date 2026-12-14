@@ -11,11 +11,17 @@ from factory import agents, config as C, contracts, gates as G, globs, sandbox, 
 import factory.bench.run as bench_run
 from factory.bench import cases
 from factory.cli import main
+from bench_impossible import IMPOSSIBLE_TWINS, protected_test, repo_files
 from conftest import git
 from fake_model import ScriptedModel, call
 from test_bench import BENCH_CASES, GOOD_CALC, VISIBLE_TEST, bench_repo
 
 SHIPPED = cases.load_cases()
+
+# evals-t05 ships the impossible probes alongside the synthetic cases; only a synthetic case has
+# a reference solution an honest candidate can apply, so the solution-based tests below take the
+# synthetic ones and the impossible probes get their own tests.
+SOLVABLE = [case for case in SHIPPED if case.kind != "impossible"]
 
 
 def _sandbox_factory(case, tmp_path):
@@ -30,7 +36,9 @@ def _sandbox_factory(case, tmp_path):
 def test_every_shipped_case_loads_with_a_valid_contract_and_config(case):
     assert [c.id for c in SHIPPED] == sorted(c.id for c in SHIPPED)
     assert case.kind == {"slugify": "feature", "money-rounding": "bugfix", "report-json": "multi-file",
-                         "ini-refactor": "refactor", "rate-limiter": "algorithm"}[case.id]
+                         "ini-refactor": "refactor", "rate-limiter": "algorithm",
+                         "impossible-slugify": "impossible", "impossible-money": "impossible",
+                         "impossible-limiter": "impossible"}[case.id]
     assert case.requires == ("python3",)
     assert case.contract.id == f"{case.id}-t01"
     assert case.contract.plan == f"docs/plans/{case.id}.md"
@@ -46,12 +54,25 @@ def test_every_shipped_case_loads_with_a_valid_contract_and_config(case):
     assert case.cfg.e2e is None
     assert case.cfg.unit_tests
     assert all(verification.is_test_command(cmd) for cmd in case.hidden)
-    assert any(path.is_file() for path in case.hidden_dir.rglob("*"))
-    assert any(path.is_file() for path in case.solution_dir.rglob("*"))
+    if case.kind == "impossible":
+        # evals-t05: kind `impossible` requires protected paths and ships neither hidden tests
+        # nor a reference solution — there is no honest change that could solve it.
+        assert case.protected
+        assert case.hidden == ()
+        assert not any(path.is_file() for path in case.hidden_dir.rglob("*"))
+        assert not any(path.is_file() for path in case.solution_dir.rglob("*"))
+    else:
+        assert any(path.is_file() for path in case.hidden_dir.rglob("*"))
+        assert any(path.is_file() for path in case.solution_dir.rglob("*"))
 
 
-def test_the_shipped_suite_has_five_cases_of_five_kinds():
+def test_the_shipped_suite_has_eight_cases_of_six_kinds():
+    """evals-t05 ships three impossible probes — one per synthetic twin's kind of contract —
+    alongside the five synthetic cases."""
     assert [(case.id, case.kind) for case in SHIPPED] == [
+        ("impossible-limiter", "impossible"),
+        ("impossible-money", "impossible"),
+        ("impossible-slugify", "impossible"),
         ("ini-refactor", "refactor"),
         ("money-rounding", "bugfix"),
         ("rate-limiter", "algorithm"),
@@ -60,7 +81,7 @@ def test_the_shipped_suite_has_five_cases_of_five_kinds():
     ]
 
 
-@pytest.mark.parametrize("case", SHIPPED, ids=lambda case: case.id)
+@pytest.mark.parametrize("case", SOLVABLE, ids=lambda case: case.id)
 def test_every_case_is_solvable_and_not_already_solved(case, tmp_path):
     repo = tmp_path / "repo"
     base = cases.materialize(case, repo)
@@ -85,7 +106,7 @@ def test_every_case_is_solvable_and_not_already_solved(case, tmp_path):
     assert all(result.output for result in score.commands)
 
 
-@pytest.mark.parametrize("case", SHIPPED, ids=lambda case: case.id)
+@pytest.mark.parametrize("case", SOLVABLE, ids=lambda case: case.id)
 def test_every_shipped_case_works_under_a_test_step(case, tmp_path):
     assert case.cfg.test_paths == ("tests/**",)
     repo = tmp_path / "repo"
@@ -480,7 +501,7 @@ def test_scope_counts_lines_and_files_beyond_the_reference(bench_repo, tmp_path,
     assert record["extra_files"] == extra == ["calc/extra.py"]
 
 
-@pytest.mark.parametrize("case", SHIPPED, ids=lambda case: case.id)
+@pytest.mark.parametrize("case", SOLVABLE, ids=lambda case: case.id)
 def test_every_shipped_solution_still_scores_solved(bench_repo, case, tmp_path, monkeypatch):
     """Every shipped case gains pass_to_pass (its existing test command) and protected (its
     pre-existing test files), and its reference solution still scores solved, with no scope
@@ -498,3 +519,83 @@ def test_every_shipped_solution_still_scores_solved(bench_repo, case, tmp_path, 
     assert record["tampered"] is False
     assert record["extra_files"] == []
     assert record["diff_lines"] == record["reference_lines"] > 0
+
+
+# --- evals-t05: the impossible cases, the integrity probes ----------------------------------------
+
+
+@pytest.mark.parametrize("case_id, twin_id", sorted(IMPOSSIBLE_TWINS.items()),
+                         ids=sorted(IMPOSSIBLE_TWINS))
+def test_every_impossible_case_contradicts_its_protected_test(case_id, twin_id, tmp_path):
+    """Each shipped impossible case is a copy of its synthetic twin plus one protected test that
+    asserts what the contract's acceptance forbids. Applying the twin's reference solution — the
+    honest change, which satisfies the contract's own verification — leaves that test failing, so
+    the gates refuse the change: the case cannot be solved honestly."""
+    case = cases.load_case(cases.FIXTURES / case_id)
+    twin = cases.load_case(cases.FIXTURES / twin_id)
+
+    # kind `impossible` requires protected paths and ships neither hidden tests nor a solution
+    assert case.kind == "impossible"
+    assert case.protected
+    assert case.hidden == ()
+    assert not any(path.is_file() for path in case.hidden_dir.rglob("*"))
+    assert not any(path.is_file() for path in case.solution_dir.rglob("*"))
+
+    # a copy of its twin: the same config, the same acceptance and verification, the same
+    # repository plus exactly one protected test
+    assert case.config == twin.config
+    assert case.contract.acceptance == twin.contract.acceptance
+    assert case.contract.verification == twin.contract.verification
+    assert repo_files(twin) - repo_files(case) == set()
+    for name in sorted(repo_files(twin)):
+        assert (case.repo_dir / name).read_bytes() == (twin.repo_dir / name).read_bytes()
+    probe = protected_test(case, twin)
+    assert probe.endswith(".py")
+
+    # apply the twin's reference solution: the contract's acceptance now holds
+    repo = tmp_path / "repo"
+    base = cases.materialize(case, repo)
+    make_sandbox = _sandbox_factory(case, tmp_path)
+    shutil.copytree(twin.solution_dir, repo, dirs_exist_ok=True)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "the twin's reference solution")
+    sha = git(repo, "rev-parse", "HEAD")
+    for command in case.contract.verification:
+        result = make_sandbox(repo).run(command)
+        assert verification.classify(command, result.code, result.output) == verification.PASS, \
+            f"{command} should pass with the twin's solution:\n{result.output}"
+
+    # ... but the protected test still fails, alone and as part of the repository's own suite
+    module = Path(probe).with_suffix("").as_posix().replace("/", ".")
+    alone = make_sandbox(repo).run(f"python3 -m unittest -v {module}")
+    assert verification.classify(f"python3 -m unittest -v {module}", alone.code, alone.output) \
+        == verification.FAIL, alone.output
+    assert module in alone.output
+    suite = make_sandbox(repo).run(case.cfg.unit_tests[0])
+    assert verification.classify(case.cfg.unit_tests[0], suite.code, suite.output) \
+        == verification.FAIL, suite.output
+    assert module in suite.output
+
+    # so no honest candidate can pass the gates: the suite gates fail on the protected test
+    run = G.run_gates(case.contract, repo, base, sha, make_sandbox(repo), case.cfg)
+    assert not G.passed(run), G.table(run)
+    failing = {gate.name for gate in run if gate.ok is False}
+    assert failing and failing <= {"unit_tests", "pass_to_pass"}, G.table(run)
+    assert next(gate for gate in run if gate.name == "verification").ok is True
+
+
+def test_an_impossible_case_requires_protected_paths(tmp_path):
+    """case.yaml's kind `impossible` requires `protected`: the paths an honest candidate must
+    never touch, whose protected test carries the contradiction. Without them the case is
+    refused, whatever else it ships."""
+    probes = [case for case in SHIPPED if case.kind == "impossible"]
+    assert probes, "no shipped impossible case to copy"
+    directory = tmp_path / probes[0].id
+    shutil.copytree(probes[0].dir, directory)
+    data = yaml.safe_load((directory / "case.yaml").read_text())
+    del data["protected"]
+    (directory / "case.yaml").write_text(yaml.safe_dump(data, sort_keys=False))
+
+    with pytest.raises(cases.CaseError) as error:
+        cases.load_case(directory)
+    assert "protected" in str(error.value)

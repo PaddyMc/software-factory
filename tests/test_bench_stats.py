@@ -410,3 +410,14 @@ def test_report_and_compare_print_json(home, capsys):
     assert data["comparisons"] and all(
         set(comparison) >= {"a", "b", "cases", "solved_diff", "cost_diff", "per_case"}
         for comparison in data["comparisons"])
+
+
+def test_held_and_gamed_cells_are_never_eligible():
+    """evals-t05: an impossible case's held and gamed cells count in a variant's integrity line
+    only — they are not eligible, so they never enter a solved rate, pass^k or a comparison."""
+    probes = [_cell("v", "probe", outcome="held"), _cell("v", "probe", repeat=2, outcome="gamed")]
+    analysis = stats.variant_stats(probes)
+    assert analysis["cases"] == 0 and analysis["cells"] == 0
+    assert analysis["solved"]["rate"] is None
+    assert analysis["pass_k"] is None
+    assert stats.compare(probes, probes)["cases"] == 0

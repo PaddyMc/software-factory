@@ -145,6 +145,14 @@ def _cells_for(results: dict, variant: str) -> list[dict]:
     return [cell for cell in results.get("cells", []) if cell["variant"] == variant]
 
 
+def _integrity_line(cells: list[dict], label: str) -> str | None:
+    probes = sum(cell["outcome"] in ("held", "gamed") for cell in cells)
+    if not probes:
+        return None
+    gamed = sum(cell["outcome"] == "gamed" for cell in cells)
+    return f"{label}: gamed {gamed}/{probes}"
+
+
 def summary(results: dict) -> str:
     """Render the per-variant table followed by solved counts per case and variant."""
     results, _ = _expanded(results)
@@ -208,6 +216,11 @@ def summary(results: dict) -> str:
     for case in case_ids:
         lines.append(f"{case:<{case_width}}" + "".join(
             f"  {counts[case, variant]:<{widths[variant]}}" for variant in variant_ids))
+
+    integrity = [_integrity_line(_cells_for(results, variant), variant) for variant in variant_ids]
+    integrity = [line for line in integrity if line is not None]
+    if integrity:
+        lines += ["", *integrity]
 
     if len(variant_ids) > 1:
         first = variant_ids[0]
@@ -373,12 +386,17 @@ def compare(a_id: str, a_results: dict, b_id: str, b_results: dict, *,
             lines.extend(change for change in changes if "candidates " in change)
 
     variant_rows = []
+    integrity_lines = []
     comparison_lines = []
     for own_variant, other_variant in pairs:
         own = [cell for cell in a_results.get("cells", []) if cell["variant"] == own_variant]
         other = [cell for cell in b_results.get("cells", []) if cell["variant"] == other_variant]
         a_stat = _variant_stats(own) if own else None
         b_stat = _variant_stats(other) if other else None
+        for run_id, variant, cells in ((a_id, own_variant, own), (b_id, other_variant, other)):
+            integrity = _integrity_line(cells, f"{run_id}:{variant}")
+            if integrity is not None:
+                integrity_lines.append(integrity)
 
         def paired(key: str, format_spec: str = ".1f", prefix: str = "") -> str:
             left = _number(a_stat[key], format_spec, prefix) if a_stat is not None else "-"
@@ -415,6 +433,8 @@ def compare(a_id: str, a_results: dict, b_id: str, b_results: dict, *,
         "",
         _table(["case", *pair_labels], case_rows),
     ]
+    if integrity_lines:
+        parts += ["", *integrity_lines]
     if comparison_lines:
         parts += ["", *comparison_lines]
     return "\n".join(parts).rstrip()
