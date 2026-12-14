@@ -396,7 +396,7 @@ The project configures no `e2e` gate. The `App.handle` tests are the end-to-end 
 ## Cross-Workstream Coordination
 
 - **Depends on:** [webui](webui.md), merged. These pages extend `factory web`, its stylesheet, its status words and its Load plans job.
-- **Required by:** nothing yet.
+- **Required by [compact-status](compact-status.md).** `compact-status-t02` adds search and a finished group to the index from `plan-pages-t02`. It reuses the task anchors and links from t02 and t03.
 - **Overlaps:** [flow-tuning](flow-tuning.md) and [security-review](security-review.md). `flow-tuning-t05` and `security-review-t07` also edit `docs/reference.md`, `docs/architecture.md`, `NEXT.md` and the factory-ops skill, and `security-review-t05` touches `factory/web/views.py` (see Risk 9). Neither waits on this plan, nor this plan on them.
 - **Related:** [factory-spec](factory-spec.md) describes the factory shipped at `8bd7012`. Its operator-interfaces chapter (`factory-spec-t04`) therefore leaves out these pages, and a later edition covers them.
 
@@ -406,5 +406,5 @@ The project configures no `e2e` gate. The `App.handle` tests are the end-to-end 
 - **Plans from a git ref.** The page shows the checkout, as `factory sync` reads it. Showing the trunk's version beside a draft is deferred.
 - **Rendering agents' reports and PR bodies as Markdown.** `markdown.py` could render the reports on the task page too. It is deferred, to keep this workstream to plans.
 - **A drawn dependency graph** of a plan's tasks. The rows are in file order and say what each task waits for.
-- **Search across plans**, and a plan's history or diff.
+- **Search across plans** moves to [compact-status](compact-status.md) for names, titles, paths and task IDs. Full-text search, history and diffs stay deferred.
 - **A live plan page.** A plan page doesn't refresh itself. Refreshing only the task rows would need `app.js` to swap part of a page, which is deferred.
