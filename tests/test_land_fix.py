@@ -326,7 +326,10 @@ def test_land_stops_fixing_at_max_fixes(fix_land, home, fake_gh, monkeypatch, ca
         assert "fixed" in comments[0]["body"] and "factory run" in comments[0]["body"]
     assert not _github(fake_gh)["prs"]["factory/demo-t04"].get("issue_comments")
 
-    # a fresh build resets both counters
+    # a fresh build resets both counters; its old PR is closed, so the leftover branch can be claimed over
+    state = _github(fake_gh)
+    state["prs"]["factory/demo-t01"]["state"] = "CLOSED"
+    fake_gh.write_text(json.dumps(state))
     open_db(home).update("demo-t01", status="failed", land_fixes=2, land_holds=3, note=None,
                          pid=None, pr_url=None)
     monkeypatch.setattr("factory.pipeline.Pipeline",
