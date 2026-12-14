@@ -256,6 +256,34 @@ def test_land_respects_fix_parallel_and_skips_running_tasks(fix_land, home, fake
     assert (rows["demo-t04"]["status"], rows["demo-t04"]["land_fixes"]) == ("ci_failed", 0)
 
 
+def test_land_waits_to_fix_a_stacked_pr_until_its_dependency_has_an_open_pr(fix_land, home, fake_gh,
+                                                                            monkeypatch, capsys):
+    """While the PR below is mid-fix, `factory run` refuses its dependent, so land starts no fix for
+    it and spends none of its land.max_fixes; once the dependency merges, the dependent gets its fix."""
+    stacked = PLAN_BODY.replace("- id: demo-t02\n  goal: \"Goal for demo-t02\"\n  spec_refs: []\n  depends_on: []",
+                                "- id: demo-t02\n  goal: \"Goal for demo-t02\"\n  spec_refs: []\n"
+                                "  depends_on: [demo-t01]")
+    assert stacked != PLAN_BODY
+    (fix_land / "docs/plans/demo/demo.md").write_text(plan_text(stacked))
+    db = open_db(home)
+    for task in parse_text(plan_text(stacked), "docs/plans/demo/demo.md"):
+        db.upsert_task(task)
+    launched = _launches(monkeypatch, home)
+    _live_pr(fix_land, home, fake_gh, "demo-t01")
+    _board(home, "demo-t01", status="verifying", land_fixes=1)      # its own fix is still running
+    _conflict(fix_land, home, fake_gh, "demo-t02")
+
+    for _ in range(3):
+        assert main(["land", "--no-sandbox"]) == 0
+    assert launched == [] and open_db(home).task("demo-t02")["land_fixes"] == 0
+
+    open_db(home).update("demo-t01", status="merged")
+    capsys.readouterr()
+    assert main(["land", "--no-sandbox"]) == 0
+    assert [tid for tid, _ in launched] == ["demo-t02"]
+    assert open_db(home).task("demo-t02")["land_fixes"] == 1
+
+
 def test_land_stops_fixing_at_max_fixes(fix_land, home, fake_gh, monkeypatch, capsys):
     """A task stops getting fixes at land.max_fixes: still blocked, it takes the note `fixed N
     times by factory land: fix it by hand or factory run TASK` and exactly one PR comment, and no
