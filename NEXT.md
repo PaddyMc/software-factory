@@ -35,6 +35,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
 | 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
 | 30 | `factory status` shows too much: every task of every plan, 179 lines on this board, 133 of them merged, held or waiting. Planned: [compact-status](docs/plans/compact-status.md) | small | — |
+| 31 | Nothing checks a release end to end with real models before it is tagged: CI's end-to-end test is scripted, and the live smoke builds one function by hand and never lands or promotes. Planned: [tag-gate](docs/plans/tag-gate.md) | medium | 23 (shipped) |
 
 ## 1. Act on human PR review comments
 
@@ -375,3 +376,12 @@ On this repository's board (2026-11-30), 87 of 3,364 `run` calls were cut: 37 di
 - Plain `factory status` keeps every unfinished plan's summary line and lists only running, PR, failed and ready tasks under it.
 - Plans whose tasks are all merged or held share one `done:` line, and a closing line says how many tasks were left out.
 - `factory status -v` prints the full board as today, and `factory status PLAN` still lists every task of that plan. `--json`, `factory top` and the web board are unchanged.
+
+## 31. Nothing checks a release end to end with real models
+
+**Gap.** CI's end-to-end test (`tests/test_dev_lifecycle.py`) takes a plan through sync, run, land and promote with scripted models, so it proves the plumbing but not the prompts or models. The live smoke uses real models, but only when someone starts it, on one bench case that builds a single Python function. It never runs the lander or a promotion. `release.yml` publishes any `v*` tag once CI passes.
+
+**Plan.** [docs/plans/tag-gate.md](docs/plans/tag-gate.md) (planned 2026-12-14, tasks `tag-gate-t01`…`t06`; t01 and t02 are ready now):
+- The factory ships a small notes project: a three-task plan for a REST backend (Python standard library) and a plain-JavaScript frontend, with hidden checks the agents never see.
+- `factory tag-gate` takes it through `factory sync`, `run`, `land` (the real lander) and `promote` with the project's configured models, against a local origin and a shipped GitHub stand-in. It merges the promotion, runs the hidden checks on `main`, and stops at a spend cap ($10 by default).
+- A `tag gate` workflow runs it on every push to `main` and by hand on any branch. `release.yml` publishes a tag only when its commit has a passing `tag gate` run.
