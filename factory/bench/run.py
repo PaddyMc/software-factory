@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -511,9 +512,8 @@ def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
                   attempts=0, note=None, progress=None)
         db.claim(task.id, os.getpid())
         wt, base = create_worktree(directory / "repo", directory, task.id, "main")
-        cache = cases.sandbox_cache(case, directory / "cache")
-        box = S.make(wt, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox,
-                     cache_readonly=case.kind == "replay")
+        cache = cases.private_cache(case, directory / "cache")
+        box = S.make(wt, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox)
         opts = Options(base_ref="main", max_attempts=max_attempts, open_pr=False,
                        max_cost=max_cost, config=cell_cfg, flow=variant.flow)
         log = RunLog(log_path(directory, task.id), echo=False)
@@ -533,8 +533,7 @@ def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
             candidate = db.task(task.id)["candidate_sha"]
             score = cases.score_candidate(
                 case, directory / "repo", base, candidate,
-                lambda hidden_wt: S.make(hidden_wt, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox,
-                                         cache_readonly=case.kind == "replay"),
+                lambda hidden_wt: S.make(hidden_wt, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox),
             )
             (directory / "hidden.log").write_text(_hidden_log(score), encoding="utf-8")
             outcome = score.outcome
@@ -551,6 +550,9 @@ def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
             signal.signal(signal.SIGTERM, previous_sigterm)
         if log is not None:
             log.close()
+        if case.kind == "replay":
+            # The cell's copy of the board's cache is as big as the cache: never keep it.
+            shutil.rmtree(directory / "cache", ignore_errors=True)
         try:
             record = _record_from_db(db, variant, case, repeat=_directory_repeat(directory), outcome=outcome,
                                      directory=directory, started=started)

@@ -74,6 +74,21 @@ def sandbox_cache(case: Case, default: Path) -> Path:
     return Path(default)
 
 
+def private_cache(case: Case, directory: Path) -> Path:
+    """The writable dependency cache a case's commands run with, at ``directory``.
+
+    A replay case gets a copy of the invoking board's cache. Tools write their cache even
+    offline (uv takes a lock in it before every run), so a read-only mount fails every
+    command, while a copy lets them write and leaves the board's cache untouched.
+    """
+    directory = Path(directory)
+    if case.kind == "replay":
+        shared = sandbox_cache(case, directory)
+        if shared.is_dir():
+            shutil.copytree(shared, directory, symlinks=True, dirs_exist_ok=True)
+    return directory
+
+
 @dataclass(frozen=True)
 class CommandResult:
     cmd: str
