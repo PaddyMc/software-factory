@@ -189,7 +189,7 @@ This repository configures no `e2e` gate. `tests/test_dev_lifecycle.py` runs a p
 ## Cross-Workstream Coordination
 
 - **Depends on:** none.
-- **Required by:** none.
+- **Required by:** [land-handoffs](land-handoffs.md) `land-handoffs-t05` builds on this task's `cmd_status`: it adds a land line and a needs-you section above the plans, and land's state on open-PR task lines, without changing the row rule.
 - **Overlaps, with no ordering:**
   - [devbox](devbox.md) `devbox-t10` makes `factory status` say which board holds a claim. A claimed queued task isn't ready, so whichever of the two lands second keeps claimed tasks in plain `factory status`, by extending the row rule in `factory/observe.py`.
   - [land-fix](land-fix.md) `land-fix-t03` and [release-review](release-review.md) `release-review-t05` add end-to-end tests that go through `factory status`. A test that reads merged or waiting lines needs `-v` once this lands.
