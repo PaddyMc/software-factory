@@ -34,7 +34,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | 27. [Land fixes what blocks a merge](docs/architecture.md#fixes). Done: `factory land` replays behind PRs without an agent and starts capped background fix flows for conflicts, failing CI and HOLDs; human review requests and cap handoffs stay with a person | — | — |
 | 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
 | 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
-| 30 | `factory status` shows too much: every task of every plan, 179 lines on this board, 133 of them merged, held or waiting. Planned: [compact-status](docs/plans/compact-status.md) | small | — |
+| 30 | Find active work and search plans in [compact-status](docs/plans/compact-status.md). Shorter terminal output, searchable Plans and collapsed board cards. | small | 10, 17, 18 (shipped) |
 | 31 | Nothing checks a release end to end with real models before it is tagged: CI's end-to-end test is scripted, and the live smoke builds one function by hand and never lands or promotes. Planned: [tag-gate](docs/plans/tag-gate.md) | medium | 23 (shipped) |
 | 32 | Land doesn't say what it needs from you: a PR it leaves to a person gets one terse line in its terminal, `factory status`, the web page and other machines' lands never see it, and each machine counts holds and fixes on its own. Planned: [land-handoffs](docs/plans/land-handoffs.md) | medium | 18, 23, 27 (shipped), 30 |
 
@@ -371,14 +371,17 @@ On this repository's board (2026-11-30), 87 of 3,364 `run` calls were cut: 37 di
 - This repository's config writes out today's `default` and `strict`, and the template offers them to copy, so nothing here runs differently.
 - security-review's `secure` flow is offered in the template instead of being built in.
 
-## 30. `factory status` shows too much
+## 30. Compact status and searchable plans
 
-**Gap.** `factory status` prints a summary line and then every task for each plan. On this repository's board (2026-12-07) that is 179 lines for 28 plans. 66 of them are tasks in the 12 plans that are finished, and 67 more are merged, held or waiting tasks in unfinished plans. The 18 lines that are moving or need you, such as running builds, open PRs, failures and ready tasks, are hard to find among them.
+On 2026-12-14, `factory status` printed 167 tasks across 31 plans. Only 18 were moving or ready for attention. The web board repeats active tasks, and the Plans page mixes 14 finished plans into the list with no way to search.
 
-**Plan.** [docs/plans/compact-status.md](docs/plans/compact-status.md) (planned 2026-12-07, task `compact-status-t01`, ready now):
-- Plain `factory status` keeps every unfinished plan's summary line and lists only running, PR, failed and ready tasks under it.
-- Plans whose tasks are all merged or held share one `done:` line, and a closing line says how many tasks were left out.
-- `factory status -v` prints the full board as today, and `factory status PLAN` still lists every task of that plan. `--json`, `factory top` and the web board are unchanged.
+The [compact-status plan](docs/plans/compact-status.md) builds on the shipped web board, plan pages and claims in three steps.
+
+1. `compact-status-t01` keeps unfinished plan summaries and lists running, claimed, failed, ready and PR tasks. Finished plans share one line. `-v`, a named plan and `--json` keep the full selection.
+2. `compact-status-t02` lets you search Plans by name, title, relative path or task ID. Finished plans fold together until expanded or found. Drafts stay visible.
+3. `compact-status-t03` starts board cards closed with progress and actions in view. One click shows every task.
+
+[Land handoffs](docs/plans/land-handoffs.md) builds on t01 for terminal output and t03 for the web board. It owns changes to Needs you and Landing.
 
 ## 31. Nothing checks a release end to end with real models
 

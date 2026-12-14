@@ -199,6 +199,7 @@
     - "factory/landstate.py"
   depends_on:
     - land-handoffs-t02
+    - compact-status-t03
   non_goals:
     - "New buttons, actions or POST routes. A Merge button and a Start land button are out of scope"
     - "Calling git or gh from the web server, or writing to the board"
@@ -337,7 +338,9 @@ Planned test additions:
 
 Each verification command names its new tests, so a filter that selects nothing fails.
 
-Prerequisite for `land-handoffs-t07`: `compact-status-t01` must be merged or have an open PR. Both tasks change `cmd_status` and its tests, so t07 builds on top of it.
+Prerequisite for `land-handoffs-t05` — `compact-status-t03` must be merged or have an open PR. Both change the board in `factory/web/views.py`. Keep the collapsed plan cards and search link when adding the land sections.
+
+Prerequisite for `land-handoffs-t07` — `compact-status-t01` must be merged or have an open PR. Both tasks change `cmd_status` and its tests, so t07 builds on top of it.
 
 `land-handoffs-t09` is done by hand. It runs two live land instances against GitHub, which needs network access and real money.
 
@@ -351,7 +354,7 @@ Prerequisite for `land-handoffs-t07`: `compact-status-t01` must be merged or hav
    - Records for an old head or a finished task are never shown.
 4. **Reporting breaks landing.** t03, t04 and t06 add code to the pass that merges PRs. **Action:** a failed record write is an event, never a stopped pass. The existing land, land-fix, land-rework and lifecycle tests run in each contract's verification. t04 changes when fixes start, so it is `risk: high`, and a person merges it.
 5. **Comment noise.** **Action:** a PR gets a land comment only once it needs you, and land edits that comment afterwards, so GitHub sends one notification per PR. The label tracks the state without new comments.
-6. **Clashes with compact-status.** `compact-status-t01` rewrites `cmd_status` and its tests. **Action:** t07 depends on it, and builds on its row rule without changing it.
+6. **Clashes with compact-status.** Both plans change the web board and `cmd_status`. **Action** — t05 builds on the closed cards in `compact-status-t03` and t07 keeps the row rule in `compact-status-t01`.
 
 ---
 
@@ -549,7 +552,7 @@ The land comment on #158 has the same why, do and blocks under the heading **fac
 - **Depends on:**
   - [land](land.md) and [land-fix](land-fix.md) (shipped): readiness, the lander, holds, fixes and their caps.
   - [devbox](devbox.md) (shipped): `claims.board_id`, the leased-push pattern of `factory/claims.py`, and the refresh the worker runs.
-  - [compact-status](compact-status.md) `compact-status-t01`: t07 changes the same `cmd_status`, so it builds on it.
+  - [compact-status](compact-status.md) supplies the board layout for `land-handoffs-t05` through `compact-status-t03` and the terminal row rule for `land-handoffs-t07` through `compact-status-t01`.
 - **Required by:** none yet. [tag-gate](tag-gate.md) can read `landstate` to say why a gate run got stuck, but doesn't need it.
 - **Shares files with:** [devbox](devbox.md)'s later tasks and [steer](steer.md) `steer-t01` also change `factory/cli.py`, in other functions. The factory's conflict rework handles a clash.
 
