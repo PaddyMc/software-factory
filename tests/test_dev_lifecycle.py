@@ -361,7 +361,7 @@ def test_a_plan_reaches_the_release_branch_through_dev(
     assert not re.search(r"WARNING|lacks", out.out + out.err), out
 
     # factory status: three modules merged, the human-only one still open
-    assert main(["status"]) == 0
+    assert main(["status", "-v"]) == 0
     out = capsys.readouterr()
     text = out.out + out.err
     for tid in ("demo-t01", "demo-t02", "demo-t03"):

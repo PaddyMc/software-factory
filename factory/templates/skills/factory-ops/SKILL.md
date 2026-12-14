@@ -12,7 +12,7 @@ The user asks short operational questions ("what is the command", "how do I reru
 Statuses change while runs proceed, so never answer from memory. From the repository root:
 
 ```bash
-factory status [PLAN]            # board grouped by plan, task counters, what each task waits for
+factory status [PLAN] [-v]       # compact board; -v/--verbose or a named PLAN gives the full listing
 factory show TASK                # status, branch, base, PR, note (failure reason), every agent report
 factory stats [--since DATE] [--until DATE] [--plan P] [--json]   # board metrics over a window
 factory config                   # this repository's settings: plans, gates, models, board location
@@ -21,6 +21,8 @@ pgrep -af "factory run" | grep -v pgrep   # runs active right now
 ```
 
 These are read-only and safe to run, as are `top --once`, `logs`, `transcript`, `trace`, `stats` and `validate-plan`. `factory sync` only loads contracts into the board.
+
+Plain `factory status` is compact: it lists work in progress, ready tasks and problems, with full plan counters and one group for finished plans. Queued tasks with live or silent claims stay visible with their claim details even when dependencies are unmet. Use `factory status -v` or `--verbose` for every plan and task, or give a plan name/path for its full listing even when finished. `--json` always returns every selected row without text lines in either mode.
 
 ## What you may and may not do
 

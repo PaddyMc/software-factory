@@ -44,13 +44,16 @@ uv sync                         # or cargo fetch, npm ci, …: the sandbox is of
 
 factory validate-plan           # check the contracts
 factory sync                    # load them into the db
-factory status                  # the board: ready / waiting / running / PR open / failed
+factory status                  # compact board: work that needs attention, with full plan counters
+factory status -v               # every plan and task (also --verbose)
 
 factory run <plan>              # every task in a plan, one PR each (a plan's file name or path)
 factory run <task-id>           # one task, in the foreground
 factory top                     # live dashboard, in another terminal
 factory web                     # the board as a page on 127.0.0.1:8765, with a button per command
 ```
+
+Plain `factory status` lists running, ready, PR-bearing and problem tasks, and keeps queued tasks with live or silent claims visible even when their dependencies are unmet. Merged, held and merely waiting rows are counted in a closing hidden line, with wholly finished plans grouped on one `done:` line. Use `-v` or `--verbose` for the full board; `factory status <plan>` always prints the full selected plan, even when finished. `--json` emits every selected row without text lines in either mode.
 
 `factory web` opens a page that says what needs you, where every button runs the `factory` command you'd type ([the web page](docs/reference.md#the-web-page)); `factory stop <task>` stops one running task.
 

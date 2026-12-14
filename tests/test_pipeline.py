@@ -484,7 +484,7 @@ def test_sync_loads_backlog_with_readiness(factory_repo, home, capsys):
     assert main(["sync"]) == 0
     out = capsys.readouterr().out
     assert "synced 2 tasks from the plans: 2 added, 0 updated" in out and "ready to run: demo-t01" in out
-    assert main(["status"]) == 0
+    assert main(["status", "-v"]) == 0
     status = capsys.readouterr().out
     assert "demo-t01" in status and "queued" in status and "ready" in status
     assert "waits for demo-t01 (queued)" in status
