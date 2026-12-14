@@ -599,3 +599,21 @@ def test_an_impossible_case_requires_protected_paths(tmp_path):
     with pytest.raises(cases.CaseError) as error:
         cases.load_case(directory)
     assert "protected" in str(error.value)
+
+
+def test_a_case_repository_keeps_its_symlinks(tmp_path):
+    """A mined repository's symlinks, such as this one's .agents/skills links, stay links."""
+    source = next(case for case in SHIPPED if case.id == "slugify").dir
+    directory = tmp_path / "slugify"
+    shutil.copytree(source, directory)
+    skill = directory / "repo/.claude/skills/demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# Demo skill\n", encoding="utf-8")
+    link = directory / "repo/.agents/skills/demo"
+    link.parent.mkdir(parents=True)
+    link.symlink_to("../../.claude/skills/demo")
+
+    repo = tmp_path / "repo"
+    cases.materialize(cases.load_case(directory), repo)
+    assert (repo / ".agents/skills/demo").readlink() == Path("../../.claude/skills/demo")
+    assert git(repo, "ls-files", "-s", ".agents/skills/demo").startswith("120000 ")
