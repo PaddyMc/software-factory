@@ -7,6 +7,7 @@
 - Grouped wholly finished plans on one `done:` line and counted every omitted row in the closing hidden line.
 - Documented compact status, claims, verbose output, named plans and JSON in the README, reference, spec and both identical factory-ops skill copies.
 - Left the locked acceptance tests, including the two pipeline call sites now using `-v`, unchanged.
+- Synchronized both factory-ops troubleshooting copies with the upstream `factory start --network` wording, clearing the installed/template parity CI failure.
 
 ## Files
 
@@ -17,6 +18,8 @@
 - `docs/spec/07-spec.txt`
 - `.claude/skills/factory-ops/SKILL.md`
 - `factory/templates/skills/factory-ops/SKILL.md`
+- `.claude/skills/factory-ops/references/troubleshooting.md`
+- `factory/templates/skills/factory-ops/references/troubleshooting.md`
 - `docs/sessions/2026-12-14-compact-status-t01.md` (new)
 
 ## Verification
@@ -27,3 +30,5 @@
 - `uv run pytest -q` — 886 passed (exit 0).
 - `git diff --check` — exit 0.
 - Installed and template factory-ops skill copies compared byte-identical.
+- `uv run --locked pytest -q -rs tests/test_templates.py::test_this_repository_uses_the_factory_it_ships` — 1 passed (exit 0).
+- `uv run --locked pytest -q -rs tests` on the reconstructed CI merge with upstream `b8e9281` — 887 passed (exit 0).
