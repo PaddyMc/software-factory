@@ -330,7 +330,7 @@ def test_land_stops_fixing_at_max_fixes(fix_land, home, fake_gh, monkeypatch, ca
     assert main(["land", "--dry-run"]) == 0
     text = "".join(capsys.readouterr())
     dry_run = {line.split()[0]: line for line in text.splitlines() if line.startswith("demo-")}
-    assert "waits for a human: fixed 2 times by factory land" in dry_run["demo-t01"]
+    assert "needs you: Land started 2 fixes for a conflict with main" in dry_run["demo-t01"]
     assert "would fix: failing CI (factory / fmt" in dry_run["demo-t02"]
     assert open_db(home).task("demo-t01")["note"] == note01      # a dry run changes nothing
     assert main(["land", "--no-sandbox"]) == 0                   # pass 1: t02 and t03 get fixes

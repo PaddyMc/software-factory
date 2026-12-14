@@ -319,8 +319,7 @@ def test_after_max_holds_the_pr_waits_for_a_human(land_repo, home, fake_gh, monk
     capsys.readouterr()
     assert main(["land", "--dry-run"]) == 0
     out = capsys.readouterr()
-    assert re.search(r"demo-t01\s+waits for a human: held 3 times by the lander\s+"
-                     +
+    assert re.search(r"demo-t01\s+needs you: The lander held it 3 times \(land.max_holds is 2\)\.\s+" +
                      re.escape(url), out.out + out.err)
 
 
