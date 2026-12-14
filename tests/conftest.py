@@ -349,3 +349,172 @@ def factory_spec_chapters():
             + " (factory-spec-t04; the suite is red until both chapters exist and are non-empty)",
             pytrace=False)
 
+
+# land-handoffs-t02: the fake gh also answers the land-handoff calls. GitHub numbers every issue
+# comment, so its listing carries each comment's id and one comment is edited in place by that
+# id (the `gh api -X PATCH repos/{owner}/{repo}/issues/comments/ID` the land sync makes); labels
+# are a PR's to read, add to and take off, and a label is created in the repository, with
+# GitHub's already_exists answer for a name it already has. Each handler below matches only the
+# calls named here and falls through to the older answers for everything else, and every answer
+# keeps its state in the same state file. The chunks are plain strings spliced in front of two
+# existing handlers (themselves never edited), so no brace of the locked fixture is re-escaped.
+
+_FAKE_GH_LAND_HELPERS = '''\
+def _api_path(args):
+    # the endpoint of an api call, wherever gh puts it (api PATH, api --paginate PATH, api -X VERB PATH)
+    return next((x for x in args[1:] if x.startswith("repos/")), "")
+
+def _api_fields(args):
+    # the -f/--field pairs the call carries, as the api handler below reads them
+    out = {}
+    for i, x in enumerate(args):
+        if x in ("-f", "--field", "-F", "--raw-field") and i + 1 < len(args) and "=" in args[i + 1]:
+            key, value = args[i + 1].split("=", 1)
+            out[key] = value
+    return out
+
+def _api_verb(args, fields):
+    # gh posts when it carries fields and gets otherwise, unless -X says otherwise
+    verb = next((args[i + 1].upper() for i, x in enumerate(args)
+                 if x in ("-X", "--method") and i + 1 < len(args)), None)
+    return verb or ("POST" if fields else "GET")
+
+def _pr_by_number(state, num):
+    return next((p for p in state["prs"].values() if p["url"].endswith("/" + num)), None)
+
+def _label_objects(state, names):
+    # labels as GitHub answers them: one object per label, its color and description included
+    known = {l["name"]: l for l in state.get("labels", [])}
+    return [{"name": n, "color": known.get(n, {}).get("color"),
+             "description": known.get(n, {}).get("description")} for n in names]
+
+if a[:2] == ["pr", "edit"] and ("--add-label" in a or "--remove-label" in a):
+    # gh's own label flags on one PR; a `pr edit` carrying no label flag falls through unchanged
+    pr = next((p for p in s["prs"].values() if p.get("url") == a[2]), None)
+    if pr is not None:
+        names = [l["name"] for l in pr.get("labels", [])]
+        for i, x in enumerate(a):
+            if x == "--add-label" and i + 1 < len(a) and a[i + 1] not in names:
+                names.append(a[i + 1])
+            if x == "--remove-label" and i + 1 < len(a):
+                names = [n for n in names if n != a[i + 1]]
+        pr["labels"] = _label_objects(s, names)
+    save(); sys.exit(0)
+'''
+
+_FAKE_GH_LAND_ANSWERS = '''\
+if a[:2] == ["label", "list"]:
+    # the repository's labels, as gh's --json asks for them
+    labels = s.setdefault("labels", [])
+    if "--json" in a:
+        wanted = a[a.index("--json") + 1].split(",")
+        save(); print(json.dumps([{k: l.get(k) for k in wanted} for l in labels])); sys.exit(0)
+    save(); print("\\n".join(l["name"] for l in labels)); sys.exit(0)
+if a[:2] == ["label", "create"]:
+    # a label made in the repository, or GitHub's already_exists answer for a name it already has
+    name = a[2] if len(a) > 2 else ""
+    if name and not any(l["name"] == name for l in s.get("labels", [])):
+        s.setdefault("labels", []).append({"name": name, "color": "ededed", "description": ""})
+        save(); sys.exit(0)
+    save(); print(f"label {name} already_exists", file=sys.stderr); sys.exit(1)
+if a[:2] == ["issue", "edit"] and ("--add-label" in a or "--remove-label" in a):
+    # gh's own label flags on one issue (a PR is an issue); other calls fall through
+    num = next((x for x in a[2:] if x.isdigit()), None)
+    pr = _pr_by_number(s, num) if num is not None else None
+    if pr is not None:
+        names = [l["name"] for l in pr.get("labels", [])]
+        for i, x in enumerate(a):
+            if x == "--add-label" and i + 1 < len(a) and a[i + 1] not in names:
+                names.append(a[i + 1])
+            if x == "--remove-label" and i + 1 < len(a):
+                names = [n for n in names if n != a[i + 1]]
+        pr["labels"] = _label_objects(s, names)
+    save(); sys.exit(0)
+if a[:1] == ["api"]:
+    path = _api_path(a)
+    parts = path.split("?", 1)[0].strip("/").split("/")
+    fields = _api_fields(a)
+    verb = _api_verb(a, fields)
+    if (len(parts) == 6 and parts[3] == "issues" and parts[5] == "comments"
+            and "body" not in fields and verb == "GET"):
+        # a PR's conversation, each comment with its id: land finds its own land comment by that
+        # id to edit it in place. A comment from a state file written before ids existed (or by
+        # hand) is numbered here, once, so every comment read back carries an id.
+        pr = _pr_by_number(s, parts[4])
+        if pr is None:
+            save(); sys.exit(1)
+        for c in pr.get("issue_comments", []):
+            if "id" not in c:
+                c["id"] = s.get("next_comment_id", 1)
+                s["next_comment_id"] = c["id"] + 1
+        save(); print(json.dumps(pr.get("issue_comments", []))); sys.exit(0)
+    if len(parts) == 6 and parts[3] == "issues" and parts[4] == "comments" and parts[5].isdigit():
+        # GitHub's comment edit: the one comment with that id, on whichever PR holds it
+        found = next(((p, c) for p in s["prs"].values() for c in p.get("issue_comments", [])
+                      if str(c.get("id")) == parts[5]), None)
+        if found is None:
+            save(); print(json.dumps({"message": "Not Found"})); sys.exit(1)
+        pr, comment = found
+        comment.update(fields)
+        save(); print(json.dumps(comment)); sys.exit(0)
+    if len(parts) == 6 and parts[3] == "issues" and parts[5] == "labels" and parts[4].isdigit():
+        # the labels on one PR: read back, added (a name the repository does not have is refused,
+        # as GitHub refuses it) or cleared
+        pr = _pr_by_number(s, parts[4])
+        if pr is None:
+            save(); sys.exit(1)
+        names = [l["name"] for l in pr.get("labels", [])]
+        if verb == "DELETE":
+            named = [v for k, v in fields.items() if k in ("labels[]", "labels", "label", "name")]
+            names = [n for n in names if n not in named] if named else []
+            pr["labels"] = _label_objects(s, names)
+            save(); print(json.dumps(pr["labels"])); sys.exit(0)
+        if verb == "GET":
+            save(); print(json.dumps(_label_objects(s, names))); sys.exit(0)
+        wanted = [v for k, v in fields.items() if k in ("labels[]", "labels", "label", "name")]
+        if any(n not in [l["name"] for l in s.get("labels", [])] for n in wanted):
+            save()
+            print(json.dumps({"message": "Validation Failed",
+                              "errors": [{"resource": "Label", "code": "invalid", "field": "name"}]}))
+            sys.exit(1)
+        for n in wanted:
+            if n not in names:
+                names.append(n)
+        pr["labels"] = _label_objects(s, names)
+        save(); print(json.dumps(pr["labels"])); sys.exit(0)
+    if len(parts) == 7 and parts[3] == "issues" and parts[5] == "labels" and parts[4].isdigit():
+        # one label taken off a PR, by its name in the path (gh percent-encodes the space in it)
+        pr = _pr_by_number(s, parts[4])
+        if pr is None:
+            save(); sys.exit(1)
+        import urllib.parse
+        gone = urllib.parse.unquote(parts[6])
+        pr["labels"] = _label_objects(s, [n for n in (l["name"] for l in pr.get("labels", []))
+                                          if n != gone])
+        save(); print(json.dumps(pr["labels"])); sys.exit(0)
+    if len(parts) == 4 and parts[3] == "labels":
+        # the repository's labels: listed, or created, with GitHub's already_exists answer for a
+        # name the repository already has
+        if verb == "GET":
+            save(); print(json.dumps(s.get("labels", []))); sys.exit(0)
+        name = fields.get("name") or ""
+        if not name:
+            save(); sys.exit(1)
+        if any(l["name"] == name for l in s.get("labels", [])):
+            save()
+            print(json.dumps({"message": "Validation Failed",
+                              "errors": [{"resource": "Label", "code": "already_exists",
+                                           "field": "name"}]}), file=sys.stderr)
+            sys.exit(1)
+        s.setdefault("labels", []).append({"name": name, "color": fields.get("color") or "ededed",
+                                           "description": fields.get("description") or ""})
+        save(); print(json.dumps(s["labels"][-1])); sys.exit(0)
+'''
+
+assert FAKE_GH.count('if a[:2] == ["pr", "edit"]:') == 1     # the two older handlers the new
+assert FAKE_GH.count('if a[:1] == ["api"]:') == 1            # answers are spliced in front of
+FAKE_GH = FAKE_GH.replace('if a[:2] == ["pr", "edit"]:',
+                          _FAKE_GH_LAND_HELPERS + 'if a[:2] == ["pr", "edit"]:', 1)
+FAKE_GH = FAKE_GH.replace('if a[:1] == ["api"]:',
+                          _FAKE_GH_LAND_ANSWERS + 'if a[:1] == ["api"]:', 1)
+
