@@ -18,7 +18,7 @@ from .. import config as C
 from .. import contracts, globs, verification
 from ..verification import PASS, classify
 
-KINDS = ("feature", "bugfix", "multi-file", "refactor", "algorithm")
+KINDS = ("feature", "bugfix", "multi-file", "refactor", "algorithm", "replay")
 REQUIRED_KEYS = {"title", "kind", "requires", "config", "contract", "hidden"}
 OPTIONAL_KEYS = {"pass_to_pass", "protected"}
 KEYS = REQUIRED_KEYS | OPTIONAL_KEYS
@@ -64,6 +64,14 @@ class Case:
     @property
     def solution_dir(self) -> Path:
         return self.dir / "solution"
+
+
+def sandbox_cache(case: Case, default: Path) -> Path:
+    """Replay cases share the invoking board's cache; bubblewrap mounts it read-only."""
+    if case.kind == "replay":
+        from .. import factory_home
+        return factory_home() / "cache"
+    return Path(default)
 
 
 @dataclass(frozen=True)
