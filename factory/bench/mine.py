@@ -254,8 +254,7 @@ def _build_case(root: Path, out: Path, cache: Path, row, head: str, staged: Path
     sandbox, sources = _safe_sandbox(base_cfg, root, cache, (*final_private, *staged_private))
     raw_cfg["sandbox"] = sandbox
     raw_cfg["dependency_sources"] = sources
-    contract = dataclasses.replace(
-        original, id=f"{task_id}-t01", depends_on=(), spec_refs=(f"docs/plans/{task_id}.md",))
+    contract = dataclasses.replace(original, id=f"{task_id}-t01", depends_on=())
     data = {
         "title": original.goal,
         "kind": "replay",
