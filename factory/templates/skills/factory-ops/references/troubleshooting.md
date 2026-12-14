@@ -27,7 +27,7 @@ Read the evidence before rerunning. A rerun costs money and usually fails the sa
 | `The previous attempt produced no changes` | The builder ended without editing, often at its step limit (`⚠ stopped: step limit` in the log) or believing it was done | `factory transcript TASK --role build`. Narrow the task, or raise `max_steps: {build: …}` in `.factory/config.yaml` |
 | `no progress (same failure twice)` | The same gates failed with identical output on two builds in a row | Read the gate table. Common causes are the next three rows |
 | Gate `verification` or `e2e_tests` "inconclusive", or `tests=0` | The command's filter selects zero tests, which never counts as a pass | Fix the test name or filter in the contract |
-| Gates fail on downloads (a package missing from the cache) | The sandbox is offline | Fetch dependencies on the host (`cargo fetch`, `uv sync`, `npm ci`, …); for tasks that must download, run with `--network-for TASK` (plan) or `--network` (task) |
+| Gates fail on downloads (a package missing from the cache) | The sandbox is offline | Fetch dependencies on the host (`cargo fetch`, `uv sync`, `npm ci`, …); for tasks that must download, run with `--network-for TASK` (plan run or `factory start`), or `--network` (a task, or every task of a plan run or `factory start`) |
 | A tool is "not found" inside the sandbox | It lives under `$HOME`, which is hidden | Add its directory to `sandbox.ro_binds` and `sandbox.path` in `.factory/config.yaml` |
 
 ## Task won't start
