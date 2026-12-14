@@ -78,6 +78,19 @@ class LandConfig:
 
 
 @dataclass(frozen=True)
+class DeployConfig:
+    """The one Hetzner devbox described by `deploy:`."""
+    provider: str
+    name: str = "factory-devbox"
+    server_type: str = "cx33"
+    location: str = "fsn1"
+    image: str = "ubuntu-24.04"
+    ssh_key: str = "~/.ssh/id_ed25519.pub"
+    ssh_from: tuple[str, ...] = ("0.0.0.0/0", "::/0")
+    engine: str | None = None
+
+
+@dataclass(frozen=True)
 class Config:
     name: str = "default"
     home: str | None = None                      # $FACTORY_HOME default; else ~/.local/share/factory/<name>
@@ -99,6 +112,7 @@ class Config:
     flows: dict[str, Flow] = field(default_factory=_default_flows)   # name -> flow; default and strict are built in
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     trunk: str | None = None                   # branch factory PRs build on and target; else the checkout's branch
+    deploy: DeployConfig | None = None          # one Hetzner devbox; absent, deploy is not configured
     land: LandConfig | None = None              # landing and promotion settings; absent, neither command runs
 
     def dependency_dirs(self, home: Path | None = None) -> tuple[Path, ...]:
@@ -180,6 +194,32 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
                                                        for k, v in plan_flows.items()):
             raise ConfigError("plan_flows must map plan names to flow names")
         kw["plan_flows"] = dict(plan_flows)
+    if d.get("deploy") is not None:
+        deploy = d["deploy"]
+        if not isinstance(deploy, dict):
+            raise ConfigError("deploy must be a mapping")
+        _known(deploy, set(DeployConfig.__dataclass_fields__), "deploy")
+        if deploy.get("provider") != "hetzner":
+            raise ConfigError("deploy.provider must be hetzner")
+        name = deploy.get("name", "factory-devbox")
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9-]{1,63}", name):
+            raise ConfigError("deploy.name must be 1-63 lowercase letters, digits and hyphens")
+        engine = deploy.get("engine")
+        if engine not in (None, "terraform", "tofu"):
+            raise ConfigError("deploy.engine must be terraform or tofu")
+        ssh_from = _strs(deploy, "ssh_from", "deploy")
+        values = {
+            "provider": "hetzner",
+            "name": name,
+            "server_type": str(deploy.get("server_type") or "cx33"),
+            "location": str(deploy.get("location") or "fsn1"),
+            "image": str(deploy.get("image") or "ubuntu-24.04"),
+            "ssh_key": str(deploy.get("ssh_key") or "~/.ssh/id_ed25519.pub"),
+            "engine": engine,
+        }
+        if ssh_from is not None:
+            values["ssh_from"] = ssh_from
+        kw["deploy"] = DeployConfig(**values)
     if d.get("land") is not None:
         land = d["land"]
         if not isinstance(land, dict):
