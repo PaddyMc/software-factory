@@ -297,7 +297,7 @@ Unsafe checkouts are left untouched. Once per distinct reason the worker logs `n
 
 ### State and signals
 
-`$FACTORY_HOME/worker.json` (by default `~/.factory/worker.json`) contains the worker's pid, start and update times, daily budget, selected plans, current state and human-readable detail. Its state is `waiting`, `working`, `draining` or `budget`. Waiting detail distinguishes unmet dependencies, open PRs, tasks running elsewhere, claims on other boards and failed tasks awaiting their next daily retry. The file is replaced atomically only when its meaningful contents change and is removed on an ordinary exit.
+`$FACTORY_HOME/worker.json` (by default `~/.local/share/factory/<name>/worker.json`) contains the worker's pid, start and update times, daily budget, selected plans, current state and human-readable detail. Its state is `waiting`, `working`, `draining` or `budget`. Waiting detail distinguishes unmet dependencies, open PRs, tasks running elsewhere, claims on other boards and failed tasks awaiting their next daily retry. The file is replaced atomically only when its meaningful contents change and is removed on an ordinary exit.
 
 `factory stop worker` sends SIGTERM (then SIGKILL after `--wait`, if necessary). On SIGTERM the worker terminates its task children, waits for them, exits 1 and removes `worker.json`. Ctrl-C is deliberately different: the worker exits 0 and leaves task runs alive so they can still finish and open their PRs. A crash can leave a stale file, but the next worker or stop command reclaims it.
 
