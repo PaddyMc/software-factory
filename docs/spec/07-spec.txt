@@ -22,6 +22,7 @@ underlying behavior is specified.
 |---|---|---|
 | `factory init` | Create or update the repository's factory configuration, guidance, skills and optional session-log scaffold. | `01-spec.txt`, configuration |
 | `factory config` | Print the effective resolved configuration as YAML. | `01-spec.txt` |
+| `factory deploy [--dry-run \| --destroy [--yes]]` | Plan, provision or destroy the configured Hetzner devbox, printing its SSH address after provisioning. | `docs/plans/deploy.md#provisioning`; `factory/deploy.py:provision` |
 | `factory version` | Print one line containing the package version and, only in the factory's own repository, its git description. | Section 6 below |
 | `factory prompt ROLE` | Print the selected role prompt, including a repository override when one exists. | `03-spec.txt`, agents and prompts |
 | `factory validate-plan [PLAN…]` | Parse the selected plans and report contract, dependency and flow-validation errors without running tasks. | `01-spec.txt`, plans and contracts |

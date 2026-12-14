@@ -14,7 +14,7 @@ import webbrowser
 from pathlib import Path
 
 from . import config as C
-from . import claims, contracts, factory_home, github, land, promote, repo_root, scheduler, version
+from . import claims, contracts, deploy, factory_home, github, land, promote, repo_root, scheduler, version
 from . import gates as G
 from . import prbody
 from . import sandbox as S
@@ -1467,6 +1467,21 @@ def cmd_prompt(a) -> int:
     return 0
 
 
+def cmd_deploy(a) -> int:
+    """Provision, plan or destroy the one Hetzner devbox in this repository's settings."""
+    try:
+        cfg = C.load(repo_root())
+        ipv4 = deploy.provision(cfg, cfg.home_dir(), dry_run=a.dry_run, destroy=a.destroy, yes=a.yes)
+    except (C.ConfigError, deploy.DeployError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    if a.destroy:
+        print(f"{cfg.deploy.name} is gone")
+    elif ipv4 is not None:
+        print(f"{cfg.deploy.name} is up: ssh factory@{ipv4}")
+    return 0
+
+
 def cmd_config(a) -> int:
     """The effective project settings (defaults filled in)."""
     import dataclasses
@@ -1701,6 +1716,13 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("config", help="print the effective project settings")
     s.set_defaults(fn=cmd_config)
+
+    s = sub.add_parser("deploy", help="provision the configured Hetzner devbox")
+    action = s.add_mutually_exclusive_group()
+    action.add_argument("--dry-run", action="store_true", help="show the engine plan without applying it")
+    action.add_argument("--destroy", action="store_true", help="delete the devbox and everything on it")
+    s.add_argument("--yes", action="store_true", help="confirm --destroy")
+    s.set_defaults(fn=cmd_deploy)
 
     s = sub.add_parser("validate-plan", help="validate task contracts (never edits the plan)")
     s.add_argument("plans", nargs="*")
