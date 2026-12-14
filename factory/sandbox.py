@@ -48,6 +48,7 @@ class Bwrap:
     network: bool = False
     extra_rw: list[Path] = field(default_factory=list)
     cfg: SandboxConfig = field(default_factory=SandboxConfig)
+    cache_readonly: bool = False
 
     def _expand(self, value: str) -> str:
         return value.replace("{cache}", str(self.cache_dir)).replace("~", str(_home()), 1 if value.startswith("~") else 0)
@@ -78,7 +79,7 @@ class Bwrap:
         for d in self.cfg.cache_dirs:
             (self.cache_dir / d).mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        a += ["--bind", str(self.cache_dir), str(self.cache_dir)]
+        a += ["--ro-bind" if self.cache_readonly else "--bind", str(self.cache_dir), str(self.cache_dir)]
         admin = _admin_dir(wt)
         if admin is not None:
             common = admin.parent.parent  # <repo>/.git
@@ -118,9 +119,10 @@ def available() -> bool:
 
 
 def make(worktree: Path, cache_dir: Path, *, sandbox: bool = True, network: bool = False,
-         cfg: SandboxConfig | None = None):
+         cfg: SandboxConfig | None = None, cache_readonly: bool = False):
     if not sandbox:
         return Unsandboxed(worktree, network=True)
     if not available():
         raise RuntimeError("bubblewrap (bwrap) is required; install it or pass --no-sandbox")
-    return Bwrap(worktree, cache_dir, network=network, cfg=cfg or SandboxConfig())
+    return Bwrap(worktree, cache_dir, network=network, cfg=cfg or SandboxConfig(),
+                 cache_readonly=cache_readonly)
