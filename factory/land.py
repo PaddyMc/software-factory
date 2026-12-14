@@ -328,6 +328,8 @@ class Fixes:
             blocker = fix_blocker(row, self.cfg)
             if blocker is None:
                 continue
+            if self.db.deps(task)[1]:   # `factory run` refuses until each dependency is merged or has an open PR
+                continue
             if row["land_fixes"] >= self.cfg.land.max_fixes:
                 note = fix_cap_note(row)
                 if row["note"] != note and _comment(self.root, row["pr_url"], note, self.log, task.id):

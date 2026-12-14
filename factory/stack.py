@@ -30,7 +30,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .db import DB
+from .db import ACTIVE, DB
 from .pipeline import branch_name, git, remove_worktree
 
 PR_NUMBER = re.compile(r"/(\d+)/?$")
@@ -148,6 +148,8 @@ def restack(db: DB, root: Path, home: Path, task_id: str, remote: str = "origin"
     if len(deps) == 1:
         dep = db.task(deps[0])
         if dep["candidate_sha"] == row["base_sha"]:
+            return None
+        if dep["status"] in (*ACTIVE, "queued"):   # a run is moving its candidate, which isn't on its PR yet
             return None
         new = rebase(root, home, task_id, old, row["base_sha"], dep["candidate_sha"], remote)
         if new is None:
