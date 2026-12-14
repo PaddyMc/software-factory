@@ -480,9 +480,25 @@ def _replay_plays():
     }
 
 
-def test_mined_cells_read_the_dependency_cache_only(board, home, tmp_path, monkeypatch):
+def test_mining_lets_test_tools_write_a_private_copy_of_the_cache(board, home, tmp_path, capsys):
+    """uv takes a lock in its cache before every run, offline too, so a read-only cache fails it."""
     if not shutil.which("bwrap"):
-        pytest.skip("mined cells prove the read-only cache inside bubblewrap")
+        pytest.skip("mining proves the private cache inside bubblewrap")
+    board.pytest_bin.write_text(PYTEST_STANDIN.replace(
+        '        state = "read-only"\n',
+        '        print("error: Could not acquire lock", file=sys.stderr)\n'
+        '        return 2\n'), encoding="utf-8")
+    out = tmp_path / "mined"
+    assert main(["bench", "mine", str(out), "--task", "alpha-t01"]) == 0
+    printed = capsys.readouterr()
+    assert "broken" not in printed.out + printed.err
+    assert (out / "alpha-t01" / "case.yaml").is_file()
+    assert not (home / "cache" / ".write-probe").exists(), "mining never writes the board's cache"
+
+
+def test_mined_cells_write_only_a_private_copy_of_the_dependency_cache(board, home, tmp_path, monkeypatch):
+    if not shutil.which("bwrap"):
+        pytest.skip("mined cells prove the private cache inside bubblewrap")
     out = tmp_path / "mined"
     assert main(["bench", "mine", str(out), "--task", "alpha-t01"]) == 0
     plays = _replay_plays()
@@ -499,11 +515,12 @@ def test_mined_cells_read_the_dependency_cache_only(board, home, tmp_path, monke
 
     probes = sorted(run.rglob("cache-probe.txt"))
     assert probes, "no cell command ran from the dependency cache"
-    assert all(probe.read_text(encoding="utf-8").strip() == "read-only" for probe in probes)
-    assert not (home / "cache" / ".write-probe").exists(), "the board's cache is read-only in a cell"
+    assert all(probe.read_text(encoding="utf-8").strip() == "writable" for probe in probes)
+    assert not (home / "cache" / ".write-probe").exists(), "a cell never writes the board's cache"
+    assert not list(run.rglob("cache")), "each cell's copy of the cache is removed"
     logs = sorted(run.rglob("hidden.log"))
     assert logs, "no hidden scoring ran in the cell"
     for log in logs:
         text = log.read_text(encoding="utf-8")
-        assert "read-only" in text
-        assert "writable" not in text
+        assert "dependency cache writable" in text
+        assert f"{home / 'cache'}\n" not in text, "hidden scoring ran with the cell's copy"

@@ -71,11 +71,10 @@ def check_case(case: cases.Case, mutant_limit: int = DEFAULT_MUTANTS) -> CheckRe
         base = cases.materialize(case, repo)
         sandbox_on = S.available()
 
-        cache = cases.sandbox_cache(case, scratch / "cache")
+        cache = cases.private_cache(case, scratch / "cache")
 
         def make_sandbox(worktree: Path):
-            return S.make(worktree, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox,
-                          cache_readonly=case.kind == "replay")
+            return S.make(worktree, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox)
 
         with cases._detached_worktree(repo, base, f"factory-bench-check-{case.id}-base-") as worktree:
             box = make_sandbox(worktree)
