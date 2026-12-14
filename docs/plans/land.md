@@ -642,6 +642,7 @@ By hand, after [Turning it on here](#turning-it-on-here):
 - **Required by:**
   - [release-review](release-review.md): its releaser reviews the promotion PR that `factory promote` writes, and its status is one `trunk_state` ignores.
   - [tag-gate](tag-gate.md): its gate runs `factory land` and `factory promote` with real models on a shipped project and merges the promotion, which goes beyond the live smoke (see Notes, "A live run of the lander").
+  - [land-handoffs](land-handoffs.md): shares each readiness verdict on GitHub (git refs under `refs/factory/land/`, one land comment and a `factory: needs you` label per PR) with why it stopped and what a person does next, so every land instance and every board shows the same thing.
 - **Related:**
   - [devbox](devbox.md): its worker starts `changes_requested` tasks, so it picks up the lander's holds. Its checkout updater (devbox-t04) fast-forwards the trunk, which is `trunk:` once land-t01 has merged. Running a land pass on each worker poll is deferred (Notes).
   - [security-review](security-review.md): its `guarded_paths` gate covers the same steering files that land-t02 makes human-only. When it lands, the two lists should become one (Notes).
