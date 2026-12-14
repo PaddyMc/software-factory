@@ -140,7 +140,8 @@ def test_restack_waits_while_its_dependency_is_running(tmp_path, repo, fake_gh):
     db.update("demo-t01", status="verifying", candidate_sha=moved, pr_url="https://github.test/pr/1")
     db.update("demo-t02", status="pr_open", candidate_sha=task, base_sha=dep, pr_url="https://github.test/pr/2",
               base_ref="factory/demo-t01", stacked_on="demo-t01", trunk="main")
-    fake_gh.write_text(json.dumps({"calls": [], "prs": {}}))
+    fake_gh.write_text(json.dumps({"calls": [], "prs": {"factory/demo-t02": {
+        "url": "https://github.test/pr/2", "state": "OPEN", "base": "factory/demo-t01"}}}))
 
     assert stack.restack(db, repo, tmp_path, "demo-t02") is None
     assert db.task("demo-t02")["candidate_sha"] == task and db.task("demo-t02")["base_sha"] == dep
