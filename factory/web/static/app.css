@@ -334,14 +334,29 @@ form.inline { display: inline; }
 .notice-you { border-left-color: var(--you); }
 .notice form { margin-left: auto; }
 
-/* the plans page: one line per plan doc, laid out like a plan card's summary */
-.plan-list > li { display: grid; grid-template-columns: 14rem minmax(9rem, auto) minmax(0, 1fr) auto; column-gap: 1.5rem;
-  align-items: center; padding: 1.1rem 0; border-bottom: 1px solid var(--border); }
+/* the plans page: search and one wrapping line per plan doc */
+.plan-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.75rem 1rem;
+  align-items: end; margin: 0 0 1.25rem; }
+.plan-search > * { min-width: 0; }
+.plan-search-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.plan-list > li { display: grid;
+  grid-template-columns: minmax(8rem, 14rem) minmax(0, auto) minmax(0, 1fr) minmax(0, auto);
+  column-gap: 1.5rem; row-gap: 0.5rem; align-items: center; padding: 0.75rem 0;
+  border-bottom: 1px solid var(--border); }
 a.plan-name { text-decoration: none; }
 a.plan-name:hover { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+.plan-list .plan-name { min-width: 0; overflow-wrap: anywhere; }
+.plan-list > li > .strip { min-width: 0; max-width: 100%; flex-wrap: wrap; }
 .plan-about { min-width: 0; display: grid; gap: 0.15rem; }
 .plan-title { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plan-list .plan-title { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .plan-path { font: 400 0.75rem var(--font-mono); color: var(--text-secondary); }
+.plan-list .plan-path, .plan-list .plan-match { overflow-wrap: anywhere; }
+.plan-list .plan-match { color: var(--text-secondary); font-size: 0.75rem; }
+.plan-list .plan-end { min-width: 0; flex-wrap: wrap; gap: 0.25rem 1.25rem; }
+.plan-list .plan-counts { min-width: 0; white-space: normal; overflow: visible; text-overflow: clip;
+  overflow-wrap: anywhere; }
+.plan-list .num { flex-shrink: 0; }
 .page-acts { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1.75rem; }
 
 /* a plan document: its contents beside the prose */
@@ -399,10 +414,17 @@ a.task-ref:hover { text-decoration: underline; }
 @media (max-width: 60rem) {
   .doc { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
   .toc { position: static; max-height: none; }
-  .plan-list > li { grid-template-columns: minmax(0, 1fr) auto; row-gap: 0.6rem; }
-  .plan-about { grid-column: 1 / -1; grid-row: 2; }
+  .plan-list > li { grid-template-columns: minmax(0, 1fr) minmax(0, auto); row-gap: 0.6rem; }
+  .plan-list > li > .strip { justify-self: end; }
+  .plan-list .plan-about { grid-column: 1 / -1; grid-row: 2; }
+  .plan-list .plan-end { grid-column: 1 / -1; justify-content: flex-start; }
 }
 @media (max-width: 45rem) {
+  .plan-search { grid-template-columns: minmax(0, 1fr); align-items: start; }
+  .plan-list > li { grid-template-columns: minmax(0, 1fr); padding: 0.65rem 0; row-gap: 0.4rem; }
+  .plan-list > li > .strip { grid-column: 1; grid-row: 2; justify-self: start; }
+  .plan-list .plan-about { grid-column: 1; grid-row: 3; }
+  .plan-list .plan-end { grid-column: 1; grid-row: 4; }
   .task-cards .row { grid-template-columns: minmax(0, 1fr); }
   .task-cards .row .status, .task-cards .row .id, .task-cards .row .what, .task-cards .row .end { grid-column: 1; grid-row: auto; }
   .task-cards .row .end { justify-content: flex-start; }

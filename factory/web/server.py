@@ -342,8 +342,9 @@ class App:
             if path == "/plans":
                 db = open_db(self.home, readonly=True)
                 try:
+                    query = self._field(self._query(request_path), "q").strip()
                     page = plans.plans_page(db, docs, self.config, self.home, self.port,
-                                            self.token).encode()
+                                            self.token, query=query).encode()
                 finally:
                     db.close()
                 return self._response(200, "text/html; charset=utf-8", page)
