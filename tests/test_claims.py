@@ -13,11 +13,18 @@ body, and builds from the head as it was. Its push is leased on the claim commit
 commits never include it, and the PR is made ready again.
 """
 
+import datetime as dt
 import json
+import os
 import re
+import signal
+import socket
 import subprocess
+import sys
+import time
+from pathlib import Path
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, SystemMessage
 
 from factory import agents, claims
 from factory.cli import main
@@ -26,6 +33,7 @@ from conftest import git
 from fake_model import ScriptedModel, call, scripts
 from test_pipeline import (FMT, FMT_LOG, SANDBOX, SKIP, _ci_says, _github_says, _push_to_main, _review,
                            _reviews_say, _use_model, factory_repo)
+from test_stop import BLOCKING_RUN
 
 BRANCH = "refs/heads/factory/demo-t01"
 LEASE = "--force-with-lease=refs/heads/factory/demo-t01"      # the lease every claiming push carries
@@ -261,17 +269,20 @@ def test_a_stale_claim_commit_with_no_pr_is_a_leftover(factory_repo, home, fake_
 def test_a_run_that_loses_the_claim_builds_nothing_and_exits_75(factory_repo, home, fake_gh, monkeypatch,
                                                                 capsys):
     # Another board holds the claim: the branch is on origin with an open draft PR carrying its
-    # claim block. The racing run's claim push is refused, so it builds nothing and reports.
+    # claim block, its heartbeat fresh — a live claim, which devbox-t09's take-over leaves alone.
+    # The racing run's claim push is refused, so it builds nothing and reports.
     git(factory_repo, "push", "-q", "origin", "main:refs/heads/factory/demo-t01")
     holder = "https://github.test/pr/7"
+    live = dt.datetime.now(dt.timezone.utc).isoformat()
     _say(fake_gh, prs={"factory/demo-t01": {"url": holder, "state": "OPEN", "base": "main", "isDraft": True,
-                                            "title": "demo-t01: Add the greeting module", "body": _block()}})
+                                            "title": "demo-t01: Add the greeting module",
+                                            "body": _block(since=live)}})
     calls = _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
     assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 75
 
     row = open_db(home).task("demo-t01")
     assert row["status"] == "queued"                          # the task is exactly as it was
-    assert row["note"] == f"claimed by devbox-a since 09:05 UTC: {holder}"
+    assert row["note"] == f"claimed by devbox-a since {live[11:16]} UTC: {holder}"
     assert calls == []                                        # no agent ran
     assert not (home / "worktrees/demo-t01").exists()          # nothing was built
     assert row["note"] in capsys.readouterr().err              # the note is printed to stderr
@@ -468,13 +479,15 @@ def test_a_rework_that_loses_the_claim_changes_nothing(factory_repo, home, fake_
     body_before = _state(fake_gh)["prs"]["factory/demo-t01"]["body"]
 
     # Another board claims the PR first: its own empty claim commit on the same head, and its claim
-    # block above the body in a draft PR.
+    # block above the body in a draft PR — its heartbeat fresh, so the claim is live and
+    # devbox-t09's take-over leaves it alone.
     foreign = git(factory_repo, "commit-tree", f"{old}^{{tree}}", "-p", old, "-m",
                   "factory: claim demo-t01 [skip ci]\n\nFactory-Board: 0123456789ab\nFactory-Host: devbox-b")
     git(factory_repo, "push", "-q", "origin", f"{foreign}:{BRANCH}")
+    live = dt.datetime.now(dt.timezone.utc).isoformat()
     state = json.loads(fake_gh.read_text())
     state["prs"]["factory/demo-t01"].update(
-        isDraft=True, body=_block(host="devbox-b", board="0123456789ab") + "\n" + body_before)
+        isDraft=True, body=_block(host="devbox-b", board="0123456789ab", since=live) + "\n" + body_before)
     fake_gh.write_text(json.dumps(state))
     held = dict(state["prs"]["factory/demo-t01"])
 
@@ -486,7 +499,7 @@ def test_a_rework_that_loses_the_claim_changes_nothing(factory_repo, home, fake_
     assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 75
 
     row = db.task("demo-t01")
-    note = "claimed by devbox-b since 09:05 UTC: https://github.test/pr/1"
+    note = f"claimed by devbox-b since {live[11:16]} UTC: https://github.test/pr/1"
     assert row["status"] == "ci_failed" and row["candidate_sha"] == old
     assert row["pr_url"] == "https://github.test/pr/1" and row["note"] == note
     assert note in capsys.readouterr().err
@@ -703,3 +716,550 @@ def test_a_rework_on_a_repository_without_drafts_runs_as_today(factory_repo, hom
     assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == new
     pr = _state(fake_gh)["prs"]["factory/demo-t01"]
     assert pr["isDraft"] is False and "<!-- factory-claim" not in pr["body"] and "**CI fixed**" in pr["body"]
+
+
+# ------------------------ a claim ends with its run, and can be taken over (devbox-t09)
+
+HOST = socket.gethostname()      # the host every claim this machine makes names
+FAILED_BLOCK = r"<!-- factory-claim-failed (\{.*\}) -->"    # the marker a failed run leaves behind
+
+# One board's `factory run`, as a child process, for the two-board race over one stale claim. It
+# logs every gh call it makes to a file of its own — the two boards share one fake gh, whose state
+# file can lose a record when both write at once — and waits for the barrier so both start together.
+RACING_RUN = '''\\
+import json, os, shutil, subprocess, sys, time
+sys.path.insert(0, {tests!r})
+from factory import agents
+agents.PROVIDER_KEYS["fake"] = "FAKE_API_KEY"
+from fake_model import ScriptedModel, scripts
+agents.build_model = lambda spec: ScriptedModel(plays=scripts(review_verdicts=["APPROVE"]))
+from factory.cli import main
+real_run, real_output = subprocess.run, subprocess.check_output
+mine = []
+def logged(kind):
+    def call(args, *rest, **kw):
+        if isinstance(args, (list, tuple)) and args[:1] == ["gh"]:
+            mine.append([str(x) for x in args[1:]])
+        return kind(args, *rest, **kw)
+    return call
+subprocess.run, subprocess.check_output = logged(real_run), logged(real_output)
+end = time.monotonic() + 120
+while not os.path.exists({barrier!r}) and time.monotonic() < end:
+    time.sleep(0.02)
+code = main(["run", {task!r}, "--skip-gates", {skip!r}]
+            + ([] if shutil.which("bwrap") else ["--no-sandbox"]))
+open({log!r}, "w").write(json.dumps(mine))
+sys.exit(code)
+'''
+
+
+def _failed_block(body):
+    """The keys of the failed-claim marker that replaces a claim block's first line, or None."""
+    m = re.fullmatch(FAILED_BLOCK, body.splitlines()[0] if body else "")
+    try:
+        return json.loads(m.group(1)) if m else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _fields(call):
+    """The -f fields of a recorded gh api call, exactly as the fake gh applies them."""
+    out = {}
+    for i, arg in enumerate(call):
+        if arg == "-f" and i + 1 < len(call) and "=" in call[i + 1]:
+            key, _, value = call[i + 1].partition("=")
+            out[key] = value
+    return out
+
+
+def _patched_claim_blocks(calls):
+    """The claim blocks a run rewrote on its PR through `gh api -X PATCH`, in the order it sent
+    them: a heartbeat's rewrites, a take-over's, and nothing else (a PR body carries no block)."""
+    out = []
+    for c in calls:
+        if c[:3] == ["api", "-X", "PATCH"] and len(c) > 3 and "/pulls/" in c[3]:
+            block = claims.parse(_fields(c).get("body", ""))
+            if block:
+                out.append(block)
+    return out
+
+
+def _heartbeat_call(args):
+    """A gh api -X PATCH that rewrites a claim block's body: what the heartbeat timer sends."""
+    return (isinstance(args, (list, tuple)) and args[:1] == ["gh"] and "api" in args
+            and "PATCH" in args
+            and any(a == "-f" and i + 1 < len(args)
+                    and str(args[i + 1]).startswith("body=<!-- factory-claim ")
+                    for i, a in enumerate(args)))
+
+
+def _trace_pushes(trace):
+    """Every git push a child process made, from the GIT_TRACE file the test gave it."""
+    if not trace.exists():
+        return []
+    return [line.split("trace: built-in: git ", 1)[1].split()
+            for line in trace.read_text().splitlines() if "trace: built-in: git push" in line]
+
+
+def _watch_the_claimed_draft(monkeypatch, repo, fake_gh):
+    """The claim commit and the draft PR, recorded when the run creates its worktree: by then the
+    whole claim is in place (devbox-t07 proves the draft exists before any agent runs)."""
+    from factory import pipeline
+    seen = {}
+    real = pipeline.create_worktree
+
+    def spy(root, home, task_id, base_ref, merge=()):
+        if "claim" not in seen:
+            seen["claim"] = git(repo, "ls-remote", "origin", BRANCH).split()[0]
+            seen["draft"] = _state(fake_gh)["prs"]["factory/demo-t01"]
+        return real(root, home, task_id, base_ref, merge)
+
+    monkeypatch.setattr(pipeline, "create_worktree", spy)
+    return seen
+
+
+def _plant_claim_commit(repo, parent, task_id, board, host):
+    """A claim commit like a run's own: an empty commit on parent, with the claim message."""
+    return git(repo, "commit-tree", f"{parent}^{{tree}}", "-p", parent, "-m",
+               f"factory: claim {task_id} [skip ci]\n\nFactory-Board: {board}\nFactory-Host: {host}")
+
+
+def _spawn_run(repo, tmp_path, name, script=BLOCKING_RUN, **extra):
+    """A `factory run` child on this board: its git pushes traced to a file of its own, its output
+    captured, in its own session so a signal reaches it alone."""
+    out, trace = tmp_path / f"{name}.out", tmp_path / f"{name}.trace"
+    proc = subprocess.Popen([sys.executable, "-c", script], cwd=repo,
+                             env={**os.environ, "GIT_TRACE": str(trace), **extra},
+                             stdin=subprocess.DEVNULL, stdout=out.open("w"), stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    return proc, out, trace
+
+
+def _reap(proc):
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+
+
+def _wait_for_the_claim(home, fake_gh, repo, child, out, task_id="demo-t01", timeout=90.0):
+    """Wait until the child holds the claim — its row running under its pid, the branch's head its
+    claim commit, and its draft open with a claim block — then return the claim and the draft."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        row = open_db(home).task(task_id)
+        if row and row["status"] == "planning" and row["pid"] == child.pid:
+            draft = _state(fake_gh)["prs"].get(f"factory/{task_id}", {})
+            if draft.get("isDraft") and claims.parse(draft.get("body", "")):
+                claim = git(repo, "ls-remote", "origin", f"refs/heads/factory/{task_id}").split()[0]
+                return claim, draft
+        assert child.poll() is None, f"the child died:\n{out.read_text()}"
+        time.sleep(0.05)
+    raise AssertionError(f"the child never claimed its draft:\n{out.read_text()}")
+
+
+def _assert_the_draft_was_closed(home, fake_gh, repo, claim, note, before, trace, task_id="demo-t01"):
+    """What a fresh build's run leaves behind when it ends failed or stopped (devbox.md#ending-a-
+    claim): the draft closed through the REST API with state closed, the claim block's first line
+    replaced by the failed-claim marker, the failure comment posted, and the branch deleted by a
+    push leased on the claim commit."""
+    gh = _state(fake_gh)
+    pr = gh["prs"][f"factory/{task_id}"]
+    assert pr["state"] == "CLOSED"
+    assert any(c[:3] == ["api", "-X", "PATCH"] and len(c) > 3 and f"/pulls/" in c[3]
+               and _fields(c).get("state", "").lower() == "closed" for c in gh["calls"])
+    failed = _failed_block(pr["body"])
+    assert failed is not None and failed.keys() == {"board", "host", "at"}
+    assert failed["board"] == claims.board_id(home)
+    assert failed["host"] == claims.parse(before)["host"] == HOST
+    assert re.fullmatch(ISO, failed["at"])
+    assert pr["body"].splitlines()[1:] == before.splitlines()[1:]   # only the block's first line moved
+    assert any(c["body"] == f"The factory's run on {HOST} failed: {note}"
+               for c in pr.get("issue_comments", []))
+    assert git(repo, "ls-remote", "origin", f"refs/heads/factory/{task_id}") == ""
+    pushes = _trace_pushes(trace)
+    assert any(f":refs/heads/factory/{task_id}" in p for p in pushes
+               if f"--force-with-lease=refs/heads/factory/{task_id}:{claim}" in p)
+
+
+def test_a_failed_fresh_build_closes_its_draft_and_deletes_its_branch(factory_repo, home, fake_gh,
+                                                                      monkeypatch, tmp_path):
+    """devbox-t09: a claimed fresh build that ends failed closes its draft through `gh api -X
+    PATCH` with state closed, replaces the claim block's first line with a `factory-claim-failed`
+    marker naming its board, its host and the time, posts `The factory's run on HOST failed: NOTE`
+    — NOTE the first line of the task's note — and deletes its branch with a push leased on the
+    claim commit (devbox.md#ending-a-claim)."""
+    seen = _watch_the_claimed_draft(monkeypatch, factory_repo, fake_gh)
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [AIMessage("Could not fix the greeting.\nRESULT: BLOCKED")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, "--max-attempts", "1", *SANDBOX]) == 1
+
+    row = open_db(home).task("demo-t01")
+    assert row["status"] == "failed" and row["note"]
+    _assert_the_draft_was_closed(home, fake_gh, factory_repo, seen["claim"], row["note"].splitlines()[0],
+                                 seen["draft"]["body"], tmp_path / "git-trace.log")
+    # The claim push, leased on the branch not existing, is the only push before that deletion.
+    assert [head for _, head in _claimed_pushes(pushes)] == ["", seen["claim"]]
+
+
+def test_a_failed_rework_puts_the_pr_back(factory_repo, home, fake_gh, monkeypatch, tmp_path):
+    """devbox-t09: a claimed rework that ends failed pushes the PR's old head back, leased on the
+    claim commit, puts the body back without the claim block, marks the PR ready for review and
+    posts the same failure comment. The PR stays open, and the task's candidate stays the old head
+    (devbox.md#ending-a-claim)."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    db = open_db(home)
+    old = db.task("demo-t01")["candidate_sha"]
+    body_before = _state(fake_gh)["prs"]["factory/demo-t01"]["body"]
+    _ci_says(fake_gh, "factory/demo-t01", old, FMT, logs={"22": FMT_LOG})
+    assert main(["status", "--refresh"]) == 0
+    assert db.task("demo-t01")["status"] == "ci_failed"
+
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [AIMessage("Could not fix the greeting.\nRESULT: BLOCKED")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, "--max-attempts", "1", *SANDBOX]) == 1
+
+    row = db.task("demo-t01")
+    assert row["status"] == "failed" and row["candidate_sha"] == old
+    assert row["pr_url"] == "https://github.test/pr/1" and row["note"]
+    note = row["note"].splitlines()[0]
+    # The old head is back: the claim was leased on it, and the restore was leased on the claim.
+    claim = _claim_sha(pushes)
+    assert [head for _, head in _claimed_pushes(pushes)] == [old, claim]
+    assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == old
+    assert git(factory_repo, "rev-parse", f"{claim}^") == old
+    # The PR is ready again, still open, with the body it had before the claim block — and the
+    # comment a failed fresh build's draft gets.
+    pr = _state(fake_gh)["prs"]["factory/demo-t01"]
+    assert pr["state"] == "OPEN" and pr["isDraft"] is False and pr["body"] == body_before
+    assert any(c[:2] == ["api", "graphql"] and "markPullRequestReadyForReview" in " ".join(c)
+               for c in _state(fake_gh)["calls"])
+    assert any(c["body"] == f"The factory's run on {HOST} failed: {note}"
+               for c in pr.get("issue_comments", []))
+
+
+def test_a_stopped_run_ends_its_claim(factory_repo, home, fake_gh, monkeypatch, tmp_path):
+    """devbox-t09: a run stopped by `factory stop TASK` — or interrupted with Ctrl-C — ends its
+    claim exactly as a failed one does: the draft closed with the failed marker, the failure
+    comment, and the branch deleted by a push leased on the claim commit (devbox.md#ending-a-claim)."""
+    child, out, trace = _spawn_run(factory_repo, tmp_path, "stopped-a")
+    try:
+        claim, draft = _wait_for_the_claim(home, fake_gh, factory_repo, child, out)
+        assert main(["stop", "demo-t01"]) == 0
+        assert child.wait(timeout=20) == 1, out.read_text()      # it ends its claim, then exits
+        row = open_db(home).task("demo-t01")
+        assert row["status"] == "failed" and row["note"]
+        note = row["note"].splitlines()[0]
+        assert re.fullmatch(r"stopped by factory stop at \d\d:\d\d UTC; run it again to start over", note)
+        _assert_the_draft_was_closed(home, fake_gh, factory_repo, claim, note, draft["body"], trace)
+
+        # The same ending for a run interrupted with Ctrl-C: the task starts over from where the
+        # stop left it, and a SIGINT stands in for the terminal's.
+        open_db(home).update("demo-t01", status="queued", pr_url=None, candidate_sha=None, note=None)
+        child_b, out_b, trace_b = _spawn_run(factory_repo, tmp_path, "stopped-b")
+        try:
+            claim_b, draft_b = _wait_for_the_claim(home, fake_gh, factory_repo, child_b, out_b)
+            os.kill(child_b.pid, signal.SIGINT)
+            child_b.wait(timeout=20)          # the run — and its heartbeat timer — end with it
+            row = open_db(home).task("demo-t01")
+            assert row["status"] == "failed" and row["note"]
+            _assert_the_draft_was_closed(home, fake_gh, factory_repo, claim_b, row["note"].splitlines()[0],
+                                         draft_b["body"], trace_b)
+        finally:
+            _reap(child_b)
+    finally:
+        _reap(child)
+
+
+def test_the_heartbeat_is_rewritten_every_five_minutes(factory_repo, home, fake_gh, monkeypatch,
+                                                        capsys):
+    """devbox-t09: while a run holds its claim, a background timer rewrites the claim block's
+    heartbeat with the current UTC time at least every claims.HEARTBEAT seconds, through `gh api
+    -X PATCH`. A heartbeat that can't reach GitHub is logged and tried again at the next tick, and
+    never stops the run; when the run ends the timer stops, and no gh call is made for the claim
+    again (devbox.md#heartbeat-and-take-over)."""
+    assert claims.HEARTBEAT == 300 and claims.TTL == 1800    # five minutes between beats, half an hour of life
+    monkeypatch.setattr(claims, "HEARTBEAT", 0.25)           # a tick every quarter second, not five minutes
+
+    real_run, real_output = subprocess.run, subprocess.check_output
+    refused = []
+
+    def refusing_run(args, *rest, **kw):
+        if _heartbeat_call(args) and not refused:            # GitHub is down for the first beat
+            refused.append(list(args))
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="gh: upstream is gone (HTTP 502)")
+        return real_run(args, *rest, **kw)
+
+    def refusing_output(args, *rest, **kw):
+        if _heartbeat_call(args) and not refused:
+            refused.append(list(args))
+            raise subprocess.CalledProcessError(1, args, stderr="gh: upstream is gone (HTTP 502)")
+        return real_output(args, *rest, **kw)
+
+    monkeypatch.setattr(subprocess, "run", refusing_run)
+    monkeypatch.setattr(subprocess, "check_output", refusing_output)
+
+    class Slow(ScriptedModel):      # the run holds its claim long enough for several ticks
+        def _generate(self, messages, **kw):
+            time.sleep(0.15)
+            return super()._generate(messages, **kw)
+
+    monkeypatch.setattr(agents, "build_model",
+                        lambda spec: Slow(plays=scripts(review_verdicts=["APPROVE"])))
+    started = dt.datetime.now(dt.timezone.utc)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    finished = dt.datetime.now(dt.timezone.utc)
+
+    # The beat that couldn't reach GitHub didn't stop the run …
+    row = open_db(home).task("demo-t01")
+    assert row["status"] == "pr_open" and row["pr_url"] == "https://github.test/pr/1"
+    assert len(refused) == 1
+    # … and the next tick tried again: the rewrites went through gh api -X PATCH to the draft,
+    # each with the current UTC time in the heartbeat and the rest of the block untouched.
+    beats = _patched_claim_blocks(_state(fake_gh)["calls"])
+    assert len(beats) >= 2
+    for block in beats:
+        when = dt.datetime.fromisoformat(block["heartbeat"].replace("Z", "+00:00"))
+        assert started - dt.timedelta(minutes=5) <= when <= finished + dt.timedelta(minutes=5)
+        assert block["board"] == claims.board_id(home) and block["kind"] == "build"
+    assert len({b["heartbeat"] for b in beats}) >= 2         # the heartbeat really is rewritten
+    assert len({b["since"] for b in beats}) == 1             # only the heartbeat, not the rest
+    # The failed beat was logged …
+    captured = capsys.readouterr()
+    log = (home / "logs/demo-t01.log").read_text() + captured.out + captured.err
+    assert "heartbeat" in log.lower()
+    # … and the timer stopped with the run: no gh call is made for the claim once it has ended.
+    time.sleep(0.5)
+    still = len(_state(fake_gh)["calls"])
+    time.sleep(0.4)
+    assert len(_state(fake_gh)["calls"]) == still
+
+
+def test_a_stale_claim_is_taken_over_by_one_run(factory_repo, home, fake_gh, monkeypatch, tmp_path):
+    """devbox-t09: a claim whose heartbeat is older than claims.TTL is stale, so a run takes it
+    over: its own claim commit pushed leased on the stale one, the draft's base moved to the run's
+    base, the block rewritten with its own board and times, and `Took over the claim from HOST,
+    silent since HH:MM UTC.` posted. Of two boards racing to take one stale claim over, exactly one
+    push lands — the other run exits 75 as devbox-t07 says — and exactly one PR results
+    (devbox.md#heartbeat-and-take-over)."""
+    assert claims.TTL == 1800
+    # The stale claim: a claim commit from a board that went silent at 09:05 three days ago — long
+    # past the 1800-second TTL — its draft left targeting the trunk that run built on.
+    base = git(factory_repo, "rev-parse", "origin/main")
+    git(factory_repo, "push", "-q", "origin", "main:refs/heads/dev")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-08T09:05:00 +0000")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-12-08T09:05:00 +0000")
+    stale = _plant_claim_commit(factory_repo, base, "demo-t01", "3f9c1a7e02bd", "devbox-a")
+    monkeypatch.delenv("GIT_COMMITTER_DATE", raising=False)
+    monkeypatch.delenv("GIT_AUTHOR_DATE", raising=False)
+    git(factory_repo, "push", "-q", "origin", f"{stale}:{BRANCH}")
+    _say(fake_gh, prs={"factory/demo-t01": {
+        "url": "https://github.test/pr/1", "state": "OPEN", "base": "dev", "isDraft": True,
+        "title": "demo-t01: Add the greeting module", "body": _block()}})
+
+    # Two boards race for it: the same run on two FACTORY_HOMEs, started together by a barrier.
+    board_b = tmp_path / "board-b"
+    board_b.mkdir()
+    homes, ids = {"a": home, "b": board_b}, {"a": claims.board_id(home), "b": claims.board_id(board_b)}
+    barrier = tmp_path / "go"
+    children = {}
+    for name in ("a", "b"):
+        script = RACING_RUN.format(tests=str(Path(__file__).resolve().parent), barrier=str(barrier),
+                                   log=str(tmp_path / f"{name}.gh.json"), task="demo-t01", skip=SKIP)
+        children[name] = subprocess.Popen(
+            [sys.executable, "-c", script], cwd=factory_repo,
+            env={**os.environ, "FACTORY_HOME": str(homes[name]), "GIT_TRACE": str(tmp_path / f"{name}.trace")},
+            stdin=subprocess.DEVNULL, stdout=(tmp_path / f"{name}.out").open("w"),
+            stderr=subprocess.STDOUT, start_new_session=True)
+    barrier.write_text("go")
+    codes = {}
+    for name, child in children.items():
+        try:
+            codes[name] = child.wait(timeout=300)
+        except subprocess.TimeoutExpired:
+            _reap(child)
+            raise AssertionError(f"board {name} never finished:\n{(tmp_path / f'{name}.out').read_text()}")
+    assert sorted(codes.values()) == [0, 75], {n: (tmp_path / f"{n}.out").read_text() for n in codes}
+    winner = next(n for n, code in codes.items() if code == 0)
+    loser = next(n for n, code in codes.items() if code == 75)
+    won = json.loads((tmp_path / f"{winner}.gh.json").read_text())
+    lost = json.loads((tmp_path / f"{loser}.gh.json").read_text())
+
+    # Exactly one PR results: neither board opened one — the stale draft is the task's PR.
+    assert not any(c[:2] == ["pr", "create"] for c in won + lost)
+    gh = _state(fake_gh)
+    assert list(gh["prs"]) == ["factory/demo-t01"]
+    pr = gh["prs"]["factory/demo-t01"]
+    assert pr["state"] == "OPEN" and pr["isDraft"] is False       # the base its log shows moving, below
+    assert "## What changed" in pr["body"] and "<!-- factory-claim" not in pr["body"]
+
+    # The winner took the claim over: the block rewritten with its own board and times, the draft's
+    # base moved to its base, and the take-over comment posted.
+    takeover = _patched_claim_blocks(won)
+    assert takeover and {b["board"] for b in takeover} == {ids[winner]}
+    assert takeover[0]["host"] == HOST and re.fullmatch(ISO, takeover[0]["heartbeat"])
+    taken = dt.datetime.fromisoformat(takeover[0]["heartbeat"].replace("Z", "+00:00"))
+    assert dt.datetime.now(dt.timezone.utc) - taken < dt.timedelta(minutes=10)
+    assert any("base=main" in c for c in won if c[:3] == ["api", "-X", "PATCH"])
+    assert any("Took over the claim from devbox-a, silent since 09:05 UTC." in " ".join(c) for c in won)
+    # Its claim commit sits on the run's base — not on the stale claim — leased on the stale claim
+    # commit, and its candidate on that claim, leased on it.
+    claimed = _claimed_pushes(lambda: _trace_pushes(tmp_path / f"{winner}.trace"))
+    assert len(claimed) == 2
+    new_claim, candidate = claimed[0][0], claimed[1][0]
+    assert [head for _, head in claimed] == [stale, new_claim]
+    assert git(factory_repo, "rev-parse", f"{new_claim}^") == base
+    assert git(factory_repo, "rev-parse", f"{candidate}^") == base
+    assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == candidate
+
+    # The loser built nothing: its board is untouched, it notes the claim it found, and no
+    # worktree was ever made.
+    row = open_db(homes[loser]).task("demo-t01")
+    assert row["status"] == "queued" and row["note"]
+    assert row["note"].startswith("claimed by ") and row["note"].endswith("https://github.test/pr/1")
+    assert not (homes[loser] / "worktrees/demo-t01").exists()
+    row = open_db(homes[winner]).task("demo-t01")
+    assert row["status"] == "pr_open" and row["pr_url"] == "https://github.test/pr/1"
+    assert row["candidate_sha"] == candidate
+
+
+def test_this_boards_claim_from_a_dead_run_is_taken_over_at_once(factory_repo, home, fake_gh,
+                                                                  monkeypatch, tmp_path):
+    """devbox-t09: a claim of this board whose run's process is gone is stale at once — no
+    1800-second wait — so the rework that finds it takes it over: its own claim commit on the
+    stale claim's parent, pushed leased on the stale claim commit, the block rewritten with its own
+    times, the draft's base moved to the run's base, and the take-over comment posted
+    (devbox.md#heartbeat-and-take-over)."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    db = open_db(home)
+    old = db.task("demo-t01")["candidate_sha"]
+    body_before = _state(fake_gh)["prs"]["factory/demo-t01"]["body"]
+    _ci_says(fake_gh, "factory/demo-t01", old, FMT, logs={"22": FMT_LOG})
+    assert main(["status", "--refresh"]) == 0
+    assert db.task("demo-t01")["status"] == "ci_failed"
+
+    # This board's run died mid-rework: a heartbeat a minute old — well inside the TTL, so only the
+    # dead process makes the claim stale — its claim commit on the PR's head, its block above the
+    # body, the draft left targeting an old trunk. The box has been renamed since the run died.
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    db.claim("demo-t01", dead.pid)
+    board = claims.board_id(home)
+    silent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=60)).isoformat()
+    stale = _plant_claim_commit(factory_repo, old, "demo-t01", board, "devbox-a")
+    git(factory_repo, "push", "-q", "origin", f"{stale}:{BRANCH}")
+    git(factory_repo, "push", "-q", "origin", "main:refs/heads/dev")
+    state = _state(fake_gh)
+    state["prs"]["factory/demo-t01"].update(
+        isDraft=True, base="dev",
+        body=_block(host="devbox-a", board=board, since=silent) + "\n\n" + body_before)
+    fake_gh.write_text(json.dumps(state))
+
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("write_file", path="src/greet.txt", content="hello, world\n"),
+                        AIMessage("Fixed the greeting CI expects.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    # The take-over: its claim commit on the stale claim's parent, pushed leased on the stale claim.
+    claimed = _claimed_pushes(pushes)
+    takeover = claimed[0][0]
+    assert [head for _, head in claimed] == [stale, takeover]
+    assert git(factory_repo, "rev-parse", f"{takeover}^") == old
+    # The run said so on the PR, naming the host the dead run had claimed it on.
+    pr = _state(fake_gh)["prs"]["factory/demo-t01"]
+    comment = f"Took over the claim from devbox-a, silent since {silent[11:16]} UTC."
+    assert any(c["body"] == comment for c in pr.get("issue_comments", []))
+    # The block was rewritten with this board's own times, and the draft's base moved to its base.
+    rewritten = _patched_claim_blocks(_state(fake_gh)["calls"])
+    assert rewritten and rewritten[0]["board"] == board and rewritten[0]["host"] == HOST
+    assert rewritten[0]["kind"] == "ci" and re.fullmatch(ISO, rewritten[0]["since"])
+    since = dt.datetime.fromisoformat(rewritten[0]["since"].replace("Z", "+00:00"))
+    assert dt.datetime.now(dt.timezone.utc) - since < dt.timedelta(minutes=10)
+    assert any("base=main" in c for c in _state(fake_gh)["calls"] if c[:3] == ["api", "-X", "PATCH"])
+    # And the rework finished: the PR ready with its new body and its new candidate on the branch.
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["candidate_sha"]
+    assert pr["isDraft"] is False and pr["base"] == "main" and "**CI fixed**" in pr["body"]
+    assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == row["candidate_sha"]
+
+
+def test_a_run_whose_claim_was_taken_over_pushes_nothing(factory_repo, home, fake_gh, monkeypatch,
+                                                         tmp_path):
+    """devbox-t09: a run that finds, just before its push, that its claim was taken over pushes
+    nothing and fails with `the claim was taken over by HOST; nothing pushed` — whether the block on
+    the PR now names another board, or the leased push of its candidate is refused because the
+    claim commit moved. It leaves the PR exactly as it is (devbox.md#heartbeat-and-take-over)."""
+    seen = _watch_the_claimed_draft(monkeypatch, factory_repo, fake_gh)
+    pushes = _traced_pushes(monkeypatch, tmp_path)
+    plays = scripts(review_verdicts=["APPROVE"])
+
+    class Flipped(ScriptedModel):
+        """Another board's take-over, seen once the run's agents are underway: the block on the
+        draft names another board now."""
+        def _generate(self, messages, **kw):
+            if "flipped" not in seen:
+                seen["flipped"] = _block(host="devbox-b", board="0123456789ab")
+                state = _state(fake_gh)
+                state["prs"]["factory/demo-t01"]["body"] = seen["flipped"]
+                fake_gh.write_text(json.dumps(state))
+            return super()._generate(messages, **kw)
+
+    monkeypatch.setattr(agents, "build_model", lambda spec: Flipped(plays=plays))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 1
+
+    message = "the claim was taken over by devbox-b; nothing pushed"
+    row = open_db(home).task("demo-t01")
+    assert row["status"] == "failed" and message in row["note"]
+    # Nothing was pushed over the other board's claim: the claim push is the only one there was,
+    # and the branch still holds the claim it made.
+    assert _claimed_pushes(pushes) == [(seen["claim"], "")]
+    assert git(factory_repo, "ls-remote", "origin", BRANCH).split()[0] == seen["claim"]
+    # The PR is exactly as the other board left it: their block, a draft, no comment of ours, and
+    # no gh call patched it.
+    gh = _state(fake_gh)
+    pr = gh["prs"]["factory/demo-t01"]
+    assert pr["state"] == "OPEN" and pr["isDraft"] is True and pr["base"] == "main"
+    assert pr["body"] == seen["flipped"] and pr.get("issue_comments", []) == []
+    assert not any(c[:3] == ["api", "-X", "PATCH"] and len(c) > 3 and "/pulls/1" in c[3]
+                   for c in gh["calls"])
+
+    # The same discovery when the claim commit moved under the run instead: the block still names
+    # this board, but another board's claim commit is the branch's head now, so the leased push of
+    # the candidate is refused.
+    plays = scripts(review_verdicts=["APPROVE"])
+    moved = {}
+
+    class Moved(ScriptedModel):
+        def _generate(self, messages, **kw):
+            system = next(m.content for m in messages if isinstance(m, SystemMessage))
+            if "You are the VERIFIER" in system and "foreign" not in moved:
+                head = git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t02").split()[0]
+                moved["foreign"] = _plant_claim_commit(
+                    factory_repo, git(factory_repo, "rev-parse", "origin/main"),
+                    "demo-t02", "0123456789ab", "devbox-b")
+                git(factory_repo, "push", "-q", f"--force-with-lease=refs/heads/factory/demo-t02:{head}",
+                    "origin", f"{moved['foreign']}:refs/heads/factory/demo-t02")
+            return super()._generate(messages, **kw)
+
+    monkeypatch.setattr(agents, "build_model", lambda spec: Moved(plays=plays))
+    assert main(["run", "demo-t02", "--skip-gates", SKIP, "--force", *SANDBOX]) == 1
+    row = open_db(home).task("demo-t02")
+    assert row["status"] == "failed"
+    assert re.search(r"the claim was taken over by .+; nothing pushed", row["note"])
+    # Nothing was pushed over the moved claim, and the PR is as it was: this board's block, a
+    # draft, no comment, and no patch.
+    assert git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t02").split()[0] \
+        == moved["foreign"]
+    pr = _state(fake_gh)["prs"]["factory/demo-t02"]
+    block = claims.parse(pr["body"])
+    assert block and block["board"] == claims.board_id(home)
+    assert pr["state"] == "OPEN" and pr["isDraft"] is True and pr.get("issue_comments", []) == []
+    assert not any(c[:3] == ["api", "-X", "PATCH"] and len(c) > 3 and "/pulls/2" in c[3]
+                   for c in _state(fake_gh)["calls"])
