@@ -135,8 +135,12 @@ def unit_tests(pytest_bin):
     return ["pytest -q 'tests/test_*.py'"]
 
 
+DEMO_CONFIG_COMMENT = "# The demo's settings: a mined case keeps this file verbatim.\n"
+
+
 def _demo_config(pytest_bin):
-    return ("name: demo\n"
+    return (DEMO_CONFIG_COMMENT
+            + "name: demo\n"
             "session_log: docs/sessions\n"
             "test_paths:\n"
             "  - tests/**\n"
@@ -357,6 +361,17 @@ def test_a_merged_task_becomes_a_case_without_history(board, home, capsys):
     assert main(["bench", "run", "--cases", str(out), "--dry-run"]) == 0
     assert main(["bench", "cases", "--cases", str(out)]) == 0
     assert "alpha-t01" in capsys.readouterr().out
+
+
+def test_a_mined_case_keeps_the_repository_config_as_written(board, tmp_path):
+    """Tests may read the repository's own config, comments included: a case must not rewrite it."""
+    out = tmp_path / "mined"
+    assert main(["bench", "mine", str(out), "--task", "alpha-t01"]) == 0
+    repo = tmp_path / "materialized"
+    cases.materialize(cases.load_case(out / "alpha-t01"), repo)
+    written = (board.repo / ".factory/config.yaml").read_text(encoding="utf-8")
+    assert written.startswith(DEMO_CONFIG_COMMENT)
+    assert (repo / ".factory/config.yaml").read_text(encoding="utf-8") == written
 
 
 def test_hidden_and_solution_split_the_merged_diff(board, tmp_path):

@@ -246,9 +246,12 @@ def materialize(case: Case, dest: Path) -> str:
     # Copy links as links: following them would commit a file or directory in their place.
     shutil.copytree(case.repo_dir, dest, symlinks=True)
     config_path = dest / C.CONFIG_PATH
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(yaml.safe_dump(case.config, sort_keys=True, default_flow_style=False),
-                           encoding="utf-8")
+    # A mined repository keeps its own config as written: its tests may read it, comments and
+    # all. The bench hands every command the case's config, so nothing reads the file for it.
+    if not (case.kind == "replay" and config_path.is_file()):
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(yaml.safe_dump(case.config, sort_keys=True, default_flow_style=False),
+                               encoding="utf-8")
     plan_path = dest / case.contract.plan
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     contract_yaml = yaml.safe_dump([case.contract.mapping()], sort_keys=False, default_flow_style=False)
