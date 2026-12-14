@@ -281,7 +281,7 @@ The run ends when nothing more can start, and prints each task's outcome and the
 
 A selected task can start when it is `queued`, `conflict`, `ci_failed` or `changes_requested`, when every dependency is merged or has an open PR, and when it is not held, already running here or elsewhere, or covered by another board's live claim. A `failed` task is also eligible for its daily retry, described below. The worker starts ready tasks in plan order, up to `--parallel` child processes at once. Each child is the same `factory run TASK --quiet` pipeline as a foreground run: it makes one worktree and one PR, including conflict resolution and CI or review rework.
 
-Each task uses its plan's flow from `plan_flows`, falling back to `flow`; the worker's `--flow` overrides both. `--base`, `--model`, `--max-cost`, `--max-attempts`, `--skip-gates` and `--no-sandbox` pass through to every child, `--network-for` enables network only for its named tasks, and the reference lists every flag and default. `--until-idle` exits 0 once nothing is running, draining or able to start; without it the worker waits for later contract edits, merges, reviews, retries and claims.
+Each task uses its plan's flow from `plan_flows`, falling back to `flow`; the worker's `--flow` overrides both. `--base`, `--model`, `--max-cost`, `--max-attempts`, `--skip-gates`, `--network` and `--no-sandbox` pass through to every child, `--network-for` enables network only for its named tasks, and the reference lists every flag and default. `--until-idle` exits 0 once nothing is running, draining or able to start; without it the worker waits for later contract edits, merges, reviews, retries and claims.
 
 ### Budget and daily retries
 
@@ -840,7 +840,7 @@ Agent `run` calls and gate commands execute under bubblewrap (`sandbox.py`):
 - `$HOME`, `/tmp` and `/run` are empty, so ssh keys, gh and cloud tokens, and the docker socket are invisible. Only the configured `sandbox` binds reappear.
 - The environment is cleared, then set from `sandbox.env`.
 - Writable: the task worktree, `$FACTORY_HOME/cache` and the `rw_binds`.
-- **No network** unless `--network` is passed (or `--network-for` in the scheduler), so dependencies must already be cached.
+- **No network** unless `--network` is passed (or `--network-for` in a plan run or the worker), so dependencies must already be cached.
 
 `--no-sandbox` exists for machines without bubblewrap and is unsafe.
 
