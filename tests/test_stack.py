@@ -1,6 +1,7 @@
 """Stacked PRs: building on several open PRs, and keeping a PR's base right as they merge."""
 
 import json
+import subprocess
 
 import pytest
 
@@ -104,6 +105,33 @@ def test_restack_clears_a_leftover_directory_git_no_longer_knows(tmp_path, repo,
     (stale / "NEXT.md").write_text("left over\n")
     assert stack.restack(db, repo, tmp_path, "demo-t02") == "demo-t02: rebased onto main, PR retargeted"
     assert not stale.exists() and str(stale) not in git(repo, "worktree", "list")
+
+
+def test_restack_records_its_push_when_marking_the_candidate_fails(tmp_path, repo, fake_gh, monkeypatch):
+    db, dep, task = _stacked_on_merged_dependency(tmp_path, repo, fake_gh, "dep\n")
+    git(repo, "push", "-q", "origin", f"{task}:refs/heads/factory/demo-t02")
+    run = stack.subprocess.run
+
+    def fail_body_view(command, *args, **kwargs):
+        if command[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="gh is unavailable")
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(stack.subprocess, "run", fail_body_view)
+    assert stack.restack(db, repo, tmp_path, "demo-t02") == "demo-t02: rebased onto main, PR retargeted"
+
+    row = db.task("demo-t02")
+    pushed = git(repo, "ls-remote", "origin", "refs/heads/factory/demo-t02").split()[0]
+    assert pushed != task and row["candidate_sha"] == pushed
+    assert row["base_ref"] == "main" and row["base_sha"] == git(repo, "rev-parse", "origin/main")
+    assert row["stacked_on"] is None
+    assert stack.restack(db, repo, tmp_path, "demo-t02") is None
+
+
+def test_mark_candidate_ignores_malformed_gh_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(stack.subprocess, "run",
+                        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout="not json"))
+    assert stack.mark_candidate(tmp_path, "https://github.test/pr/2", "demo-t02", "0" * 40) is False
 
 
 def test_replay_refuses_a_head_not_built_on_its_recorded_base(tmp_path, repo, fake_gh):

@@ -57,9 +57,14 @@ def retarget(root: Path, pr_url: str, base: str) -> bool:
 def mark_candidate(root: Path, pr_url: str, task_id: str, sha: str) -> bool:
     """Name a restacked head in the PR body so another board can recognise the factory's push."""
     view = subprocess.run(["gh", "pr", "view", pr_url, "--json", "body"], cwd=root,
-                          check=True, capture_output=True, text=True)
-    body = prbody.with_candidate(json.loads(view.stdout).get("body"), sha, f"factory show {task_id}")
-    return edit_pr(root, pr_url, body=body)
+                          capture_output=True, text=True)
+    if view.returncode != 0:
+        return False
+    try:
+        body = json.loads(view.stdout).get("body")
+    except (json.JSONDecodeError, AttributeError):
+        return False
+    return edit_pr(root, pr_url, body=prbody.with_candidate(body, sha, f"factory show {task_id}"))
 
 
 def landing(prs: list[dict], pr: dict, _hops: int = 0) -> str:
@@ -164,8 +169,8 @@ def restack(db: DB, root: Path, home: Path, task_id: str, remote: str = "origin"
                                          f"commits conflict with it, so the diff also shows their changes until "
                                          f"the factory resolves the conflicts.")
             return f"{task_id}: retargeted to {trunk}; conflicts (`factory run {task_id}` resolves them)"
-        mark_candidate(root, row["pr_url"], task_id, new)
         db.update(task_id, base_ref=trunk, base_sha=onto, candidate_sha=new, stacked_on=None, **rerun)
+        mark_candidate(root, row["pr_url"], task_id, new)
         comment(root, row["pr_url"], f"{', '.join(deps)} merged: rebased onto `{trunk}` ({onto[:12]}) and "
                                      f"retargeted. Candidate {old[:12]} → {new[:12]}; the gates ran on {old[:12]}.")
         return f"{task_id}: rebased onto {trunk}, PR retargeted"
@@ -184,8 +189,8 @@ def restack(db: DB, root: Path, home: Path, task_id: str, remote: str = "origin"
             db.update(task_id, status="conflict",
                       note=f"{deps[0]} moved and this PR's commits conflict with it: `factory run {task_id}` resolves it")
             return f"{task_id}: conflicts with {deps[0]} (`factory run {task_id}` resolves them)"
-        mark_candidate(root, row["pr_url"], task_id, new)
         db.update(task_id, base_sha=dep["candidate_sha"], candidate_sha=new, **rerun)
+        mark_candidate(root, row["pr_url"], task_id, new)
         comment(root, row["pr_url"], f"{deps[0]} moved: rebased onto it. Candidate {old[:12]} → {new[:12]}; "
                                      f"the gates ran on {old[:12]}.")
         return f"{task_id}: rebased onto {deps[0]}"
