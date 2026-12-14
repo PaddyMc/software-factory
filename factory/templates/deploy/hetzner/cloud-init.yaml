@@ -1,0 +1,47 @@
+#cloud-config
+users:
+  - name: factory
+    shell: /bin/bash
+    create_home: true
+    lock_passwd: true
+    sudo: false
+    ssh_authorized_keys:
+      - ${jsonencode(trimspace(ssh_public_key))}
+
+disable_root: true
+ssh_pwauth: false
+package_update: true
+packages:
+  - git
+  - curl
+  - ca-certificates
+  - bubblewrap
+  - apparmor
+
+write_files:
+  - path: /etc/apparmor.d/bwrap
+    owner: root:root
+    permissions: "0644"
+    content: |
+      abi <abi/4.0>,
+      include <tunables/global>
+
+      profile bwrap /usr/bin/bwrap flags=(unconfined) {
+        userns,
+
+        include if exists <local/bwrap>
+      }
+
+runcmd:
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  - chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+  - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list
+  - apt-get update
+  - apt-get install -y gh
+  - runuser -u factory -- env HOME=/home/factory UV_INSTALL_DIR=/home/factory/.local/bin sh -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
+  - |
+    if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+      apparmor_parser --replace /etc/apparmor.d/bwrap
+    fi
+  - install -d -m 0755 /var/lib/factory && touch /var/lib/factory/cloud-init-done
