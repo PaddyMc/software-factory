@@ -9,6 +9,7 @@ per task between fresh builds. Past that, the PR waits for a human.
 import json
 import os
 import shutil
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -236,7 +237,9 @@ def test_land_respects_fix_parallel_and_skips_running_tasks(fix_land, home, fake
         if len(launched) >= 3 or len(passes) > 6:
             raise KeyboardInterrupt                # the third fix shows the freed slot
 
-    monkeypatch.setattr(cli.time, "sleep", stop)
+    # Keep the stop hook local to the CLI: patching time.sleep itself lets any background sleeper
+    # advance `passes` and makes the parallel-cap assertions depend on unrelated thread timing.
+    monkeypatch.setattr(cli, "time", SimpleNamespace(sleep=stop))
     capsys.readouterr()
     assert main(["land", "--watch", "--poll", "0.01", "--no-sandbox"]) == 0
     text = "".join(capsys.readouterr())
@@ -509,7 +512,7 @@ def test_land_fixes_and_lands_every_blocked_pr(repo, home, fake_gh, monkeypatch,
         if len(ticks) > 12:
             raise AssertionError("factory land --watch never landed the plan")
 
-    monkeypatch.setattr(cli.time, "sleep", stop)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(sleep=stop))
     assert main(["land", "--watch", "--poll", "0.01", "--model", "fake:lifecycle",
                  *SANDBOX]) == 0
     text = capsys.readouterr().out
