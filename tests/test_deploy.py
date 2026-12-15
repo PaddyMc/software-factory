@@ -1,16 +1,20 @@
 """`deploy:` settings, the shipped Hetzner module, `deploy.render` and `factory deploy`.
 
 The module ships with the factory under factory/templates/deploy/hetzner/. Nothing here runs a
-real Terraform: render only writes the working directory, and the engine `factory deploy` runs is
-a fake executable on PATH that records its calls and prints a canned `output -json`, so no test
-reaches the network and no rendered file or command line holds a secret."""
+real Terraform or reaches a real box: render only writes the working directory, the engine
+`factory deploy` runs is a fake executable on PATH that records its calls and prints a canned
+`output -json`, and the box it bootstraps is a fake ssh that records every command line and its
+standard input, so no test reaches the network and no rendered file, command line or ssh argument
+holds a secret."""
 
 import json
 import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
+import importlib.metadata
 from pathlib import Path
 
 import pytest
@@ -19,6 +23,7 @@ import yaml
 from conftest import git
 from factory import config as C
 from factory import deploy
+from factory import version
 from factory.agents import PROVIDER_KEYS
 from factory.cli import main
 
@@ -213,6 +218,11 @@ IPV4 = "203.0.113.10"                    # TEST-NET-3: the address the fake engi
 IPV6 = "2001:db8:4c2d::10"
 TOKEN = "hcloud-token-5f2a91c8e7b34d06"  # distinctive: nothing the deploy writes may hold it
 KEY_FILE = "deploy-key.pub"              # the public key the settings point at
+# (deploy-t03) the bootstrapping secrets: the GitHub token reaches gh's stdin only, the provider
+# key the env file's, and neither may ever ride an ssh argument
+GH_TOKEN = "github-token-6f31c0e8d9a2"          # FACTORY_DEPLOY_GH_TOKEN's value
+OPENROUTER_KEY = "sk-or-openrouter-77c1b4e2"    # the key the shipped default flow needs
+ANTHROPIC_KEY = "sk-ant-anthropic-33aa71c5"     # what a config on anthropic models needs instead
 
 FAKE_ENGINE = '''\
 #!__PYTHON__
@@ -282,12 +292,15 @@ def fake_engine(tmp_path: Path, monkeypatch) -> Path:
     return state
 
 
-def write_config(repo: Path, engine: str | None = "tofu", deploy: bool = True) -> None:
+def write_config(repo: Path, engine: str | None = "tofu", deploy: bool = True,
+                 models: dict[str, str] | None = None) -> None:
     """(Re)write the repository's .factory/config.yaml: one Hetzner box, or nothing about a box."""
     settings = {"provider": "hetzner", "name": "demo-box", "ssh_key": str(repo / KEY_FILE)}
     if engine:
         settings["engine"] = engine
     body = {"deploy": settings} if deploy else {"name": "demo"}
+    if models:
+        body["models"] = models
     (repo / C.CONFIG_PATH).write_text(yaml.safe_dump(body, sort_keys=False))
 
 
@@ -300,6 +313,10 @@ def make_deploy_repo(root: Path) -> Path:
     git(repo, "init", "-q", "-b", "main")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "deploy settings")
+    # the checkout's identity the bootstrap copies onto the box, and the origin it clones
+    git(repo, "config", "user.name", "Deploy Operator")
+    git(repo, "config", "user.email", "operator@example.com")
+    git(repo, "remote", "add", "origin", ORIGIN_URL)
     return repo
 
 
@@ -325,6 +342,8 @@ def test_deploy_refuses_without_settings_engine_or_token(tmp_path, monkeypatch, 
     with_engines = f"{state.parent}{os.pathsep}{os.environ['PATH']}"
     monkeypatch.setenv("PATH", with_engines)
     monkeypatch.setenv("HCLOUD_TOKEN", TOKEN)
+    monkeypatch.setenv("FACTORY_DEPLOY_GH_TOKEN", GH_TOKEN)    # the bootstrapping secrets are
+    monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)   # checked before the engine too
 
     # a config with no `deploy:` section: there is no box to provision
     write_config(deploy_repo, deploy=False)
@@ -357,9 +376,11 @@ def test_deploy_refuses_without_settings_engine_or_token(tmp_path, monkeypatch, 
 
 
 def test_deploy_runs_init_and_apply_and_prints_the_address(deploy_repo, home, monkeypatch,
-                                                           fake_engine, capfd):
+                                                           fake_engine, fake_ssh, capfd):
     """The full run: init then apply on the rendered directory, then `output -json` for it."""
     monkeypatch.setenv("HCLOUD_TOKEN", TOKEN)
+    monkeypatch.setenv("FACTORY_DEPLOY_GH_TOKEN", GH_TOKEN)
+    monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)
     capfd.readouterr()
     assert main(["deploy"]) == 0
     box = home / "deploy" / "demo-box"
@@ -405,6 +426,8 @@ def test_deploy_runs_init_and_apply_and_prints_the_address(deploy_repo, home, mo
 def test_dry_run_only_plans(deploy_repo, home, monkeypatch, fake_engine, capfd):
     """`factory deploy --dry-run` shows the plan and changes nothing else: no apply, no address."""
     monkeypatch.setenv("HCLOUD_TOKEN", TOKEN)
+    monkeypatch.setenv("FACTORY_DEPLOY_GH_TOKEN", GH_TOKEN)
+    monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)
     capfd.readouterr()
     assert main(["deploy", "--dry-run"]) == 0
 
@@ -423,6 +446,8 @@ def test_dry_run_only_plans(deploy_repo, home, monkeypatch, fake_engine, capfd):
 def test_destroy_needs_yes(deploy_repo, home, monkeypatch, fake_engine, capfd):
     """`--destroy` without `--yes` threatens and stops; with `--yes` it destroys the box."""
     monkeypatch.setenv("HCLOUD_TOKEN", TOKEN)
+    monkeypatch.setenv("FACTORY_DEPLOY_GH_TOKEN", GH_TOKEN)
+    monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)
 
     capfd.readouterr()
     assert main(["deploy", "--destroy"]) == 1
@@ -439,10 +464,12 @@ def test_destroy_needs_yes(deploy_repo, home, monkeypatch, fake_engine, capfd):
 
 
 def test_the_token_never_reaches_a_command_line_or_file(deploy_repo, home, monkeypatch,
-                                                        fake_engine, capfd):
+                                                        fake_engine, fake_ssh, capfd):
     """HCLOUD_TOKEN reaches the engine through its environment only: never an argument, never a byte
     the deploy writes."""
     monkeypatch.setenv("HCLOUD_TOKEN", TOKEN)
+    monkeypatch.setenv("FACTORY_DEPLOY_GH_TOKEN", GH_TOKEN)
+    monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)
     for argv in (["deploy"], ["deploy", "--dry-run"], ["deploy", "--destroy", "--yes"]):
         assert main(argv) == 0
 
@@ -460,3 +487,401 @@ def test_the_token_never_reaches_a_command_line_or_file(deploy_repo, home, monke
     for path in written:
         assert TOKEN.encode() not in path.read_bytes(), path
     assert TOKEN not in capfd.readouterr().out
+
+
+# ------------------------------------------------------------- bootstrapping (deploy-t03)
+#
+# The box is a fake ssh on PATH. It records every call's arguments and standard input, answers the
+# bootstrap's questions about the box from ssh-config.json beside it, and keeps what the bootstrap
+# did in the same state file, so a second deploy finds the clone the first one made. The deploy
+# must ask each question as one ssh command whose command line names it, and send what belongs on
+# the box's standard input: the box's state is what those command lines say, and the tests below
+# read the recorded calls, never the network.
+
+ORIGIN_URL = "https://github.com/example/deploy-repo.git"   # the origin the deploy repo declares
+FACTORY_ORIGIN = "git@github.com:PaddyMc/software-factory.git"   # what the factory's origin is
+
+FAKE_SSH = '''\
+#!__PYTHON__
+# Test double for ssh. Every call's arguments and standard input land in ssh-state.json next to
+# this script, together with the box's state, and ssh-config.json scripts the box:
+#   ready        (default true)  ssh answers and /var/lib/factory/cloud-init-done exists
+#   ready_after  (default 0)     the readiness probe fails this many times before it succeeds
+#   bwrap        (default "")    the sandbox check prints this and fails; empty means bwrap works
+#   repo_exists  (default false) ~/REPO is already cloned, as a previous deploy left it
+# A clone marks the repo as there, and `git fetch` fails until it is. Appending the source line to
+# ~/.profile is counted, so a guard (`grep ... || echo ... >>`) or a probe of the profile sees a
+# second deploy not needing the append again.
+import json, os, sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+state_path, config_path = os.path.join(here, "ssh-state.json"), os.path.join(here, "ssh-config.json")
+state = json.load(open(state_path)) if os.path.exists(state_path) else {"calls": [], "box": {}}
+settings = json.load(open(config_path)) if os.path.exists(config_path) else {}
+box = state.setdefault("box", {})
+
+try:
+    stdin = "" if sys.stdin.isatty() else sys.stdin.read()
+except OSError:
+    stdin = ""
+state["calls"].append({"args": sys.argv[1:], "stdin": stdin})
+# the remote command the box was asked to run: the arguments after the user@host target, so the
+# options (whose values may name local paths) never leak into the rules below
+target = next((i for i, a in enumerate(sys.argv[1:]) if "@" in a), len(sys.argv[1:]))
+command = " ".join(sys.argv[1:][target + 1:])
+
+
+def leave(code):
+    with open(state_path, "w") as f:
+        json.dump(state, f)
+    sys.exit(code)
+
+
+if "cloud-init-done" in command:                 # the readiness probe
+    box["probes"] = box.get("probes", 0) + 1
+    leave(0 if settings.get("ready", True) and box["probes"] > settings.get("ready_after", 0) else 1)
+
+if "bwrap" in command:                           # the sandbox check
+    if settings.get("bwrap"):
+        print(settings["bwrap"])
+    leave(1 if settings.get("bwrap") else 0)
+
+if "test -d" in command or " -d " in command:    # does ~/REPO exist yet?
+    leave(0 if box.get("repo") or settings.get("repo_exists") else 1)
+
+if "fetch" in command:                           # updating a clone that isn't there fails
+    if box.get("repo") or settings.get("repo_exists"):
+        leave(0)
+    print("fatal: not a git repository", file=sys.stderr)
+    leave(128)
+
+if "clone" in command:
+    box["repo"] = True                           # from now on ~/REPO exists
+    leave(0)
+
+if ".profile" in command:
+    if ">>" in command:                          # appending the source line
+        if "grep" in command and box.get("profile_sources"):
+            leave(0)                             # guarded: the profile already sources it
+        box["profile_sources"] = box.get("profile_sources", 0) + 1
+        leave(0)
+    leave(0 if box.get("profile_sources") else 1)  # asked whether it sources the env file yet
+
+leave(0)
+'''
+
+
+def write_ssh(bin: Path) -> Path:
+    """Install the fake ssh, recording its calls in ssh-state.json beside itself."""
+    bin.mkdir(parents=True, exist_ok=True)
+    exe = bin / "ssh"
+    exe.write_text(FAKE_SSH.replace("__PYTHON__", sys.executable))
+    exe.chmod(0o755)
+    return bin / "ssh-state.json"
+
+
+def ssh_calls(state: Path) -> list[dict]:
+    """What the fake ssh was asked to run, in order, with each call's standard input."""
+    return json.loads(state.read_text())["calls"] if state.exists() else []
+
+
+def ssh_box(state: Path) -> dict:
+    """The box's state: probes answered, the clone made, the profile's source line appended."""
+    return json.loads(state.read_text())["box"] if state.exists() else {}
+
+
+def ssh_config(state: Path, **settings) -> None:
+    """Script the fake box: its readiness, its sandbox, or an already-cloned repository."""
+    (state.parent / "ssh-config.json").write_text(json.dumps(settings))
+
+
+def reset_ssh(state: Path) -> None:
+    """A brand-new box: nothing recorded, nothing bootstrapped yet."""
+    state.write_text(json.dumps({"calls": [], "box": {}}))
+
+
+def _remote(call: dict) -> str:
+    """The command the deploy asked the box to run: the arguments after the factory@IPV4 target,
+    so nothing the options name locally (a known_hosts path) can be mistaken for a step."""
+    args = call["args"]
+    return " ".join(args[args.index(f"factory@{IPV4}") + 1:])
+
+
+def _remotes(state: Path) -> list[str]:
+    """Every command the deploy asked the box to run, in order."""
+    return [_remote(call) for call in ssh_calls(state)]
+
+
+@pytest.fixture
+def fake_ssh(tmp_path: Path, monkeypatch) -> Path:
+    """The box on PATH as ssh, ahead of any real one; its recorded-calls state file."""
+    state = write_ssh(tmp_path / "ssh-bin")
+    monkeypatch.setenv("PATH", f"{state.parent}{os.pathsep}{os.environ['PATH']}")
+    return state
+
+
+def deploy_secrets(monkeypatch) -> None:
+    """The environment a full `factory deploy` needs: the engine's token, the bootstrapping GitHub
+    token, and the provider key the config's flows need."""
+    monkeypatch.setenv("HCLOUD_TOKEN", TOKEN)
+    monkeypatch.setenv("FACTORY_DEPLOY_GH_TOKEN", GH_TOKEN)
+    monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)
+
+
+def running_factory_pins() -> set[str]:
+    """What a pinned install may name this running factory as: the commit it runs from (git
+    describe's answer, or the sha short or full) or, when that commit isn't known, its version."""
+    pins = set()
+    try:
+        pins.add(importlib.metadata.version("software-factory"))
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    package = Path(version.__file__).resolve().parent
+    if described := version.describe(package):
+        pins.add(described)
+    try:
+        head = git(package.parent, "rev-parse", "HEAD")
+        pins.update({head, head[:7]})
+    except subprocess.CalledProcessError:
+        pass
+    return pins
+
+
+def make_factory_repo(root: Path) -> Path:
+    """A checkout of the factory itself: pyproject named software-factory, a factory package and
+    the factory's own origin, so a deploy of it installs the factory editable from ~/REPO."""
+    repo = root / "factory-repo"
+    (repo / ".factory").mkdir(parents=True)
+    (repo / KEY_FILE).write_text("ssh-ed25519 AAAAC3NzaC1lZDI1tXk test@host\n")
+    (repo / "pyproject.toml").write_text('[project]\nname = "software-factory"\nversion = "9.9.9"\n')
+    (repo / "factory").mkdir()
+    (repo / "factory" / "__init__.py").write_text("")
+    write_config(repo)
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "a checkout of the factory")
+    git(repo, "config", "user.name", "Deploy Operator")
+    git(repo, "config", "user.email", "operator@example.com")
+    git(repo, "remote", "add", "origin", FACTORY_ORIGIN)
+    return repo
+
+
+def test_deploy_refuses_without_the_github_token_or_provider_keys(deploy_repo, home, monkeypatch,
+                                                                fake_engine, fake_ssh, capfd):
+    """The bootstrapping secrets are refused before the engine runs: the GitHub token first, then
+    the provider keys the config's flows need, each message naming the variable to set."""
+    monkeypatch.setenv("HCLOUD_TOKEN", TOKEN)
+    monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)
+    monkeypatch.delenv("FACTORY_DEPLOY_GH_TOKEN", raising=False)
+
+    capfd.readouterr()
+    assert main(["deploy"]) == 1
+    _said(capfd, "set FACTORY_DEPLOY_GH_TOKEN to a fine-grained GitHub token for this repository "
+                 "first")
+    assert engine_calls(fake_engine) == [] and ssh_calls(fake_ssh) == []
+
+    # the shipped default flow runs on openrouter, so that is the key it demands
+    monkeypatch.setenv("FACTORY_DEPLOY_GH_TOKEN", GH_TOKEN)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    assert main(["deploy"]) == 1
+    _said(capfd, "set OPENROUTER_API_KEY first")
+    assert engine_calls(fake_engine) == [] and ssh_calls(fake_ssh) == []
+
+    # a config whose flows run on another provider names that provider's key
+    write_config(deploy_repo, models={kind: "anthropic:claude-opus-4"
+                                      for kind in ("plan", "test", "build", "review", "verify")})
+    monkeypatch.setenv("OPENROUTER_API_KEY", OPENROUTER_KEY)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert main(["deploy"]) == 1
+    _said(capfd, "set ANTHROPIC_API_KEY first")
+    assert engine_calls(fake_engine) == [] and ssh_calls(fake_ssh) == []
+
+    # with everything set it goes ahead: the engine runs, and then the box is bootstrapped
+    monkeypatch.setenv("ANTHROPIC_API_KEY", ANTHROPIC_KEY)
+    capfd.readouterr()
+    assert main(["deploy"]) == 0
+    assert {c["args"][0] for c in engine_calls(fake_engine)} >= {"init", "apply", "output"}
+    assert ssh_calls(fake_ssh)
+
+
+def test_bootstrap_waits_for_cloud_init_then_gives_up(deploy_repo, home, monkeypatch, fake_engine,
+                                                     fake_ssh, capfd):
+    """After provisioning the deploy waits for the box: ssh answering and cloud-init done, polling
+    until both hold, and giving up after ten minutes having touched nothing else on the box."""
+    deploy_secrets(monkeypatch)
+    # The operator's wait is ten minutes. factory/deploy.py keeps it in module constants it reads
+    # at call time (not as default arguments), which is what lets this test compress the polling.
+    assert deploy.READY_TIMEOUT == 600
+    monkeypatch.setattr(deploy, "READY_TIMEOUT", 5)
+    monkeypatch.setattr(deploy, "READY_INTERVAL", 0.05)
+
+    # cloud-init needs two more probes: waiting for it is what makes the deploy succeed
+    ssh_config(fake_ssh, ready=True, ready_after=2)
+    capfd.readouterr()
+    assert main(["deploy"]) == 0
+    cmds = _remotes(fake_ssh)
+    assert len([c for c in cmds if "cloud-init-done" in c]) == 3   # two failures, then ready
+    assert any("factory sync" in c for c in cmds)                   # the bootstrap then ran
+
+    # a box that never answers ends the deploy, after polling, with nothing bootstrapped
+    reset_ssh(fake_ssh)
+    ssh_config(fake_ssh, ready=False)
+    monkeypatch.setattr(deploy, "READY_TIMEOUT", 0.5)
+    capfd.readouterr()
+    assert main(["deploy"]) == 1
+    _said(capfd, "the box isn't ready after 10 minutes")
+    assert {c["args"][0] for c in engine_calls(fake_engine)} >= {"init", "apply", "output"}
+    cmds = _remotes(fake_ssh)
+    assert any("cloud-init-done" in c for c in cmds)
+    for step in ("gh auth", "clone", "uv tool", "factory sync", ".config/factory/env", "bwrap"):
+        assert not any(step in c for c in cmds), step
+
+
+def test_secrets_go_on_ssh_stdin_only(deploy_repo, home, monkeypatch, fake_engine, fake_ssh, capfd):
+    """Every ssh command is the system ssh to factory@IPV4, in batch mode, accepting the host key
+    into a known_hosts file in the deploy directory; and no secret ever rides an argument."""
+    deploy_secrets(monkeypatch)
+    capfd.readouterr()
+    assert main(["deploy"]) == 0
+    calls = ssh_calls(fake_ssh)
+    assert calls
+    remotes = _remotes(fake_ssh)
+    secrets = {GH_TOKEN: "the GitHub token", OPENROUTER_KEY: "the provider key",
+               TOKEN: "HCLOUD_TOKEN"}
+
+    for call in calls:
+        args, joined = call["args"], " ".join(call["args"])
+        assert f"factory@{IPV4}" in args                    # the box's user and address
+        assert "BatchMode=yes" in joined
+        assert "StrictHostKeyChecking=accept-new" in joined
+        hosts = [a for a in args if "UserKnownHostsFile=" in a]
+        assert hosts and str(home / "deploy" / "demo-box") in hosts[0]   # the deploy directory's
+        for value, what in secrets.items():
+            assert value not in joined, what                # no argument holds a secret's value
+
+    # the provider keys reach the box as export lines in the env file's standard input, mode 600
+    env_calls = [c for c in calls if ".config/factory/env" in _remote(c)]
+    assert env_calls
+    line = next(l for c in env_calls for l in c["stdin"].splitlines()
+                if l.startswith("export OPENROUTER_API_KEY="))
+    assert line == f"export OPENROUTER_API_KEY={OPENROUTER_KEY}"
+    written = next(c for c in env_calls if line in c["stdin"])
+    assert "600" in _remote(written)
+    assert TOKEN not in written["stdin"]          # HCLOUD_TOKEN never leaves this machine
+    assert GH_TOKEN not in written["stdin"]        # the GitHub token goes to gh, not the env file
+    assert any(".profile" in c and ".config/factory/env" in c for c in remotes)
+
+    # gh logs in with the token on its standard input, then sets up git
+    logins = [c for c in calls if "gh auth login --with-token" in _remote(c)]
+    assert logins and GH_TOKEN in logins[0]["stdin"]
+    assert any("gh auth setup-git" in c for c in remotes)
+
+    # and that is the only place each secret's value appears, on any call's input or in the output
+    for call in calls:
+        if call is not logins[0]:
+            assert GH_TOKEN not in call["stdin"]
+        if ".config/factory/env" not in _remote(call):
+            assert OPENROUTER_KEY not in call["stdin"]
+        assert TOKEN not in call["stdin"]
+    out = capfd.readouterr()
+    for value in secrets.values():
+        assert value not in out.out and value not in out.err
+
+
+def test_bootstrap_clones_installs_checks_the_sandbox_and_syncs(deploy_repo, home, monkeypatch,
+                                                                fake_engine, fake_ssh, capfd,
+                                                                tmp_path):
+    """The bootstrap mirrors this checkout onto the box: its git identity and origin's URL, the
+    running factory pinned (editable when the repository is the factory itself), a working sandbox
+    and the board synced."""
+    deploy_secrets(monkeypatch)
+    capfd.readouterr()
+    assert main(["deploy"]) == 0
+    cmds = _remotes(fake_ssh)
+
+    # the box's git identity is this checkout's
+    assert any("user.name" in c and "Deploy Operator" in c for c in cmds)
+    assert any("user.email" in c and "operator@example.com" in c for c in cmds)
+
+    # origin's URL, cloned into ~/REPO
+    clone = next(c for c in cmds if "clone" in c)
+    assert ORIGIN_URL in clone and "deploy-repo" in clone
+
+    # the factory is installed, pinned to this running one and not editable
+    install = next(c for c in cmds if "uv tool install" in c)
+    assert "--editable" not in install and "software-factory" in install
+    assert any(pin in install for pin in running_factory_pins()), install
+
+    # the sandbox check runs bwrap as the factory user, and then the board is synced in ~/REPO
+    bwrap = next(c for c in cmds if "bwrap" in c)
+    assert "--ro-bind" in bwrap and "--dev" in bwrap and "true" in bwrap
+    sync = next(c for c in cmds if "factory sync" in c)
+    assert "deploy-repo" in sync
+    assert cmds.index(clone) < cmds.index(install) < cmds.index(bwrap) < cmds.index(sync)
+
+    # a sandbox that can't run stops the deploy with bwrap's own output, before anything is synced
+    reset_ssh(fake_ssh)
+    ssh_config(fake_ssh, bwrap="bwrap: failed to create new user namespace: Permission denied")
+    capfd.readouterr()
+    assert main(["deploy"]) == 1
+    _said(capfd, "bubblewrap can't run on the box: "
+                 "bwrap: failed to create new user namespace: Permission denied")
+    assert not any("factory sync" in c for c in _remotes(fake_ssh))
+
+    # when the repository is the factory itself, the install is editable from ~/REPO
+    monkeypatch.chdir(make_factory_repo(tmp_path))
+    reset_ssh(fake_ssh)
+    ssh_config(fake_ssh, bwrap="")            # the sandbox works again on the new box
+    capfd.readouterr()
+    assert main(["deploy"]) == 0
+    editable = next(c for c in _remotes(fake_ssh) if "uv tool install" in c)
+    assert "--editable" in editable and "factory-repo" in editable
+
+
+def test_a_second_deploy_updates_the_box_in_place(deploy_repo, home, monkeypatch, fake_engine,
+                                                  fake_ssh, capfd):
+    """A second deploy against the same box succeeds at every step and changes only what changed:
+    the clone becomes a fetch, and ~/.profile gains its source line once, not once per deploy."""
+    deploy_secrets(monkeypatch)
+
+    capfd.readouterr()
+    assert main(["deploy"]) == 0
+    first = _remotes(fake_ssh)
+    assert first
+    assert any("clone" in c for c in first)
+    assert not any("fetch" in c for c in first)
+    assert f"demo-box is up: ssh factory@{IPV4}" in capfd.readouterr().out
+
+    capfd.readouterr()
+    assert main(["deploy"]) == 0
+    second = _remotes(fake_ssh)[len(first):]
+    assert not any("clone" in c for c in second)          # ~/REPO is already there
+    update = next(c for c in second if "fetch" in c)      # it is updated in place
+    assert "deploy-repo" in update
+
+    # every step ran again and succeeded: the secrets, gh, the sandbox and the board
+    for step in (".config/factory/env", "gh auth login --with-token", "bwrap", "factory sync"):
+        assert any(step in c for c in first), step
+        assert any(step in c for c in second), step
+
+    # the profile sources the env file once, not once per deploy
+    assert ssh_box(fake_ssh)["profile_sources"] == 1
+    assert any(".profile" in c for c in first) and any(".profile" in c for c in second)
+    out = capfd.readouterr()
+    assert f"demo-box is up: ssh factory@{IPV4}" in out.out
+
+
+def test_deploy_prints_the_next_steps(deploy_repo, home, monkeypatch, fake_engine, fake_ssh,
+                                      capfd):
+    """The deploy ends by telling the operator what to do with the box: log in, start the worker
+    there, and reach the web page through a tunnel."""
+    deploy_secrets(monkeypatch)
+    capfd.readouterr()
+    assert main(["deploy"]) == 0
+    out = capfd.readouterr().out
+    lines = [line for line in out.splitlines() if line.strip()]
+    assert lines[-3:] == [f"ssh factory@{IPV4}",
+                          "cd deploy-repo && factory start --budget USD",
+                          f"ssh -L 8765:127.0.0.1:8765 factory@{IPV4}, "
+                          "then factory web --no-open on the box"]
+    assert f"demo-box is up: ssh factory@{IPV4}" in out

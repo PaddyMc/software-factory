@@ -1468,10 +1468,14 @@ def cmd_prompt(a) -> int:
 
 
 def cmd_deploy(a) -> int:
-    """Provision, plan or destroy the one Hetzner devbox in this repository's settings."""
+    """Provision, bootstrap, plan or destroy the devbox in this repository's settings."""
     try:
-        cfg = C.load(repo_root())
-        ipv4 = deploy.provision(cfg, cfg.home_dir(), dry_run=a.dry_run, destroy=a.destroy, yes=a.yes)
+        root = repo_root()
+        cfg = C.load(root)
+        ipv4 = deploy.provision(cfg, cfg.home_dir(), root=root, dry_run=a.dry_run,
+                                destroy=a.destroy, yes=a.yes)
+        if ipv4 is not None:
+            deploy.bootstrap(root, cfg, cfg.home_dir(), ipv4)
     except (C.ConfigError, deploy.DeployError) as e:
         print(e, file=sys.stderr)
         return 1
@@ -1479,6 +1483,9 @@ def cmd_deploy(a) -> int:
         print(f"{cfg.deploy.name} is gone")
     elif ipv4 is not None:
         print(f"{cfg.deploy.name} is up: ssh factory@{ipv4}")
+        print(f"ssh factory@{ipv4}")
+        print(f"cd {root.name} && factory start --budget USD")
+        print(f"ssh -L 8765:127.0.0.1:8765 factory@{ipv4}, then factory web --no-open on the box")
     return 0
 
 
