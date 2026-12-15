@@ -8,6 +8,7 @@ How the factory takes a task contract to a pull request. To install and run it, 
 
 - **Merging is the approval.** With `land:` configured, the factory's own code—not an agent—merges a factory PR into the trunk after the lander's `MERGE`, pinned to the exact reviewed head. Merging the promotion PR into the release branch is the human approval; without `land:`, merging each factory PR is the human approval. Agents never merge, push, call `gh`, commit to your checkout, or see secrets. A passing check alone approves nothing, and branch protection is a GitHub setting you own.
 - **Gates decide.** A PR is opened only when every deterministic gate passes at the exact candidate commit. The verifier agent writes the PR's title and summary; it can't override a gate.
+- **`factory deploy` spends money and is run by you, never by an agent.** Provisioning, updating and destroying a devbox are operator actions; agents do not receive the cloud or deploy tokens.
 - **Isolation.** Agent commands and gates run under bubblewrap: read-only host, empty `$HOME`, `/tmp` and `/run`, cleared environment, no network unless asked. File tools stay in the worktree (reads also reach `dependency_sources`), and never write `.git`.
 - **Scope is the reviewer's call.** The builder may edit any file in the worktree; the contract's goal and non-goals bound the change, and unrelated edits are findings.
 - **Settings come from the main checkout,** never from a task worktree, so an agent can't weaken its own gates or change its own prompt.
@@ -272,6 +273,46 @@ Review and merge from the bottom of each stack up. After each merge, run `factor
 A stacked PR merged before a refresh moved it lands in its dependency's branch, not the trunk. Refresh counts the task as merged only once the PR's changes reached the trunk. If the dependency's PR merges after it, that merge carries its changes along. While the dependency's PR is still open, the task stays `pr_open` with a note saying it waits for that PR. If the dependency's PR had already merged or closed, nothing will carry its changes, so the task becomes `conflict`: running it replays its own commits onto the trunk in a new PR. Changes that reached the trunk some other way, such as a commit landed by hand, also count as merged.
 
 The run ends when nothing more can start, and prints each task's outcome and the PRs in merge order. Run the plan again to continue: tasks with PRs are kept, failed tasks run again, and tasks that waited on them start once they have PRs. `abandoned` tasks (holds) are skipped. Tasks whose verification the factory refuses are reported as manual.
+
+---
+
+## Deploying a devbox
+
+`factory deploy` is the Hetzner Cloud path from an empty server to a ready worker. It is an operator command, not part of a task run: it spends money, so you run it yourself and an agent never does. Add at least `deploy: {provider: hetzner}` to `.factory/config.yaml`; the [reference](reference.md#configure-a-project) lists every setting and default. Install Terraform or OpenTofu locally, provide an SSH public key, and export `HCLOUD_TOKEN`. A real deploy also needs `FACTORY_DEPLOY_GH_TOKEN` and the configured model-provider keys.
+
+### Module, state and cloud-init
+
+The implementation is in `factory/deploy.py`. It renders the shipped `factory/templates/deploy` module for the selected provider into `$FACTORY_HOME/deploy/NAME/`, where NAME is `deploy.name`. That directory holds the Terraform or OpenTofu configuration, `terraform.tfvars.json`, the provisioner's state and the SSH `known_hosts` file. Re-rendering replaces the module and variables but preserves the state.
+
+The module creates the server, a firewall that permits only the configured SSH sources, and the cloud-init configuration. cloud-init creates a `factory` user with no sudo, locked password and your SSH public key; it disables password and root SSH login. It installs git, curl, CA certificates, bubblewrap with AppArmor support, `gh` and `uv`, and installs AppArmor's bwrap profile where the OS provides one. The ready marker is written only after package installation finishes.
+
+`HCLOUD_TOKEN` stays in the local provisioner's environment. The model-provider keys and `FACTORY_DEPLOY_GH_TOKEN` travel to the box only on SSH standard input. The rendered `user_data` and the Terraform state contain no secrets: the variables and cloud-init template contain only settings and the public SSH key.
+
+### Bootstrap and running the worker
+
+`factory deploy --dry-run` initializes the selected engine and stops after `plan`; it does not apply the plan or bootstrap a box. A real deploy applies the plan, prints its IPv4 address and then bootstraps over SSH:
+
+1. Bootstrap waits for the cloud-init ready marker, retrying SSH every five seconds for up to 10 minutes. A timeout or an early refusal that persists is an error, not a successful deploy.
+2. The provider keys arrive on standard input and are written to `~/.config/factory/env` with mode 600. A guarded line in `.profile` sources that file for the worker's login shell.
+3. `FACTORY_DEPLOY_GH_TOKEN` is piped directly to `gh auth login --with-token`; `gh auth setup-git` then configures git authentication. Bootstrap copies the local checkout's `git user.name` and `git user.email`, which must both be set.
+4. It clones the checkout's `origin` URL at the configured `trunk` (or the checkout's current branch). An existing checkout is fetched, checked out on that branch and fast-forwarded instead.
+5. It installs the factory. An editable install is used when the origin is the factory's own repository; a release install is pinned to the exact factory version or source commit so the box matches the operator's code. A built-in sandbox sanity check runs `bwrap` as the unprivileged user and then `factory sync` loads the plans.
+
+The command does not start spending on model calls. After inspecting the result, log in and start the worker yourself:
+
+```sh
+ssh factory@IPV4
+cd REPO
+factory start --budget USD
+```
+
+`factory web --no-open` serves the board on the box's loopback interface. From another machine, `ssh -N -L 8765:127.0.0.1:8765 factory@IPV4` makes it available at `http://127.0.0.1:8765` without exposing the web port.
+
+### Updating and destroying
+
+Running `factory deploy` again updates the box in place: it applies module changes, refreshes the provider environment and checkout, reinstalls the matching factory, checks bubblewrap and syncs the board. It does not destroy and recreate the server merely because the command was rerun.
+
+`factory deploy --destroy --yes` deletes the box and everything on it, including that box's local board. The `--yes` is mandatory because the board and its logs cannot be recovered from the server afterwards. The box's PRs stay on GitHub. Another board's `factory status --refresh` takes up those open or merged PRs, so work already proposed is not lost with the machine. The rendered deploy directory remains local for the provisioner's state and a later deploy.
 
 ---
 

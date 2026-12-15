@@ -28,7 +28,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 21 | Nothing measures the factory against an outside benchmark, and the SWE-bench Verified target is retired. Planned: [external-evals](docs/plans/external-evals.md) | medium | 19 |
 | 22 | Agents can't look anything up: no web search or page reading, no planner shell, installed Python packages unreadable. Planned: [web-tools](docs/plans/web-tools.md) | medium | 16, 19 |
 | ✓ | 23. [Land factory PRs on a dev branch](docs/architecture.md#landing-on-the-trunk). Done: `factory land` lands ready PRs while the trunk is green; a stack no longer waits for one merge and one refresh at a time, and a human merges the promotion PR into `main` | — | — |
-| 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
+| ✓ | 24. Building a box for the worker is done: `factory deploy` provisions and bootstraps Hetzner. See [Deploying a devbox](docs/architecture.md#deploying-a-devbox) | — | — |
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
 | 26 | Nothing reviews a promotion as a whole: each task is reviewed alone, and `dev` goes into `main` on a list of tasks. Planned: [release-review](docs/plans/release-review.md) | medium | 23 (shipped) |
 | ✓ | 27. [Land fixes what blocks a merge](docs/architecture.md#fixes). Done: `factory land` replays behind PRs without an agent and starts capped background fix flows for conflicts, failing CI and HOLDs; human review requests and cap handoffs stay with a person | — | — |
@@ -331,9 +331,11 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 
 ## 24. Deploy a devbox
 
-**Gap.** [Item 18](#18-run-the-backlog-unattended)'s worker runs on any box, but building one is by hand: a server, a working bubblewrap, uv and gh, an authenticated gh, the provider key, the repository and a matching factory. Each step can go wrong in a way that shows only hours later, and the easy way to authenticate gh copies a broad personal token onto a server.
+**Done.** `factory deploy` provisions, bootstraps, updates and destroys a Hetzner devbox. See [Deploying a devbox](docs/architecture.md#deploying-a-devbox) for the shipped command, secret handling and operator policy.
 
-**Plan.** [docs/plans/deploy.md](docs/plans/deploy.md) (planned 2026-11-22, tasks `deploy-t01`…`t04`, after [devbox](docs/plans/devbox.md)):
+**The old gap.** [Item 18](#18-run-the-backlog-unattended)'s worker runs on any box, but building one was by hand: a server, a working bubblewrap, uv and gh, an authenticated gh, the provider key, the repository and a matching factory. Each step could go wrong in a way that showed only hours later, and the easy way to authenticate gh copied a broad personal token onto a server.
+
+**What shipped.** [docs/plans/deploy.md](docs/plans/deploy.md) (planned 2026-11-22, tasks `deploy-t01`…`t04`, after [devbox](docs/plans/devbox.md)):
 - `factory deploy` creates a Hetzner box with Terraform or OpenTofu and the `hcloud` provider, from a module the factory ships. The state lives under `$FACTORY_HOME/deploy/NAME/`. The firewall allows SSH only, and cloud-init sets up a `factory` user without sudo, bubblewrap, uv and gh.
 - It then bootstraps the box over SSH. The provider keys and a fine-grained GitHub token scoped to the repository travel on ssh's standard input, never in `user_data` or the state. It clones the repository, installs the same factory, checks the sandbox, runs `factory sync`, and prints how to start `factory start`.
 - Running it again updates the box. `factory deploy --destroy --yes` deletes it. Starting the worker stays yours.

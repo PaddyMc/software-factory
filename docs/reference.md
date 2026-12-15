@@ -55,6 +55,14 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `test_paths` | `[]` | Globs where a `test` step may write, in the syntax of `plans` and `exclude`; required by a flow with a test step (`factory run` refuses without it) |
 | `flow` | `default` | The flow `factory run` uses: a name from `flows` (the built-ins are `default`, today's pipeline, `strict`, and the open-PR rework flow `fix`); `factory run --flow` overrides it per run |
 | `plan_flows` | `{}` | A map from plan file name (without `.md`) to a key in `flows`, giving each plan its own flow. It overrides `flow` for that plan; a run's or worker's `--flow` overrides both |
+| `deploy.provider` | `hetzner` | Required in a `deploy:` block, and the only supported provider |
+| `deploy.name` | `factory-devbox` | Server and deploy-directory name; 1–63 lowercase letters, digits and hyphens |
+| `deploy.server_type` | `cx33` | Hetzner server type |
+| `deploy.location` | `fsn1` | Hetzner location |
+| `deploy.image` | `ubuntu-24.04` | Server image |
+| `deploy.ssh_key` | `~/.ssh/id_ed25519.pub` | Public key allowed to log in as `factory` |
+| `deploy.ssh_from` | `["0.0.0.0/0", "::/0"]` | CIDRs allowed to reach TCP 22. The default allows anywhere; narrow it to your own addresses |
+| `deploy.engine` | first of `terraform` and `tofu` on `PATH` | Provisioner to run; an explicit value must be `terraform` or `tofu` |
 | `flows` | `{default: …, strict: …, fix: …}` | Named agent flows: name → ordered step list. `default`, `strict` and `fix` are always present and none can be redefined. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates`. Exactly one gates step; one is inserted after the last review (else build) step when omitted |
 | `models` | `{}` | Model per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role and the `land` role, e.g. `{review: "anthropic:claude-…"}`; over the prompt's frontmatter |
 | `max_steps` | `{}` | Model calls per agent run, per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role and the `land` role; over the prompt's frontmatter |
@@ -178,10 +186,14 @@ Each factory instance takes its credentials from its own environment, so two she
 |---|---|---|
 | `OPENROUTER_API_KEY` | Yes, with the default models | The agents' model calls. `factory run` refuses to start without the key of every provider the roles use (`ANTHROPIC_API_KEY` and `OPENAI_API_KEY` for those providers) |
 | `GITHUB_TOKEN` or `GH_TOKEN` | No | The GitHub identity. Unset: `gh` uses your `gh auth login`, and git fetches and pushes with the remote's own credentials (often your SSH key). Set: `gh` uses the token, and git fetches and pushes to github.com over HTTPS with it, an SSH remote rewritten for the call, so a PR and its commits come from the same account. `GH_TOKEN` wins when both are set |
+| `HCLOUD_TOKEN` | For `factory deploy` | Hetzner Cloud API token. The provisioning engine reads it from your environment; it is not written to the rendered module or its state |
+| `FACTORY_DEPLOY_GH_TOKEN` | For `factory deploy` (not destroy or dry-run) | Fine-grained GitHub personal access token scoped to this repository. Permissions: Contents, Pull requests and Workflows read and write; Actions, Checks and Commit statuses read. It is used only for `gh auth login --with-token` on the box |
 
 `factory config` names the GitHub identity in use on its first line. git asks a credential helper for the token when it needs it, so the token is never on a command line or written to disk. Only github.com is handled; other hosts use git's own credentials.
 
 A fine-grained token scoped to the repository needs Contents and Pull requests: read and write, Actions and Commit statuses: read (CI checks and job logs), and Workflows: read and write if a task may change `.github/workflows/`. A classic token needs `repo`, plus `workflow` for the same reason.
+
+`factory deploy` also needs the environment key for every model provider the project uses (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`). It sends those keys and the dedicated deploy token to the box only over SSH standard input.
 
 ---
 
@@ -236,6 +248,7 @@ Use `factory init --no-skills` to skip the skills, and `factory init --force` to
 |---|---|
 | `factory init [--force] [--no-skills] [--session-log DIR \| --no-session-log]` | Set the repository up: config, skills, session log, starter plan, guidance section |
 | `factory config` | Print the effective project settings, the state directory and the GitHub identity |
+| `factory deploy [--dry-run] [--destroy] [--yes]` | Provision and bootstrap the Hetzner devbox named by the `deploy:` settings. `--dry-run` renders the module, initializes the provisioner and plans without applying or bootstrapping; `--destroy` destroys the box and everything on it and requires `--yes`. Run this yourself, not through an agent; see [Deploying a devbox](architecture.md#deploying-a-devbox) |
 | `factory version` / `factory --version` | Print the installed version. From a git checkout of the factory (an editable install), it also adds that checkout's `git describe` — for `v0.1.0-25-ge5f6b95-dirty`, the last release tag is `v0.1.0`, the code is 25 commits past it at commit `e5f6b95`, and `-dirty` means uncommitted edits to tracked files. A checkout that hasn't fetched its tags shows an older tag or just the commit; run `git fetch --tags` |
 | `factory prompt ROLE\|STEP [--flow F]` | Print a role's or flow step's prompt as the agents get it, with its model and step limit. A step name resolves within `--flow`, defaulting to the config's `flow` |
 | `factory validate-plan [PLAN…]` | Check contracts |
@@ -546,6 +559,14 @@ Each keeps their own board; GitHub is what they share. `factory sync && factory 
 |---|---|
 | `… which the factory refuses; run it by hand` | The contract's verification runs a denied command. Do the task by hand, or `--skip-gates verification` |
 | `.factory/config.yaml: unknown key …` | A typo in the config; `factory config` shows what was understood |
+| `no deploy: section in .factory/config.yaml` | Add a `deploy:` block with at least `provider: hetzner`; see [Configure a project](#configure-a-project) |
+| `deploy needs terraform or tofu on PATH` | Install Terraform or OpenTofu, make it visible on `PATH`, or set `deploy.engine` to the one you installed |
+| `set HCLOUD_TOKEN to a Hetzner Cloud API token first` | Export a Hetzner Cloud API token as `HCLOUD_TOKEN` in the shell running `factory deploy` |
+| `set FACTORY_DEPLOY_GH_TOKEN to a fine-grained GitHub token for this repository first` | Create and export the repository-scoped token with the permissions under [Credentials](#credentials); do not put it in the config |
+| `set OPENROUTER_API_KEY first` (or another provider key) from `factory deploy` | Export the key named by your configured models. Deploy sends every provider key to the box; destroy and dry-run do not need these keys |
+| `ssh key … not found` from `factory deploy` | Create the SSH key pair or set `deploy.ssh_key` to an existing public key. Use a key whose private half is loaded for SSH |
+| `this deletes NAME and everything on it, including its board; run again with --yes` | Deploy is confirming a destructive destroy. Check the name, then run `factory deploy --destroy --yes` yourself if you really mean it |
+| `bubblewrap can't run on the box` | Install and configure bubblewrap, then check `bwrap --version`. Fix user-namespace support or the `CONFIG_USER_NS=y` kernel setting; a new kernel needs a reboot. Do not hide this by routinely using `--no-sandbox` |
 | `land: is not configured in .factory/config.yaml` | `factory land` and `factory promote` are opt-in. Set `trunk:` to the integration branch and add a `land:` block with a distinct `release:`; see [Configure a project](#configure-a-project) |
 | `land.release must differ from trunk` | Landing would otherwise merge unattended into the release branch. Keep the trunk and `land.release` as different branches, such as `dev` and `main` |
 | `factory land is already running on this board` | Another one-shot land or watcher owns this board's `land.pid` (a dry run takes no lock). Let it finish or stop that process; use a separate `$FACTORY_HOME` for an independent board. A stale pid from a dead process is reclaimed automatically |
