@@ -229,8 +229,12 @@ def carry(old: Handoff | None, new: Handoff) -> Handoff:
     if old is None:
         return new
     same_case = (old.task_id, old.head, old.code) == (new.task_id, new.head, new.code)
+    old_counts = old.counts
+    if old.head != new.head:
+        # A refusal is a consecutive-pass fact about one head, not a permanent task high-water mark.
+        old_counts = dataclasses.replace(old_counts, refused=None)
     return dataclasses.replace(new, since=old.since if same_case else new.since,
-                               counts=_carried_counts(old.counts, new.counts))
+                               counts=_carried_counts(old_counts, new.counts))
 
 
 def _time(text: str) -> dt.datetime:
@@ -267,6 +271,19 @@ def board_cases(instances, open_prs: int, now: dt.datetime) -> list[tuple[str, s
                     "trunk_no_checks", trunk=current.trunk, trunk_sha=current.trunk_sha,
                     minutes=int(elapsed // 60))
                 cases.append(("trunk_no_checks", reason, next_step))
+    if not live:
+        # A recorded check-less trunk remains actionable when the caller is looking at its clock,
+        # even though the one-shot land that measured it is no longer running.
+        dark = [instance for instance in instances
+                if not instance.watching and instance.trunk_state == "none" and instance.trunk_since and
+                _elapsed(now, instance.trunk_since) >= 600]
+        if dark:
+            current = max(dark, key=lambda instance: _time(instance.checked_at))
+            elapsed = _elapsed(now, current.trunk_since)
+            reason, next_step = describe(
+                "trunk_no_checks", trunk=current.trunk, trunk_sha=current.trunk_sha,
+                minutes=int(elapsed // 60))
+            cases.append(("trunk_no_checks", reason, next_step))
 
     for instance in instances:
         if (instance.stop_reason and instance.stop_reason != "stopped" and instance.stopped_at and
@@ -276,7 +293,7 @@ def board_cases(instances, open_prs: int, now: dt.datetime) -> list[tuple[str, s
                 stop_reason=instance.stop_reason)
             cases.append(("land_stopped", reason, next_step))
 
-    if not live and open_prs > 0:
+    if not live and open_prs > 0 and not any(code == "trunk_no_checks" for code, _, _ in cases):
         reason, next_step = describe("land_not_running", count=open_prs)
         cases.append(("land_not_running", reason, next_step))
     return cases

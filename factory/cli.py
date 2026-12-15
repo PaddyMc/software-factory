@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -828,6 +829,10 @@ class _LandHandoffs:
         self.watching, self.poll = watching, poll if poll is not None else 120
         self.started_at = _land_now()
         self.trunk = land.TrunkState("none", self._head())
+        self.trunk_since: str | None = None
+        self.trunk_commit = ""
+        self.promotion_url: str | None = None
+        self.promotion_tasks = 0
         self.snapshot = landstate.Snapshot()
         self.previous: dict[str, handoff.Handoff] = {}
         self.last_reminder: dt.datetime | None = None
@@ -865,6 +870,72 @@ class _LandHandoffs:
             if holds != row["land_holds"] or fixes != row["land_fixes"]:
                 self.db.update(task_id, land_holds=holds, land_fixes=fixes)
 
+    def _trunk_commit(self) -> str:
+        """Name the trunk head by the PR and board run that put it there, when it names one."""
+        if not self.trunk.sha:
+            return ""
+        try:
+            subject = land.git(self.root, "show", "-s", "--format=%s", self.trunk.sha).strip()
+        except Exception:
+            return ""
+        match = re.search(r"\(#(\d+)\)\s*$", subject)
+        if match:
+            number = match.group(1)
+            row = None
+            for candidate in self.db.tasks():
+                pr_number = re.search(r"/(\d+)/?$", candidate["pr_url"] or "")
+                if pr_number is not None and pr_number.group(1) == number:
+                    row = candidate
+                    break
+            if row is not None:
+                merged = self.db.conn.execute(
+                    "SELECT 1 FROM runs WHERE task_id=? AND role='land' AND step='merge' "
+                    "AND outcome='merged' LIMIT 1", (row["id"],)).fetchone()
+                how = "landed by factory land" if merged is not None else "merged by a person"
+                return f"{self.trunk.sha[:12]} is #{number} ({row['id']}), {how}"
+        return f'{self.trunk.sha[:12]} is "{subject}"'
+
+    def _trunk_details(self, previous: handoff.Instance | None) -> None:
+        """Keep one clock for a red or check-less trunk head, and explain a red head."""
+        if self.trunk.state not in ("red", "none"):
+            self.trunk_since = None
+            self.trunk_commit = ""
+            return
+        if previous is not None and previous.trunk_sha == self.trunk.sha and \
+                previous.trunk_state == self.trunk.state and previous.trunk_since:
+            self.trunk_since = previous.trunk_since
+        else:
+            self.trunk_since = _land_now()
+        self.trunk_commit = self._trunk_commit() if self.trunk.state == "red" else ""
+
+    def _promotion_details(self, previous: handoff.Instance | None) -> None:
+        """Read the open trunk-to-release PR once, retaining the last good answer on failure."""
+        if previous is not None:
+            self.promotion_url = previous.promotion_url
+            self.promotion_tasks = previous.promotion_tasks
+        if not self.cfg.land.release:
+            self.promotion_url, self.promotion_tasks = None, 0
+            return
+        try:
+            response = subprocess.run(
+                ["gh", "pr", "list", "--head", self.cfg.trunk, "--base", self.cfg.land.release,
+                 "--state", "open", "--json", "url,body"],
+                cwd=self.root, capture_output=True, text=True)
+            if response.returncode:
+                raise RuntimeError(response.stderr.strip() or "gh pr list failed")
+            listed = json.loads(response.stdout) if response.stdout.strip() else []
+            if not isinstance(listed, list):
+                raise ValueError("gh pr list returned a non-list response")
+            if not listed:
+                self.promotion_url, self.promotion_tasks = None, 0
+                return
+            body = listed[0].get("body") or ""
+            self.promotion_url = listed[0].get("url") or None
+            self.promotion_tasks = sum(
+                bool(re.match(r"^\s*[-*]\s+`[^`]+`\s+—", line)) for line in body.splitlines())
+        except Exception as e:
+            self._failure(e)
+
     def _instance(self, *, stop_reason: str | None = None) -> handoff.Instance:
         stopped_at = _land_now() if stop_reason is not None else None
         return handoff.Instance(
@@ -872,9 +943,12 @@ class _LandHandoffs:
             poll=self.poll, started_at=self.started_at, checked_at=_land_now(),
             stopped_at=stopped_at, stop_reason=stop_reason, trunk=self.cfg.trunk,
             trunk_sha=self.trunk.sha, trunk_state=self.trunk.state,
-            trunk_failed=tuple((name if name.startswith("factory /") else f"factory / {name}", "")
-                               for name in self.trunk.failed), trunk_since=None,
-            trunk_commit="", promotion_url=None, promotion_tasks=0)
+            trunk_failed=tuple(
+                (name if name.startswith("factory /") else f"factory / {name}", link)
+                for name, link in (self.trunk.failed_links or
+                                   tuple((name, "") for name in self.trunk.failed))),
+            trunk_since=self.trunk_since, trunk_commit=self.trunk_commit,
+            promotion_url=self.promotion_url, promotion_tasks=self.promotion_tasks)
 
     def _write_instance(self, instances: dict[str, handoff.Instance],
                         *, stop_reason: str | None = None) -> None:
@@ -884,8 +958,8 @@ class _LandHandoffs:
         except Exception as e:
             self._failure(e)
 
-    def publish(self, fetched: landstate.Snapshot, entries: list[tuple],
-                closed: set[str]) -> landstate.Snapshot:
+    def publish(self, fetched: landstate.Snapshot, entries: list[tuple], closed: set[str],
+                previous_tasks: dict[str, handoff.Handoff]) -> landstate.Snapshot:
         """Write this pass's records, then cache the complete fetched-and-written snapshot."""
         records = dict(fetched.tasks)
         try:
@@ -895,7 +969,7 @@ class _LandHandoffs:
             self._failure(e)
             judged = {}
         for task_id, record in judged.items():
-            old = fetched.tasks.get(task_id)
+            old = previous_tasks.get(task_id)
             try:
                 written = landstate.write_task(
                     self.root, task_id, lambda current, record=record: handoff.carry(current, record))
@@ -918,11 +992,14 @@ class _LandHandoffs:
                 records.pop(task_id, None)
             except Exception as e:
                 self._failure(e)
+        instances = dict(fetched.instances)
+        previous = instances.get(self.board)
         try:
             self.trunk = land.trunk_state(self.root, self.cfg)
+            self._trunk_details(previous)
         except Exception as e:
             self._failure(e)
-        instances = dict(fetched.instances)
+        self._promotion_details(previous)
         self._write_instance(instances)
         self.snapshot = landstate.Snapshot(tasks=records, instances=instances)
         try:
@@ -1031,6 +1108,7 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
 
     def one_pass() -> land.PassResult:
         fetched = sharing.fetch()       # every pass reads the shared records before it judges
+        previous_tasks = dict(fetched.tasks)
         sharing.adopt(fetched)
         if a.watch:
             fixes.reap()
@@ -1039,7 +1117,8 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
         if not entries:
             land.event("no open factory PRs")
         result = land.run_pass(db, root, home, cfg, entries, refresh=lambda: _refresh(db),
-                               model=a.model, no_sandbox=a.no_sandbox, log=land.event, reasons=reasons)
+                               model=a.model, no_sandbox=a.no_sandbox, log=land.event, reasons=reasons,
+                               shared=fetched)
         fixes.start(entries)
         try:
             current, closed = collect()
@@ -1052,7 +1131,7 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
             if task.id in before and before[task.id] != row["candidate_sha"]:
                 pr = {**pr, "headRefOid": row["candidate_sha"]}
             replayed.append((task, row, pr))
-        snapshot = sharing.publish(fetched, replayed, closed)
+        snapshot = sharing.publish(fetched, replayed, closed, previous_tasks)
         if a.watch:
             sharing.announce(snapshot)
         return result
@@ -1146,7 +1225,7 @@ def cmd_land(a) -> int:
             pr = _pr_state(row["pr_url"])
             if pr.get("state") == "OPEN":
                 entries.append((task, row, pr))
-        records = land.handoff_records(db, cfg, entries, fetched.tasks, board="")
+        records = land.handoff_records(db, cfg, entries, fetched.tasks, board="", read_reviews=False)
         for task, row, pr in entries:
             record = records[task.id]
             verdict, reason = land.readiness(row, task, pr, cfg)
