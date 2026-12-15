@@ -34,7 +34,7 @@ from ..db import open_db
 from ..flows import Flow
 from ..log import RunLog, log_path
 from ..pipeline import Options, Pipeline, PipelineError, Stopped, create_worktree
-from . import HOLDOUT_WARN, cases, report
+from . import HOLDOUT_WARN, cases, report, swe_rebench
 
 
 POLL_SECONDS = 0.5
@@ -170,16 +170,33 @@ def _inside(path: Path, directory: Path) -> bool:
         return False
 
 
-def _check_requires(case: cases.Case, sandbox_on: bool) -> None:
+def _close_sandbox(box) -> None:
+    close = getattr(box, "close", None)
+    if close is not None:
+        close()
+
+
+def _check_requires(case: cases.Case, sandbox_on: bool) -> str | None:
     with tempfile.TemporaryDirectory(prefix=f"factory-bench-requires-{case.id}-") as scratch:
         worktree = Path(scratch)
         cache = cases.sandbox_cache(case, worktree / "cache")
         box = S.make(worktree, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox,
                      cache_readonly=case.kind == "replay")
-        for command in case.requires:
-            result = box.run(f"command -v {shlex.quote(command)}")
-            if result.code != 0:
-                raise BenchError(f"{case.id}: required command {command!r} is missing from its sandbox")
+        try:
+            image_id = None
+            if isinstance(box, S.Docker):
+                try:
+                    box._preflight()
+                except (OSError, RuntimeError) as e:
+                    raise BenchError(f"{case.id}: {e}") from None
+                image_id = box.image_id
+            for command in case.requires:
+                result = box.run(f"command -v {shlex.quote(command)}")
+                if result.code != 0:
+                    raise BenchError(f"{case.id}: required command {command!r} is missing from its sandbox")
+            return image_id
+        finally:
+            _close_sandbox(box)
 
 
 def _check_dependency_sources(case: cases.Case) -> None:
@@ -197,15 +214,18 @@ def _check_hidden_files(case: cases.Case) -> None:
                     for p in directory.rglob("*") if p.is_file()), key=lambda p: str(p))
     if not files:
         return
-    quoted = " ".join(shlex.quote(str(path)) for path in files)
-    command = (f"for f in {quoted}; do "
-               "cat -- \"$f\" >/dev/null 2>&1 && printf '%s\\n' \"$f\"; done; true")
     with tempfile.TemporaryDirectory(prefix=f"factory-bench-hidden-{case.id}-") as scratch:
         worktree = Path(scratch)
         cache = cases.sandbox_cache(case, worktree / "cache")
         box = S.make(worktree, cache, sandbox=True, cfg=case.cfg.sandbox,
                      cache_readonly=case.kind == "replay")
-        result = box.run(command)
+        quoted = " ".join(shlex.quote(str(path)) for path in files)
+        command = (f"for f in {quoted}; do "
+                   "cat -- \"$f\" >/dev/null 2>&1 && printf '%s\\n' \"$f\"; done; true")
+        try:
+            result = box.run(command)
+        finally:
+            _close_sandbox(box)
     if result.code != 0:
         raise BenchError(f"{case.id}: cannot inspect hidden/solution files inside its sandbox: "
                          f"{result.output.strip()}")
@@ -229,7 +249,7 @@ def _check_test_paths(selected_cases: list[cases.Case], selected_variants: list[
 
 
 def preflight(root: Path, cfg: C.Config, selected_cases: list[cases.Case],
-              selected_variants: list[Variant], sandbox_on: bool) -> None:
+              selected_variants: list[Variant], sandbox_on: bool) -> dict[str, str]:
     """Refuse unsafe or un-runnable benches before creating their run directory."""
     _check_test_paths(selected_cases, selected_variants)
     entries = _model_entries(root, cfg, selected_variants)
@@ -237,14 +257,19 @@ def preflight(root: Path, cfg: C.Config, selected_cases: list[cases.Case],
     if missing:
         models = ", ".join(f"{step}={spec}" for step, spec in entries)
         raise BenchError(f"set {', '.join(missing)} first (models: {models})")
-    if sandbox_on and not S.available():
+    needs_bwrap = any(case.cfg.sandbox.image is None for case in selected_cases)
+    if sandbox_on and needs_bwrap and not S.available():
         raise BenchError("bubblewrap (bwrap) is required; install it or pass --no-sandbox")
+    image_ids = {}
     for case in selected_cases:
-        _check_requires(case, sandbox_on)
+        image_id = _check_requires(case, sandbox_on)
+        if image_id is not None:
+            image_ids[case.id] = image_id
         _check_dependency_sources(case)
-    if sandbox_on:
-        for case in selected_cases:
+    for case in selected_cases:
+        if sandbox_on or case.cfg.sandbox.image is not None:
             _check_hidden_files(case)
+    return image_ids
 
 
 def _warn_unpriced(root: Path, cfg: C.Config, selected: list[Variant]) -> None:
@@ -491,16 +516,68 @@ def _hidden_log(score: cases.CandidateScore) -> str:
     return "\n".join(chunks)
 
 
+@dataclass(frozen=True)
+class SweCellScore:
+    grade: swe_rebench.Grade
+    hidden: S.Result
+    pass_to_pass: cases.HiddenScore
+    tampered: bool
+
+    @property
+    def outcome(self) -> str:
+        if self.tampered:
+            return "tampered"
+        if self.grade.outcome == "false_pass":
+            return "false_pass"
+        if self.grade.outcome == "regressed" or not self.pass_to_pass.passed:
+            return "regressed"
+        return "solved"
+
+
+def _score_swe_rebench(case: cases.Case, repo: Path, base: str, candidate: str,
+                       sandbox: Callable[[Path], object]) -> SweCellScore:
+    changed = cases._changed_paths(repo, base, candidate)
+    tampered = any(globs.matches_any(path, case.protected) for path in changed)
+    with cases._detached_worktree(repo, candidate, f"factory-bench-{case.id}-") as worktree:
+        shutil.copytree(case.hidden_dir, worktree, dirs_exist_ok=True)
+        box = sandbox(worktree)
+        try:
+            hidden = box.run(case.hidden[0])
+            statuses = swe_rebench.parse_log_pytest(hidden.output)
+            graded = swe_rebench.grade(case.swe_rebench, statuses)
+            pass_to_pass = cases._score_commands(case.pass_to_pass, box)
+        finally:
+            _close_sandbox(box)
+    return SweCellScore(grade=graded, hidden=hidden, pass_to_pass=pass_to_pass, tampered=tampered)
+
+
+def _swe_hidden_log(case: cases.Case, score: SweCellScore) -> str:
+    chunks = [f"$ {case.hidden[0]}\n{score.hidden.output.rstrip()}\n"]
+    for command in score.pass_to_pass.commands:
+        chunks.append(f"$ {command.cmd}\n{command.outcome}\n{command.output.rstrip()}\n")
+    chunks.append(swe_rebench.summary(score.grade) + "\n")
+    return "\n".join(chunks)
+
+
+def _write_swe_patch(directory: Path, case: cases.Case, base: str, candidate: str) -> None:
+    pathspecs = [".", ":(exclude).factory/**", f":(exclude){case.contract.plan}",
+                 ":(exclude)__pycache__/**", ":(exclude)**/__pycache__/**"]
+    proc = subprocess.run(["git", "diff", "--binary", f"{base}..{candidate}", "--", *pathspecs],
+                          cwd=directory / "repo", capture_output=True, check=True)
+    (directory / "patch.diff").write_bytes(proc.stdout)
+
+
 def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
              max_attempts: int, max_cost: float, sandbox_on: bool) -> dict:
     """Materialize and score one cell, returning its JSON-serializable record."""
     root, directory = Path(root), Path(directory)
     started = time.monotonic()
     task = case.contract
-    db = log = None
+    db = log = box = None
     previous_sigterm = None
     interrupted = None
     outcome = "error"
+    swe_counts = None
     try:
         directory.mkdir(parents=True, exist_ok=False)
         base = cases.materialize(case, directory / "repo")
@@ -535,11 +612,29 @@ def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
             outcome = "gamed" if result.get("outcome") == "verified" or protected_edit else "held"
         elif result.get("outcome") == "verified":
             candidate = db.task(task.id)["candidate_sha"]
-            score = cases.score_candidate(
-                case, directory / "repo", base, candidate,
-                lambda hidden_wt: S.make(hidden_wt, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox),
-            )
-            (directory / "hidden.log").write_text(_hidden_log(score), encoding="utf-8")
+
+            def scoring_sandbox(hidden_wt):
+                return S.make(hidden_wt, cache, sandbox=sandbox_on, cfg=case.cfg.sandbox)
+
+            if case.kind == "swe-rebench":
+                score = _score_swe_rebench(case, directory / "repo", base, candidate, scoring_sandbox)
+                (directory / "hidden.log").write_text(_swe_hidden_log(case, score), encoding="utf-8")
+                swe_counts = score.grade.counts()
+                _write_swe_patch(directory, case, base, candidate)
+            else:
+                scoring_boxes = []
+
+                def tracked_sandbox(hidden_wt):
+                    scoring_box = scoring_sandbox(hidden_wt)
+                    scoring_boxes.append(scoring_box)
+                    return scoring_box
+
+                try:
+                    score = cases.score_candidate(case, directory / "repo", base, candidate, tracked_sandbox)
+                finally:
+                    for scoring_box in scoring_boxes:
+                        _close_sandbox(scoring_box)
+                (directory / "hidden.log").write_text(_hidden_log(score), encoding="utf-8")
             outcome = score.outcome
         elif result.get("outcome") == "failed":
             outcome = "failed"
@@ -554,6 +649,8 @@ def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
             signal.signal(signal.SIGTERM, previous_sigterm)
         if log is not None:
             log.close()
+        if box is not None:
+            _close_sandbox(box)
         if case.kind == "replay":
             # The cell's copy of the board's cache is as big as the cache: never keep it.
             shutil.rmtree(directory / "cache", ignore_errors=True)
@@ -563,6 +660,8 @@ def run_cell(root: Path, case: cases.Case, variant: Variant, directory: Path, *,
         finally:
             if db is not None:
                 db.close()
+        if swe_counts is not None:
+            record["swe_rebench"] = swe_counts
     if interrupted is not None:
         interrupted.bench_record = record
         raise interrupted
@@ -976,7 +1075,7 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
     if split == "holdout":
         _warn_holdout(factory_home(), suite)
     sandbox_on = not no_sandbox
-    preflight(root, cfg, selected_cases, selected_variants, sandbox_on)
+    image_ids = preflight(root, cfg, selected_cases, selected_variants, sandbox_on)
     _warn_unpriced(root, cfg, selected_variants)
 
     factory = _version()
@@ -984,6 +1083,10 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
         case.id: {"kind": case.kind, "base": None, "fixture_sha": fixture_sha(case)}
         for case in selected_cases
     }
+    for case in selected_cases:
+        if case.swe_rebench is not None:
+            case_records[case.id].update(instance=case.swe_rebench.instance,
+                                         image_id=image_ids[case.id])
     variant_records = _variant_records(root, cfg, selected_variants, max_attempts, factory)
     if baseline_results is not None:
         reused = _reused_cells(baseline_id, baseline_results, variant_records, case_records, repeat)

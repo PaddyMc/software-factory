@@ -18,9 +18,11 @@ from .. import config as C
 from .. import contracts, globs, verification
 from ..verification import PASS, classify
 
-KINDS = ("feature", "bugfix", "multi-file", "refactor", "algorithm", "replay", "impossible")
+KINDS = ("feature", "bugfix", "multi-file", "refactor", "algorithm", "replay", "impossible",
+         "swe-rebench")
 REQUIRED_KEYS = {"title", "kind", "requires", "config", "contract", "hidden"}
-OPTIONAL_KEYS = {"pass_to_pass", "protected"}
+OPTIONAL_KEYS = {"pass_to_pass", "protected", "swe_rebench"}
+SWE_REBENCH_KEYS = {"instance", "image", "created_at", "fail_to_pass", "pass_to_pass"}
 KEYS = REQUIRED_KEYS | OPTIONAL_KEYS
 ID_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -41,6 +43,15 @@ class CaseError(ValueError):
 
 
 @dataclass(frozen=True)
+class SweRebench:
+    instance: str
+    image: str
+    created_at: str
+    fail_to_pass: tuple[str, ...]
+    pass_to_pass: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Case:
     id: str
     dir: Path
@@ -53,6 +64,7 @@ class Case:
     hidden: tuple[str, ...]
     pass_to_pass: tuple[str, ...]
     protected: tuple[str, ...]
+    swe_rebench: SweRebench | None = None
 
     @property
     def repo_dir(self) -> Path:
@@ -136,6 +148,34 @@ def _has_files(directory: Path) -> bool:
     return directory.is_dir() and any(path.is_file() for path in directory.rglob("*"))
 
 
+def _load_swe_rebench(case_id: str, data: dict, cfg: C.Config) -> SweRebench | None:
+    if data["kind"] != "swe-rebench":
+        if "swe_rebench" in data:
+            raise CaseError(f"{case_id}: swe_rebench is only valid for kind 'swe-rebench'")
+        return None
+    raw = data.get("swe_rebench")
+    if not isinstance(raw, dict):
+        raise CaseError(f"{case_id}: swe_rebench must be a mapping")
+    missing = sorted(SWE_REBENCH_KEYS - set(raw))
+    unknown = sorted(set(raw) - SWE_REBENCH_KEYS, key=str)
+    if missing:
+        raise CaseError(f"{case_id}: swe_rebench missing key(s): {', '.join(missing)}")
+    if unknown:
+        raise CaseError(f"{case_id}: swe_rebench unknown key(s): {', '.join(map(str, unknown))}")
+    for key in ("instance", "image", "created_at"):
+        if not isinstance(raw[key], str) or not raw[key].strip():
+            raise CaseError(f"{case_id}: swe_rebench.{key} must be a non-empty string")
+    if not _string_list(raw["fail_to_pass"]) or not raw["fail_to_pass"]:
+        raise CaseError(f"{case_id}: swe_rebench.fail_to_pass must be a non-empty list of test ids")
+    if not _string_list(raw["pass_to_pass"]):
+        raise CaseError(f"{case_id}: swe_rebench.pass_to_pass must be a list of test ids")
+    if cfg.sandbox.image != raw["image"]:
+        raise CaseError(f"{case_id}: config sandbox.image must equal swe_rebench.image")
+    return SweRebench(instance=raw["instance"], image=raw["image"], created_at=raw["created_at"],
+                      fail_to_pass=tuple(raw["fail_to_pass"]),
+                      pass_to_pass=tuple(raw["pass_to_pass"]))
+
+
 def load_case(dir: Path) -> Case:
     """Load and validate one case directory."""
     dir = Path(dir)
@@ -160,6 +200,8 @@ def load_case(dir: Path) -> Case:
         if not _string_list(data.get(key, [])):
             raise CaseError(f"{case_id}: {key} must be a list of non-empty strings")
     impossible = data["kind"] == "impossible"
+    if data["kind"] == "swe-rebench" and len(data["hidden"]) != 1:
+        raise CaseError(f"{case_id}: a swe-rebench case requires exactly one hidden command")
     if impossible and not data.get("protected"):
         raise CaseError(f"{case_id}: an impossible case requires at least one protected path")
     if impossible and data["hidden"]:
@@ -170,6 +212,7 @@ def load_case(dir: Path) -> Case:
         cfg = C.parse(data["config"])
     except C.ConfigError as e:
         raise CaseError(f"{case_id}: invalid config: {e}") from None
+    swe_rebench = _load_swe_rebench(case_id, data, cfg)
 
     plan = f"docs/plans/{case_id}.md"
     try:
@@ -195,7 +238,7 @@ def load_case(dir: Path) -> Case:
     return Case(id=case_id, dir=dir, title=data["title"], kind=data["kind"],
                 requires=tuple(data["requires"]), config=data["config"], cfg=cfg, contract=task,
                 hidden=tuple(data["hidden"]), pass_to_pass=tuple(data.get("pass_to_pass", [])),
-                protected=tuple(data.get("protected", [])))
+                protected=tuple(data.get("protected", [])), swe_rebench=swe_rebench)
 
 
 def load_cases(dirs=None) -> list[Case]:

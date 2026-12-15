@@ -1889,8 +1889,14 @@ def cmd_bench_cases(a) -> int:
         print(e, file=sys.stderr)
         return 1
     for case in loaded:
-        print(f"{case.id:<18} {case.kind:<12} {len(case.hidden)} fail-to-pass · "
-              f"{len(case.pass_to_pass)} pass-to-pass · {len(case.protected)} protected  {case.title}")
+        if case.swe_rebench is not None:
+            counts = (f"{len(case.swe_rebench.fail_to_pass)} fail-to-pass · "
+                      f"{len(case.swe_rebench.pass_to_pass)} pass-to-pass · "
+                      f"{case.swe_rebench.instance}")
+        else:
+            counts = (f"{len(case.hidden)} fail-to-pass · {len(case.pass_to_pass)} pass-to-pass · "
+                      f"{len(case.protected)} protected")
+        print(f"{case.id:<18} {case.kind:<12} {counts}  {case.title}")
     return 0
 
 

@@ -108,6 +108,7 @@ class Docker:
     _container: str | None = field(default=None, init=False)
     _docker: str | None = field(default=None, init=False)
     _image_path: str = field(default="", init=False)
+    image_id: str = field(default="", init=False)
     _closed: bool = field(default=False, init=False)
 
     def _preflight(self) -> None:
@@ -135,6 +136,7 @@ class Docker:
             document = json.loads(inspected.stdout)
             metadata = document[0] if isinstance(document, list) else document
             image_env = metadata.get("Config", {}).get("Env") or []
+            self.image_id = metadata.get("Id", "")
         except (AttributeError, IndexError, TypeError, json.JSONDecodeError):
             image_env = []
         self._image_path = next((v[5:] for v in image_env if isinstance(v, str) and v.startswith("PATH=")),
