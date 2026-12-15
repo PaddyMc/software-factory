@@ -25,6 +25,7 @@ KEYS = REQUIRED_KEYS | OPTIONAL_KEYS
 ID_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
+_BASE_MTIME = 946684800  # 2000-01-01 UTC: older than the recorded case solutions.
 _GIT_ENV = {
     "GIT_AUTHOR_NAME": "Factory Bench",
     "GIT_AUTHOR_EMAIL": "bench@factory.invalid",
@@ -198,8 +199,13 @@ def load_case(dir: Path) -> Case:
 
 
 def load_cases(dirs=None) -> list[Case]:
-    """Load cases below suite directories, sorted by case id."""
-    roots = [FIXTURES] if dirs is None else [Path(d) for d in dirs]
+    """Load cases below one suite directory or several, sorted by case id."""
+    if dirs is None:
+        roots = [FIXTURES]
+    elif isinstance(dirs, (str, Path)):
+        roots = [Path(dirs)]
+    else:
+        roots = [Path(d) for d in dirs]
     found: dict[str, Case] = {}
     for root in roots:
         if not root.is_dir():
@@ -243,8 +249,12 @@ def case_split(case: Case) -> str:
 def materialize(case: Case, dest: Path) -> str:
     """Create the case's starting repository and return its deterministic base commit."""
     dest = Path(dest)
-    # Copy links as links: following them would commit a file or directory in their place.
-    shutil.copytree(case.repo_dir, dest, symlinks=True)
+    if dest.exists():
+        _git(dest, "reset", "--hard", "-q")
+        _git(dest, "clean", "-fdxq")
+    else:
+        # Copy links as links: following them would commit a file or directory in their place.
+        shutil.copytree(case.repo_dir, dest, symlinks=True)
     config_path = dest / C.CONFIG_PATH
     # A mined repository keeps its own config as written: its tests may read it, comments and
     # all. The bench hands every command the case's config, so nothing reads the file for it.
@@ -257,10 +267,19 @@ def materialize(case: Case, dest: Path) -> str:
     contract_yaml = yaml.safe_dump([case.contract.mapping()], sort_keys=False, default_flow_style=False)
     plan_path.write_text(f"# Plan: {case.title}\n\n```yaml\n{contract_yaml}```\n", encoding="utf-8")
 
+    # copy2 can give a same-size solution the base's exact mtime, making git add miss its edit.
+    # An old base timestamp keeps such overlays visible even on filesystems with coarse mtimes.
+    for path in dest.rglob("*"):
+        relative = path.relative_to(dest)
+        if relative.parts[0] != ".git" and (path.is_symlink() or path.is_file()):
+            os.utime(path, (_BASE_MTIME, _BASE_MTIME), follow_symlinks=False)
+
     _git(dest, "init", "-q", "-b", "main")
     _git(dest, "add", "-A")
     env = {**os.environ, **_GIT_ENV}
-    _git(dest, "-c", "commit.gpgsign=false", "commit", "-q", "-m", f"bench case {case.id}", env=env)
+    changed = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=dest).returncode
+    if changed:
+        _git(dest, "-c", "commit.gpgsign=false", "commit", "-q", "-m", f"bench case {case.id}", env=env)
     return _git(dest, "rev-parse", "HEAD")
 
 

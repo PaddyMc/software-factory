@@ -1,0 +1,10 @@
+historical_task: loop-spec-t01
+base: 57e5ad2d43d11361f9813ca00dc4f21f0019171d
+reference: 23ec03a9849f924bf88d4176363612e6388e83b8
+extraction:
+- factory/
+- tests/
+- docs/spec/09-spec.txt
+- pyproject.toml
+- uv.lock
+heldout: 92d4db6a02161010418c26d4096843f55c3e4b246a09f9c6611902fea5f9682e

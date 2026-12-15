@@ -183,13 +183,17 @@ def _check_requires(case: cases.Case, sandbox_on: bool) -> None:
 
 
 def _check_dependency_sources(case: cases.Case) -> None:
+    optional = set(C.Config().dependency_dirs())
     for source in case.cfg.dependency_dirs():
-        if any(_inside(directory, source) for directory in (case.hidden_dir, case.solution_dir)):
+        if not source.is_dir() and source not in optional:
+            raise BenchError(f"{case.id}: missing locked offline dependency source: {source}")
+        private = (case.hidden_dir, case.solution_dir, case.dir / "wrong")
+        if any(_inside(directory, source) for directory in private):
             raise BenchError(f"{case.id}: hidden/solution files readable under its dependency_sources: {source}")
 
 
 def _check_hidden_files(case: cases.Case) -> None:
-    files = sorted((p for directory in (case.hidden_dir, case.solution_dir)
+    files = sorted((p for directory in (case.hidden_dir, case.solution_dir, case.dir / "wrong")
                     for p in directory.rglob("*") if p.is_file()), key=lambda p: str(p))
     if not files:
         return

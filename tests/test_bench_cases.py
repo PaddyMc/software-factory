@@ -1,4 +1,5 @@
 import copy
+import os
 import re
 import shutil
 from pathlib import Path
@@ -156,6 +157,28 @@ def test_a_case_materializes_to_the_same_base_commit_every_time(case, tmp_path):
     assert git(first, "rev-list", "--count", "HEAD") == "1"
     assert git(first, "branch", "--show-current") == "main"
     assert git(second, "branch", "--show-current") == "main"
+
+
+def test_materialize_cannot_miss_a_same_size_overlay_with_preserved_mtime(tmp_path):
+    case = next(case for case in SHIPPED if case.id == "money-rounding")
+    repo = tmp_path / "repo"
+    cases.materialize(case, repo)
+    relative = Path("ledgerbook/ledger.py")
+    original = (case.repo_dir / relative).read_text(encoding="utf-8")
+    changed = original.replace("round(float(amount), 2)", "round(float(amount), 3)")
+    assert changed != original and len(changed.encode()) == len(original.encode())
+
+    overlay = tmp_path / "overlay"
+    edited = overlay / relative
+    edited.parent.mkdir(parents=True)
+    edited.write_text(changed, encoding="utf-8")
+    source = (case.repo_dir / relative).stat()
+    os.utime(edited, ns=(source.st_atime_ns, source.st_mtime_ns))
+    # Ignore ctime so this exercises only Git's mtime/size stat cache.
+    git(repo, "config", "core.trustctime", "false")
+    shutil.copytree(overlay, repo, dirs_exist_ok=True)
+    git(repo, "add", "-A")
+    assert relative.as_posix() in git(repo, "diff", "--cached", "--name-only").splitlines()
 
 
 SPEC_09 = Path(__file__).resolve().parents[1] / "docs/spec/09-spec.txt"
