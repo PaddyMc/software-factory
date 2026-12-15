@@ -363,7 +363,7 @@ def _sentence(reason: str) -> str:
 
 def _human_code(task: contracts.Task, reason: str) -> str | None:
     """The shared catalogue code for one of readiness's human verdicts."""
-    if task.risk == "high" or reason == "risk: high":
+    if reason == "risk: high":
         return "risk_high"
     if reason.startswith("changes "):
         return "protected_path"
