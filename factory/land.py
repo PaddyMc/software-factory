@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import ci, config as C, contracts, gates as G, lander, prbody, sandbox as S, stack
+from . import ci, config as C, contracts, gates as G, handoff, lander, prbody, sandbox as S, stack
 from .db import DB, pid_alive
 from .pipeline import Stopped, git, remove_worktree
 from .stack import PR_NUMBER, comment
@@ -353,6 +353,110 @@ class Fixes:
             self.children[task.id] = child
             self.db.update(task.id, land_fixes=self.db.task(task.id)["land_fixes"] + 1)
             self.log(f"{task.id}: fixing {blocker} (pid {getattr(child, 'pid', '?')})")
+
+
+def _sentence(reason: str) -> str:
+    """Readiness's wording, made into a sentence without changing its wording."""
+    reason = reason.strip()
+    return reason if not reason or reason.endswith((".", "!", "?")) else reason + "."
+
+
+def _human_code(task: contracts.Task, reason: str) -> str | None:
+    """The shared catalogue code for one of readiness's human verdicts."""
+    if reason == "risk: high":
+        return "risk_high"
+    if reason.startswith("changes "):
+        return "protected_path"
+    if reason == "someone else pushed to it":
+        return "pushed"
+    if reason.startswith("targets "):
+        return "other_base"
+    if reason.startswith("held "):
+        return "hold_cap"
+    if reason.startswith("fixed "):
+        return "fix_cap"
+    return None
+
+
+def _fix_running(row, cfg: C.Config, fixes: Fixes | None) -> bool:
+    """Whether the blocker readiness reports has a live fix child behind it."""
+    if fix_blocker(row, cfg) is None:
+        return False
+    child = fixes.children.get(row["id"]) if fixes is not None else None
+    return bool((child is not None and child.poll() is None) or
+                (row["pid"] and pid_alive(row["pid"])))
+
+
+def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
+                    fetched: dict[str, handoff.Handoff], *, board: str,
+                    fixes: Fixes | None = None) -> dict[str, handoff.Handoff]:
+    """Judge open PRs into shared records, in the same bottom-up order as a land pass.
+
+    This is the reporting counterpart of ``run_pass``: it never changes the board or GitHub.  The
+    caller writes the returned records, so a dry run can use exactly the same judgement and wording.
+    """
+    parents = {}
+    for task, _row, pr in entries:
+        base = pr.get("baseRefName") or ""
+        parents[task.id] = base.removeprefix("factory/") if base.startswith("factory/") else None
+    records = dict(fetched)
+    judged: dict[str, handoff.Handoff] = {}
+    for entry in entries:
+        task, row, pr = entry
+        pr_head = pr.get("headRefOid") or row["candidate_sha"] or ""
+        head = row["candidate_sha"] or pr_head
+        link = pr.get("html_url") or row["pr_url"]
+        blocked_by = None
+        parent = parents.get(task.id)
+        seen = set()
+        while parent is not None and parent not in seen:
+            if records.get(parent) is not None and records[parent].state == "you":
+                blocked_by = parent
+                break
+            seen.add(parent)
+            parent = parents.get(parent)
+        verdict, why = readiness(row, task, pr, cfg)
+        code = "waits"
+        reason = _sentence(why or verdict)
+        next_step = None
+        if blocked_by is not None:
+            code = "blocked"
+            reason, next_step = handoff.describe(
+                code, task_id=task.id, head=head, pr_url=link, trunk=cfg.trunk,
+                blocker=blocked_by)
+        elif _fix_running(row, cfg, fixes):
+            code = "fixing"
+            reason = _sentence(why or row["note"] or "factory land is fixing it")
+        elif verdict == "human":
+            human_code = _human_code(task, why or "")
+            reviewed = any(review["outcome"].upper() == "MERGE"
+                           for review in _reviews_at(db, task.id, head))
+            if human_code in ("risk_high", "protected_path") and not reviewed:
+                reason = "the lander reviews it first and a person merges it."
+            elif human_code is not None:
+                code = human_code
+                reason, next_step = handoff.describe(
+                    code, task_id=task.id, head=pr_head if code == "pushed" else head,
+                    pr_url=link, trunk=cfg.trunk, base=pr.get("baseRefName"),
+                    path=(why or "").removeprefix("changes "),
+                    blocker=fix_blocker(row, cfg) or "",
+                    count=row["land_holds"] if code == "hold_cap" else row["land_fixes"],
+                    limit=cfg.land.max_holds if code == "hold_cap" else cfg.land.max_fixes)
+        elif verdict == "ready":
+            code = "ready"
+            reason, next_step = handoff.describe(
+                code, task_id=task.id, head=head, pr_url=link, trunk=cfg.trunk)
+        now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        record = handoff.Handoff(
+            task_id=task.id, head=head, state=handoff.CASES[code], code=code,
+            reason=reason, next_step=next_step, link=link,
+            blocks=tuple(handoff.stack_above(parents, task.id)), blocked_by=blocked_by,
+            since=now, board=board, checked_at=now,
+            counts=handoff.Counts(holds=(), fixes=0, no_verdict={}, refused=None))
+        record = handoff.carry(fetched.get(task.id), record)
+        records[task.id] = record
+        judged[task.id] = record
+    return judged
 
 
 def _hold(root: Path, db: DB, task_id: str, url: str, head: str, report: str, cfg: C.Config,
