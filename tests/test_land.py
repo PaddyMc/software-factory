@@ -632,8 +632,14 @@ def test_a_head_without_a_verdict_is_retried_at_most_twice(live_land, home, fake
     runs = open_db(home).conn.execute(
         "SELECT * FROM runs WHERE role='land' AND step='review' AND outcome='no_verdict'").fetchall()
     assert len(runs) == 2 and all(r["sha"] == head for r in runs)
+    # two verdict-less reviews make the head a person's (land-handoffs-t06), so the PR carries
+    # exactly the one land comment of its needs-you record -- never a second one
     pr = _github(fake_gh)["prs"]["factory/demo-t01"]
-    assert pr["state"] == "OPEN" and not pr["issue_comments"]
+    assert pr["state"] == "OPEN"
+    comments = [c["body"] for c in pr["issue_comments"]
+                if c["body"].startswith("<!-- factory-land ")]
+    assert len(comments) == 1
+    assert "## factory land: needs you" in comments[0]
 
 
 def test_a_merge_github_refuses_is_retried_without_a_new_review(live_land, home, fake_gh, monkeypatch, capsys):
