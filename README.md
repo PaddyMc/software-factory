@@ -67,7 +67,34 @@ If a task fails, `factory show <task-id>` shows each step's report and `factory 
 
 ## Run it on a devbox
 
-A box needs Linux, bubblewrap (`bwrap`), `uv`, `git`, an authenticated `gh`, the project's toolchain and cached dependencies, and the provider key for its configured models in the worker's environment. Keep `OPENROUTER_API_KEY` (or the configured provider's key) in the shell that starts the worker; agents never receive it.
+`factory deploy` provisions and bootstraps a Hetzner Cloud devbox for you. It spends real money and must be run by you, never by an agent. Add the provider to `.factory/config.yaml`; the other settings default to a `cx33` server named `factory-devbox` in `fsn1`, running Ubuntu 24.04:
+
+```yaml
+deploy:
+  provider: hetzner
+```
+
+Install Terraform or OpenTofu on your machine and make sure the public key at `~/.ssh/id_ed25519.pub` exists (or set `deploy.ssh_key`). Export `HCLOUD_TOKEN` with a Hetzner Cloud API token. For the box's GitHub login, create a fine-grained personal access token scoped to this repository with **Contents, Pull requests and Workflows read and write**, and **Actions, Checks and Commit statuses read**, then export it as `FACTORY_DEPLOY_GH_TOKEN`. Also export the key for each configured model provider. Then preview and apply:
+
+```bash
+export HCLOUD_TOKEN=...
+export FACTORY_DEPLOY_GH_TOKEN=...
+export OPENROUTER_API_KEY=sk-or-...   # or your configured provider's key
+factory deploy --dry-run              # render, init and plan; no box and no bootstrap
+factory deploy
+```
+
+The command prints the box's IPv4 address and the cloned repository path. It installs the dependencies, authenticates `gh`, writes the provider environment, clones the repository, installs the matching factory, checks bubblewrap and runs `factory sync`. Starting the worker remains a separate, deliberate step:
+
+```bash
+ssh factory@IPV4
+cd REPO
+factory start --budget USD
+```
+
+See [Deploying a devbox](docs/architecture.md#deploying-a-devbox) for the bootstrap and secret-handling details, defaults, re-runs and the web tunnel. To delete the server and its local board, run `factory deploy --destroy --yes`; its PRs stay on GitHub.
+
+For a by-hand setup instead, a box needs Linux, bubblewrap (`bwrap`), `uv`, `git`, an authenticated `gh`, the project's toolchain and cached dependencies, and the provider key for its configured models in the worker's environment. Keep `OPENROUTER_API_KEY` (or the configured provider's key) in the shell that starts the worker; agents never receive it.
 
 Clone the factory and install the factory itself as editable so a checkout update takes effect straight away. Then clone and prepare the target repository in the usual way:
 
