@@ -289,8 +289,9 @@ def test_land_waits_to_fix_a_stacked_pr_until_its_dependency_has_an_open_pr(fix_
 
 def test_land_stops_fixing_at_max_fixes(fix_land, home, fake_gh, monkeypatch, capsys):
     """A task stops getting fixes at land.max_fixes: still blocked, it takes the note `fixed N
-    times by factory land: fix it by hand or factory run TASK` and exactly one PR comment, and no
-    further fixes. --dry-run prints `would fix: BLOCKER`, or the same note when a task waits for
+    times by factory land: fix it by hand or factory run TASK`, one cap comment and one land
+    handoff comment, and no further fixes. --dry-run prints `would fix: BLOCKER`, or the human's
+    next step when a task waits for
     a human, and starts nothing. A fresh build resets the counter, as it does land_holds. An
     outstanding human review cannot erase a capped held task's marker and repeat its comment."""
     launched = _launches(monkeypatch, home)
@@ -339,22 +340,24 @@ def test_land_stops_fixing_at_max_fixes(fix_land, home, fake_gh, monkeypatch, ca
         "fixed 2 times by factory land: fix it by hand or factory run demo-t01"
     assert failed == [1]                                       # t05's first comment failed
     assert open_db(home).task("demo-t05")["note"] != land.fix_cap_note(open_db(home).task("demo-t05"))
-    assert not _github(fake_gh)["prs"]["factory/demo-t05"].get("issue_comments")
+    comments = _github(fake_gh)["prs"]["factory/demo-t05"]["issue_comments"]
+    assert len(comments) == 1 and comments[0]["body"].startswith("<!-- factory-land ")
     assert main(["land", "--no-sandbox"]) == 0                   # pass 2: t03's second fix
     assert [tid for tid, _ in launched] == ["demo-t02", "demo-t03", "demo-t03"]
     row05 = open_db(home).task("demo-t05")                     # the failed comment was retried
     assert row05["note"] == land.fix_cap_note(row05)
-    assert len(_github(fake_gh)["prs"]["factory/demo-t05"]["issue_comments"]) == 1
+    assert len(_github(fake_gh)["prs"]["factory/demo-t05"]["issue_comments"]) == 2
     assert main(["land", "--no-sandbox"]) == 0                   # pass 3: nothing left to fix
     assert [tid for tid, _ in launched] == ["demo-t02", "demo-t03", "demo-t03"]
 
     rows = _rows(home)
     assert [rows[tid]["land_fixes"] for tid in IDS] == [2, 2, 2, 0, 2]
-    for tid in ("demo-t01", "demo-t02", "demo-t03", "demo-t05"):  # one comment per maxed-out task
+    for tid in ("demo-t01", "demo-t02", "demo-t03", "demo-t05"):  # one cap and one handoff comment
         assert rows[tid]["note"] == land.fix_cap_note(rows[tid])
         comments = _github(fake_gh)["prs"][f"factory/{tid}"].get("issue_comments", [])
-        assert len(comments) == 1, (tid, comments)
-        assert "fixed" in comments[0]["body"] and "factory run" in comments[0]["body"]
+        assert len(comments) == 2, (tid, comments)
+        assert sum(c["body"].startswith("<!-- factory-land ") for c in comments) == 1
+        assert any("fixed" in c["body"] and "factory run" in c["body"] for c in comments)
     assert not _github(fake_gh)["prs"]["factory/demo-t04"].get("issue_comments")
 
     # a fresh build resets both counters; its old PR is closed, so the leftover branch can be claimed over

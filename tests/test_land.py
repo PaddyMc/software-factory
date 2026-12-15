@@ -682,7 +682,9 @@ def test_land_never_merges_off_the_trunk(live_land, home, fake_gh, monkeypatch):
     assert main(["land", "--no-sandbox"]) == 0
     assert not calls
     pr = _github(fake_gh)["prs"]["factory/demo-t01"]
-    assert pr["state"] == "OPEN" and not pr["issue_comments"]
+    assert pr["state"] == "OPEN"
+    assert len(pr["issue_comments"]) == 1
+    assert pr["issue_comments"][0]["body"].startswith("<!-- factory-land ")
     assert not [c for c in _github(fake_gh)["calls"] if "PUT" in c]
 
     # Even a pre-existing MERGE verdict cannot land into the configured release branch.
