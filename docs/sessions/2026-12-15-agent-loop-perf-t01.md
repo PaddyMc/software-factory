@@ -58,3 +58,22 @@ fix was needed for the non-reproducing failure; the required gates were rerun:
 - `uv run pytest -q` — **944 passed**
 - Exact three-test acceptance command — **3 passed**
 - `uv run --offline pytest -q tests/test_bench_cases.py` — **62 passed**
+
+## Attempt 3 CI fix
+
+Repeated execution reproduced the synthetic reference failure: `copytree` preserved an
+identical mtime on the same-size base and reference implementations, so Git occasionally
+committed only the reference's extra file and left the base implementation in the commit.
+`materialize` now gives starting-tree files a fixed old mtime before indexing them, without
+changing their bytes or deterministic commit IDs. A regression in
+`tests/test_bench_cases.py` fails with an empty cached diff before the fix and passes after it.
+
+Files changed by this fix: `factory/bench/cases.py`, `tests/test_bench_cases.py`, and this log.
+
+- New same-size preserved-mtime regression — **1 passed** (failed before the fix)
+- Exact synthetic CI test, 40 consecutive fresh runs — **40 passed**
+- Exact three-test acceptance command — **3 passed**
+- `uv run --offline pytest -q tests/test_bench_cases.py` — **63 passed**
+- `uv run --locked pytest -q -rs tests` — **945 passed**
+- `uv run --offline python -m py_compile factory/bench/cases.py tests/test_bench_cases.py` — **exit 0**
+- `git diff --check` — **exit 0**

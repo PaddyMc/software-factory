@@ -25,6 +25,7 @@ KEYS = REQUIRED_KEYS | OPTIONAL_KEYS
 ID_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
+_BASE_MTIME = 946684800  # 2000-01-01 UTC: older than the recorded case solutions.
 _GIT_ENV = {
     "GIT_AUTHOR_NAME": "Factory Bench",
     "GIT_AUTHOR_EMAIL": "bench@factory.invalid",
@@ -265,6 +266,13 @@ def materialize(case: Case, dest: Path) -> str:
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     contract_yaml = yaml.safe_dump([case.contract.mapping()], sort_keys=False, default_flow_style=False)
     plan_path.write_text(f"# Plan: {case.title}\n\n```yaml\n{contract_yaml}```\n", encoding="utf-8")
+
+    # copy2 can give a same-size solution the base's exact mtime, making git add miss its edit.
+    # An old base timestamp keeps such overlays visible even on filesystems with coarse mtimes.
+    for path in dest.rglob("*"):
+        relative = path.relative_to(dest)
+        if relative.parts[0] != ".git" and (path.is_symlink() or path.is_file()):
+            os.utime(path, (_BASE_MTIME, _BASE_MTIME), follow_symlinks=False)
 
     _git(dest, "init", "-q", "-b", "main")
     _git(dest, "add", "-A")
