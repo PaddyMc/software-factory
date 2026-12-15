@@ -308,7 +308,7 @@ Useful `run` flags:
 | Page | What it shows |
 |---|---|
 | `/` | The board: what needs you, counts, running tasks and every plan |
-| `/plans` | Every plan doc, with its tasks' statuses |
+| `/plans` | Search plan names, titles, repository-relative paths, or defined task IDs with `?q=…`; blank queries list every document and fold only fully merged or abandoned (held), unchanged, valid plans into a counted **Finished** group. Search reveals finished matches, and ID-only hits link to the task anchor. Whole-checkout totals, per-document counts and costs, and `Load plans` remain; invalid, changed, waiting-only, unloaded, and prose-only documents stay visible. |
 | `/plans/NAME` | The plan rendered, its contracts as task rows with their statuses, task ids and other plans linked, and a notice when the plan and the board disagree |
 | `/tasks/TASK` | The next step and note, contract, runs with their reports, and the last 200 log lines |
 | `/tasks/TASK/runs/RUN` | One agent run's transcript |

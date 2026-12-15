@@ -19,7 +19,7 @@ from collections import Counter
 from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
-from urllib.parse import quote, urlencode
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from html.parser import HTMLParser
 
 import pytest
@@ -2333,6 +2333,357 @@ def test_a_plan_deleted_during_discovery_is_skipped(home, repo, monkeypatch):
     status, _, body = _get(App(home, repo), "/plans")
     assert status == 200
     assert '<h1 class="lede">No plans yet.</h1>' in body
+
+
+# ------------------------------------ a searchable plan list (compact-status-t02)
+
+def _plan_doc(title, contracts=()):
+    """A plan doc whose level-1 heading is its title, with its contracts in one fence."""
+    return (f"# Plan: {title}\n\nProse.\n"
+            + (f"\n```yaml\n{''.join(contracts)}```\n" if contracts else ""))
+
+
+def _sync_doc(db, repo, plan, text):
+    """Write a plan doc, then load exactly the text the checkout now holds onto the board."""
+    _write_plan(repo, text, plan)
+    tasks = parse_text(text, plan)
+    db.sync({task.id: task for task in tasks})
+    return tasks
+
+
+def _plan_paths(body):
+    """Every listed plan row's repository-relative path, in the order the page lists them."""
+    return re.findall(r'<span class="plan-path">([^<]+)</span>', body)
+
+
+def _plan_row(body, name):
+    row = re.search(rf'<li id="plan-{name}">(.*?)</li>', body, re.S)
+    assert row, f"the page lists no plan row for {name}"
+    return row.group(1)
+
+
+def _q_input(body):
+    """The search field, whatever else the tag carries."""
+    field = re.search(r'<input\b[^>]*\bname="q"[^>]*>', body)
+    assert field, "the page has no q input"
+    return field.group(0)
+
+
+def _search_form(body):
+    """The form that submits q as a plain GET, so a search works without JavaScript."""
+    for form in re.findall(r"<form\b[^>]*>.*?</form>", body, re.S):
+        if 'name="q"' in form and 'method="post"' not in form:
+            return form
+    raise AssertionError("the page has no JavaScript-free form that submits q")
+
+
+def _clear_link(body):
+    """The link that drops the query and returns to the plain /plans route."""
+    return re.search(r'<a\b[^>]*href="/plans"[^>]*>\s*Clear\s*</a>', body)
+
+
+def _finished_group(body):
+    """/plans's one Finished group: (opening tag, inner html), or None while it's omitted."""
+    opening = re.search(r'<details\b[^>]*\bclass="[^"]*\bfinished\b[^"]*"[^>]*>', body)
+    if opening is None:
+        return None
+    depth, at, close = 1, opening.end(), None
+    while depth:
+        change = re.compile(r"<details\b[^>]*>|</details>").search(body, at)
+        assert change, "the Finished group never closes"
+        depth += -1 if change.group(0) == "</details>" else 1
+        at, close = change.end(), change
+    return opening.group(0), body[opening.end():close.start()]
+
+
+def _page_text(body):
+    """The page's wording with its tags stripped, so phrasing can be checked apart from markup."""
+    return re.sub(r"<[^>]+>", " ", body)
+
+
+def _group_summary(inner):
+    """The Finished group's summary as text, so its wording can be checked apart from markup."""
+    return re.sub(r"<[^>]+>", "", re.search(r"<summary>(.*?)</summary>", inner, re.S).group(1))
+
+
+def test_plans_search_matches_metadata_and_defined_task_ids(home, repo):
+    _board(home).close()
+    for name in ("finder", "notes", "deep", "zed"):
+        (repo / "docs/plans" / name).mkdir()
+    _write_plan(repo, _plan_doc("Finder workstream",
+                                [_contract("seek-t01"), _contract("seek-t02", depends=["seek-t01"])]),
+                "docs/plans/finder/finder.md")
+    # twin-t01 only mentions another plan's task, and only its goal says xylophone
+    _write_plan(repo, _plan_doc("Twin memo",
+                                [_contract("twin-t01", "Only the goal says xylophone",
+                                           depends=["seek-t01"])]),
+                "docs/plans/notes/twin.md")
+    _write_plan(repo, _plan_doc("Twin deep", [_contract("dup-t01")]), "docs/plans/deep/twin.md")
+    _write_plan(repo, _plan_doc("Zebra crossing", [_contract("zeta-t01")]), "docs/plans/zed/zed.md")
+    app = App(home, repo)
+    every = ["docs/plans/demo/demo.md", "docs/plans/finder/finder.md", "docs/plans/deep/twin.md",
+             "docs/plans/notes/twin.md", "docs/plans/zed/zed.md"]
+
+    # browsing keeps the ordinary list, with a search control that needs no JavaScript
+    status, _, browse = _get(app, "/plans")
+    assert status == 200 and _plan_paths(browse) == every
+    form = _search_form(browse)
+    label = re.search(r"<label\b[^>]*>(.*?)</label>", form, re.S)
+    field = _q_input(form)
+    assert label, "the search form has a Search plans label"
+    assert "Search plans" in label.group(1)
+    for_id = re.search(r'\bfor="([^"]+)"', label.group(0))
+    assert ((for_id is None and field in label.group(1))
+            or (for_id is not None and f'id="{for_id.group(1)}"' in field)), \
+        "the Search plans label names the q input"
+    assert re.search(r"[Nn]ame, title, path or task ID", form), "the hint says what matches"
+    assert (re.search(r"<button\b[^>]*>\s*Search\s*</button>", form)
+            or any('type="submit"' in tag and 'value="Search"' in tag
+                   for tag in re.findall(r"<input\b[^>]*>", form))), "the form submits itself"
+    assert not _clear_link(browse)
+
+    # a stem match, with two docs of one name ordered by path and each rendered once
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "twin"}))
+    assert _plan_paths(body) == ["docs/plans/deep/twin.md", "docs/plans/notes/twin.md"]
+    assert "2 of 5 plans" in _page_text(body)
+    assert body.count('<span class="plan-path">docs/plans/notes/twin.md</span>') == 1
+
+    # a title match in any case, with the query's surrounding whitespace trimmed
+    for query in ("Zebra", "ZEBRA", "  zebra  "):
+        _, _, body = _get(app, "/plans?" + urlencode({"q": query}))
+        assert _plan_paths(body) == ["docs/plans/zed/zed.md"], query
+        assert "1 of 5 plans" in _page_text(body)
+
+    # a repository-relative path match, a title's substring and a literal punctuated path
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "notes"}))
+    assert _plan_paths(body) == ["docs/plans/notes/twin.md"]
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "ebra"}))
+    assert _plan_paths(body) == ["docs/plans/zed/zed.md"]
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "docs/plans/zed/zed.md"}))
+    assert _plan_paths(body) == ["docs/plans/zed/zed.md"]
+
+    # a task id the plan defines, linked to that task's row on its plan page
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "demo-t02"}))
+    assert _plan_paths(body) == ["docs/plans/demo/demo.md"]
+    demo = _plan_row(body, "demo")
+    assert re.search(r'<a\b[^>]*href="/plans/demo#task-demo-t02"[^>]*>\s*demo-t02\s*</a>', demo)
+    # an id another plan only mentions doesn't pull that plan into the results
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "seek-t01"}))
+    assert _plan_paths(body) == ["docs/plans/finder/finder.md"]
+    # of several matching ids, the first in file order is the one shown
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "seek-t"}))
+    assert _plan_paths(body) == ["docs/plans/finder/finder.md"]
+    finder = _plan_row(body, "finder")
+    assert re.search(r'<a\b[^>]*href="/plans/finder#task-seek-t01"[^>]*>\s*seek-t01\s*</a>', finder)
+    assert "#task-seek-t02" not in finder
+
+    # a goal's prose, a glob and a regular expression all match nothing
+    for query in ("xylophone", "zed.*", "*.md"):
+        _, _, body = _get(app, "/plans?" + urlencode({"q": query}))
+        assert _plan_paths(body) == [], query
+        assert "No matching plans" in body
+
+    # absent or blank q keeps the ordinary list, with nothing to clear
+    for query in ("", "   "):
+        _, _, body = _get(app, "/plans?" + urlencode({"q": query}))
+        assert _plan_paths(body) == every
+        assert "No matching plans" not in body
+        assert not _clear_link(body)
+
+
+def test_plans_fold_only_finished_synced_documents(home, repo, monkeypatch):
+    for name in ("hold", "wait", "stale", "broken", "draft", "notes"):
+        (repo / "docs/plans" / name).mkdir()
+    db = open_db(home)
+    _sync_doc(db, repo, PLAN, (repo / PLAN).read_text())
+    _sync_doc(db, repo, "docs/plans/hold/hold.md", _plan_doc("Held", [_contract("hold-t01")]))
+    _sync_doc(db, repo, "docs/plans/wait/wait.md",
+              _plan_doc("Waiting", [_contract("wait-t01", depends=["wait-t99"])]))
+    _sync_doc(db, repo, "docs/plans/stale/stale.md",
+              _plan_doc("Stale", [_contract("stale-t01", "The goal the board loaded"),
+                                  _contract("stale-t02")]))
+    _sync_doc(db, repo, "docs/plans/broken/broken.md",
+              _plan_doc("Broken", [_contract("broken-t01")]))
+    # a doc that never reached the board, and rows under a path no doc has
+    _write_plan(repo, _plan_doc("Draft", [_contract("draft-t01")]), "docs/plans/draft/draft.md")
+    _add(db, [_contract("shadow-t01")], "docs/plans/shadow/shadow.md")
+    _write_plan(repo, _plan_doc("Shadow", [_contract("shadow-t01")]), "docs/plans/shadow.md")
+    _write_plan(repo, _plan_doc("Prose only"), "docs/plans/notes/prose.md")
+    db.close()
+    # one finished file changes after the board loaded it, and another stops parsing at all
+    _write_plan(repo, _plan_doc("Stale", [_contract("stale-t01", "A goal the board never loaded"),
+                                          _contract("stale-t02")]), "docs/plans/stale/stale.md")
+    _write_plan(repo, '# Plan: Broken\n\n```yaml\n- id: broken-t01\n  goal: "unterminated\n```\n',
+                "docs/plans/broken/broken.md")
+    app = App(home, repo)
+    every = ["docs/plans/broken/broken.md", "docs/plans/demo/demo.md", "docs/plans/draft/draft.md",
+             "docs/plans/hold/hold.md", "docs/plans/notes/prose.md", "docs/plans/shadow.md",
+             "docs/plans/stale/stale.md", "docs/plans/wait/wait.md"]
+
+    # while no row is merged or held, no Finished group is rendered at all
+    _, _, body = _get(app, "/plans")
+    assert _finished_group(body) is None
+    assert _plan_paths(body) == every
+
+    db = open_db(home)
+    for task_id, status in (("demo-t01", "merged"), ("demo-t02", "merged"), ("hold-t01", "abandoned"),
+                            ("stale-t01", "merged"), ("stale-t02", "merged"),
+                            ("broken-t01", "merged"), ("shadow-t01", "merged")):
+        db.update(task_id, status=status)
+    db.close()
+
+    # the board's rows are grouped once per request
+    grouped, real_groups = [], observe.plan_groups
+
+    def counting(db, rows):
+        grouped.append(rows)
+        return real_groups(db, rows)
+
+    monkeypatch.setattr(observe, "plan_groups", counting)
+    _, _, body = _get(app, "/plans")
+    assert len(grouped) <= 1
+
+    # only valid, unchanged docs whose own rows are all merged or held fold
+    assert _plan_paths(body) == ["docs/plans/broken/broken.md", "docs/plans/draft/draft.md",
+                                 "docs/plans/notes/prose.md", "docs/plans/shadow.md",
+                                 "docs/plans/stale/stale.md", "docs/plans/wait/wait.md"]
+    group = _finished_group(body)
+    assert group, "the merged and held plans share one Finished group"
+    opening, inner = group
+    assert not re.search(r"\sopen\b", opening), "the group starts closed"
+    group_id = re.search(r'\bid="([^"]*)"', opening)
+    assert group_id and group_id.group(1), "the group has a stable details id"
+    assert re.findall(r'<li id="plan-([^"]+)"', inner) == ["demo", "hold"]
+    assert re.search(r"\b2 finished plans\b", _group_summary(inner))
+    assert '<a class="plan-name" href="/plans/demo">demo</a>' in inner
+    assert "docs/plans/demo/demo.md" in inner
+    assert body.index(opening) > body.index('id="plan-wait"'), "the group follows the ordinary list"
+
+    # what stays visible keeps its status, counts and why it isn't folded
+    assert '<span class="plan-counts">0 of 1 merged, 1 waiting</span>' in _plan_row(body, "wait")
+    assert 'aria-label="1 waiting"' in _plan_row(body, "wait")
+    assert "Not on the board yet" in _plan_row(body, "draft")        # never loaded
+    assert "Not on the board yet" in _plan_row(body, "shadow")       # its rows are another path's
+    assert '<span class="plan-counts">2 of 2 merged</span>' in _plan_row(body, "stale")  # changed
+    assert "No task contracts" in _plan_row(body, "prose")
+    assert '<h2 id="h-plans">Plans <span class="count">8</span>' in body   # every doc still counts
+
+    # the same group, with the same id, takes in a plan that finishes later
+    db = open_db(home)
+    db.update("wait-t01", status="merged")
+    db.close()
+    _, _, body = _get(app, "/plans")
+    opening_again, inner_again = _finished_group(body)
+    assert re.search(r'\bid="([^"]*)"', opening_again).group(1) == group_id.group(1)
+    assert re.findall(r'<li id="plan-([^"]+)"', inner_again) == ["demo", "hold", "wait"]
+    assert re.search(r"\b3 finished plans\b", _group_summary(inner_again))
+
+
+def test_plans_search_reveals_finished_matches_and_clears(home, repo):
+    db = open_db(home)
+    _sync_doc(db, repo, PLAN, (repo / PLAN).read_text())
+    (repo / "docs/plans/live").mkdir()
+    _sync_doc(db, repo, "docs/plans/live/live.md", _plan_doc("Live", [_contract("live-t01")]))
+    db.close()
+    (repo / "docs/plans/draft").mkdir()
+    _write_plan(repo, _plan_doc("Draft", [_contract("draft-t01")]), "docs/plans/draft/draft.md")
+    db = open_db(home)
+    db.update("demo-t01", status="merged", cost_usd=1.5)
+    db.update("demo-t02", status="merged", cost_usd=0.5)
+    db.close()
+    app = App(home, repo)
+
+    # browsing folds the finished plan behind one closed, counted group
+    _, _, body = _get(app, "/plans")
+    assert _plan_paths(body) == ["docs/plans/draft/draft.md", "docs/plans/live/live.md"]
+    group = _finished_group(body)
+    assert group, "the finished plan folds behind one Finished group"
+    opening, inner = group
+    assert re.findall(r'<li id="plan-([^"]+)"', inner) == ["demo"]
+    assert re.search(r"\b1 finished plan\b", _group_summary(inner))
+    assert not re.search(r"\sopen\b", opening)
+
+    # a task id finds the finished plan directly, unfolded, with its counts, cost and id link
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "demo-t01"}))
+    assert '<main class="wrap" data-refresh="2">' in body
+    assert _plan_paths(body) == ["docs/plans/demo/demo.md"]
+    assert "1 of 3 plans" in _page_text(body)
+    assert _finished_group(body) is None, "a search reveals every match"
+    demo = _plan_row(body, "demo")
+    assert '<span class="plan-counts">2 of 2 merged</span>' in demo
+    assert '<span class="num">$2.00</span>' in demo
+    assert re.search(r'<a\b[^>]*href="/plans/demo#task-demo-t01"[^>]*>\s*demo-t01\s*</a>', demo)
+    assert _clear_link(body)
+
+    # so does the plan's name
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "Demo"}))
+    assert _plan_paths(body) == ["docs/plans/demo/demo.md"]
+
+    # Clear returns to the ordinary list, drafts included
+    _, _, body = _get(app, "/plans")
+    assert _plan_paths(body) == ["docs/plans/draft/draft.md", "docs/plans/live/live.md"]
+    assert re.findall(r'<li id="plan-([^"]+)"', _finished_group(body)[1]) == ["demo"]
+
+    # zero matches on a nonempty checkout, unlike a checkout with no plan docs at all
+    _, _, body = _get(app, "/plans?" + urlencode({"q": "nothing here"}))
+    assert _plan_paths(body) == []
+    assert "No matching plans" in body and "0 of 3 plans" in _page_text(body)
+    assert _clear_link(body)
+    for path in sorted((repo / "docs/plans").rglob("*.md"), reverse=True):
+        path.unlink()
+    for path in ("/plans", "/plans?" + urlencode({"q": "demo"})):
+        _, _, body = _get(app, path)
+        assert '<h1 class="lede">No plans yet.</h1>' in body
+        assert "No matching plans" not in body
+        assert "docs/plans/**/*.md" in body
+
+
+def test_plans_search_escapes_and_keeps_the_query(home, repo):
+    _board(home).close()
+    (repo / "docs/plans/amp").mkdir()
+    title = 'Amp & "quoted" 50% <b>work</b>'
+    _write_plan(repo, _plan_doc(title, [_contract("amp-t01")]), "docs/plans/amp/amp.md")
+    query = 'Amp & "quoted" 50%'
+    recording = Recording(exit_code=0, output="synced 2 tasks\n")
+    app = App(home, repo, launch=recording)
+    path = "/plans?" + urlencode({"q": query})
+
+    # the query matches the title, and both come back escaped
+    status, _, body = _get(app, path)
+    assert status == 200
+    assert _plan_paths(body) == ["docs/plans/amp/amp.md"]
+    assert "1 of 2 plans" in _page_text(body)
+    assert html.escape(title, quote=True) in body
+    assert query not in body
+    assert f'value="{html.escape(query, quote=True)}"' in _q_input(body)
+
+    # the live refresh repeats the same GET, and the query survives it
+    _, _, again = _get(app, path)
+    assert _plan_paths(again) == ["docs/plans/amp/amp.md"]
+    assert f'value="{html.escape(query, quote=True)}"' in again
+
+    # markup in the query is never markup in the page
+    bad = "<script>alert(1)</script>"
+    _, _, body = _get(app, "/plans?" + urlencode({"q": bad}))
+    assert "No matching plans" in body
+    assert bad not in body
+    assert html.escape(bad, quote=True) in body
+
+    # a search starts no job; only Load plans does, and it returns to the search
+    assert recording.calls == [] and not (home / "web" / "jobs").exists()
+    _, _, page = _get(app, path)
+    form = re.search(r'<form class="inline" method="post" action="/actions/sync">.*?</form>',
+                     page, re.S).group(0)
+    next_ = html.unescape(re.search(r'name="next" value="([^"]*)"', form).group(1))
+    destination = urlsplit(next_)
+    assert destination.path == "/plans"
+    assert parse_qs(destination.query)["q"] == [query]
+    status, headers, _ = _post(app, "sync", {"next": next_})
+    assert status == 303
+    location = urlsplit(headers["Location"])
+    assert location.path == "/plans"
+    assert parse_qs(location.query)["q"] == [query]
+    assert len(recording.calls) == 1
 
 
 # --------------------------------- links between plans and tasks (plan-pages-t03)
