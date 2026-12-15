@@ -34,7 +34,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | 27. [Land fixes what blocks a merge](docs/architecture.md#fixes). Done: `factory land` replays behind PRs without an agent and starts capped background fix flows for conflicts, failing CI and HOLDs; human review requests and cap handoffs stay with a person | — | — |
 | 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
 | 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
-| 30 | Find active work and search plans in [compact-status](docs/plans/compact-status.md). Shorter terminal output, searchable Plans and collapsed board cards. | small | 10, 17, 18 (shipped) |
+| ✓ | 30 | Find active work and search plans in [compact-status](docs/plans/compact-status.md). Done: [the web page](docs/architecture.md#the-web-page) starts every plan closed with progress and actions visible and links to searchable Plans; [factory status](docs/reference.md#commands) is compact by default, with `-v` or a named plan for the full listing. | small | 10, 17, 18 (shipped) |
 | 31 | Nothing checks a release end to end with real models before it is tagged: CI's end-to-end test is scripted, and the live smoke builds one function by hand and never lands or promotes. Planned: [tag-gate](docs/plans/tag-gate.md) | medium | 23 (shipped) |
 | 32 | Land doesn't say what it needs from you: a PR it leaves to a person gets one terse line in its terminal, `factory status`, the web page and other machines' lands never see it, and each machine counts holds and fixes on its own. Planned: [land-handoffs](docs/plans/land-handoffs.md) | medium | 18, 23, 27 (shipped), 30 |
 
@@ -374,6 +374,8 @@ On this repository's board (2026-11-30), 87 of 3,364 `run` calls were cut: 37 di
 - security-review's `secure` flow is offered in the template instead of being built in.
 
 ## 30. Compact status and searchable plans
+
+**Done.** [The web page](docs/architecture.md#the-web-page) starts every board plan closed with progress and actions in its summary, reveals all tasks from one toggle and links **Search plans** to `/plans`. [The `factory status` reference](docs/reference.md#commands) documents compact output, `-v` / `--verbose`, named plans and the unchanged full JSON selection.
 
 On 2026-12-14, `factory status` printed 167 tasks across 31 plans. Only 18 were moving or ready for attention. The web board repeats active tasks, and the Plans page mixes 14 finished plans into the list with no way to search.
 
