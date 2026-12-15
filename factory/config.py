@@ -51,18 +51,38 @@ class E2E:
         return ".rs" if self.language == "rust" else ".py"
 
 
+_BWRAP_PATH = ("~/.cargo/bin", "~/.local/bin")
+_BWRAP_ENV = {"CARGO_HOME": "~/.cargo", "RUSTUP_HOME": "~/.rustup",
+              "CARGO_TARGET_DIR": "{cache}/target", "UV_CACHE_DIR": "{cache}/uv"}
+_BWRAP_OFFLINE_ENV = {"CARGO_NET_OFFLINE": "true", "UV_OFFLINE": "1"}
+
+
 @dataclass(frozen=True)
 class SandboxConfig:
-    """What the bubblewrap sandbox exposes. `~` is the user's home, `{cache}` is $FACTORY_HOME/cache."""
+    """What a sandbox exposes. `~` is the user's home, `{cache}` is $FACTORY_HOME/cache."""
     ro_binds: tuple[str, ...] = ("~/.rustup", "~/.local/bin", "~/.local/share/uv")
     rw_binds: tuple[str, ...] = ("~/.cargo",)
     hide: tuple[str, ...] = ("~/.cargo/credentials", "~/.cargo/credentials.toml")
-    path: tuple[str, ...] = ("~/.cargo/bin", "~/.local/bin")
-    env: dict[str, str] = field(default_factory=lambda: {
-        "CARGO_HOME": "~/.cargo", "RUSTUP_HOME": "~/.rustup",
-        "CARGO_TARGET_DIR": "{cache}/target", "UV_CACHE_DIR": "{cache}/uv"})
-    offline_env: dict[str, str] = field(default_factory=lambda: {"CARGO_NET_OFFLINE": "true", "UV_OFFLINE": "1"})
+    path: tuple[str, ...] | None = None
+    env: dict[str, str] | None = None
+    offline_env: dict[str, str] | None = None
     cache_dirs: tuple[str, ...] = ("target", "uv")
+    image: str | None = None                 # a local Docker image; selects the Docker sandbox
+    mount: str | None = None                 # a second, absolute worktree mount inside that image
+
+    def __post_init__(self) -> None:
+        """Docker gets no bubblewrap path or environment unless the config supplies one."""
+        object.__setattr__(self, "path", self.path if self.path is not None else
+                           (() if self.image is not None else _BWRAP_PATH))
+        object.__setattr__(self, "env", self.env if self.env is not None else
+                           ({} if self.image is not None else dict(_BWRAP_ENV)))
+        object.__setattr__(self, "offline_env", self.offline_env if self.offline_env is not None else
+                           ({} if self.image is not None else dict(_BWRAP_OFFLINE_ENV)))
+        if self.mount is not None:
+            if self.image is None:
+                raise ConfigError("sandbox.mount requires sandbox.image")
+            if not Path(self.mount).is_absolute():
+                raise ConfigError("sandbox.mount must be an absolute path inside the container")
 
 
 @dataclass(frozen=True)
@@ -297,6 +317,9 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
             v = _dict(s, key, "sandbox")
             if v is not None:
                 skw[key] = v
+        for key in ("image", "mount"):
+            if s.get(key) is not None:
+                skw[key] = str(s[key])
         kw["sandbox"] = SandboxConfig(**skw)
     return Config(**kw)
 
