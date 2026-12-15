@@ -205,7 +205,7 @@ def from_json(text: str) -> Counts | Handoff | Instance:
 
 
 def _carried_counts(old: Counts, new: Counts) -> Counts:
-    held = sorted({*old.holds, *new.holds})
+    held = list(dict.fromkeys((*old.holds, *new.holds)))
     while len(held) < max(len(old.holds), len(new.holds)) and held:
         # Legacy boards can know how many holds happened without naming every old head.
         held.append(held[-1])
