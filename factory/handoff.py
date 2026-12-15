@@ -156,6 +156,7 @@ def describe(code: str, **facts) -> tuple[str, str | None]:
     values["head"] = str(facts.get("head") or facts.get("trunk_sha") or "")[:12]
     values["pr"] = _pr_name(facts.get("pr_url"))
     values.setdefault("trunk", "")
+    values.setdefault("path", "a protected path")
     values["checks"] = facts.get("checks") or ", ".join(
         name for name, _link in facts.get("trunk_failed") or ())
     values["commit"] = facts.get("commit") or facts.get("trunk_commit") or ""
@@ -204,7 +205,7 @@ def from_json(text: str) -> Counts | Handoff | Instance:
 
 
 def _carried_counts(old: Counts, new: Counts) -> Counts:
-    held = list(dict.fromkeys((*old.holds, *new.holds)))
+    held = sorted({*old.holds, *new.holds})
     while len(held) < max(len(old.holds), len(new.holds)) and held:
         # Legacy boards can know how many holds happened without naming every old head.
         held.append(held[-1])

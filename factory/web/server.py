@@ -438,7 +438,7 @@ class App:
                     return self._error(404, "Page not found.", f"{task_id} isn't on this board")
                 page = views.task(db, self.home, self.project, self.port, task_id, self.token,
                                   self._notice_job(request_path),
-                                  plan_links=self._plan_links()).encode()
+                                  plan_links=self._plan_links(), cfg=self.config).encode()
             finally:
                 db.close()
             return self._response(200, "text/html; charset=utf-8", page)
