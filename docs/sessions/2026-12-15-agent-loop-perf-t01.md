@@ -45,3 +45,16 @@ The locked acceptance test file was not modified.
 - `uv run --offline pytest -q tests/test_loop_perf_cases.py::test_missing_prerequisites_are_named_before_any_model_call tests/test_bench.py::test_parallel_cells_run_at_once_and_all_finish tests/test_bench.py::test_parallel_runs_keep_to_the_budget tests/test_bench.py::test_a_crashed_cell_process_is_recorded_as_an_error tests/test_bench_mine.py::test_mined_cells_write_only_a_private_copy_of_the_dependency_cache` — **5 passed**
 - `uv run pytest -q` — **944 passed**
 - `git diff --check` — **exit 0**
+
+## Attempt 2 gate revalidation
+
+The reported synthetic wrong-answer failure was reproduced as a passing test in
+isolation and within the complete locked file. Inspection confirmed that the
+exporter emits distinct base, reference, and wrong implementations. No source
+fix was needed for the non-reproducing failure; the required gates were rerun:
+
+- `uv run --offline pytest -q tests/test_loop_perf_cases.py::test_a_synthetic_case_rejects_its_wrong_answer_offline` — **1 passed**
+- `uv run --offline pytest -q tests/test_loop_perf_cases.py` — **6 passed**
+- `uv run pytest -q` — **944 passed**
+- Exact three-test acceptance command — **3 passed**
+- `uv run --offline pytest -q tests/test_bench_cases.py` — **62 passed**
