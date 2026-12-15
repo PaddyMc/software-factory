@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 CONFIG_PATH = ".factory/config.yaml"
 E2E_LANGUAGES = ("rust", "python")
-ROLES = ("plan", "test", "build", "review", "verify", "select", "land")
+ROLES = ("plan", "test", "build", "review", "verify", "select", "land", "release")
 
 
 class ConfigError(ValueError):

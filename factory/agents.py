@@ -30,10 +30,12 @@ from .tools import READ_CAP, PathGuard, ToolLog, denied_pattern, diff_tool, read
 
 OVERRIDE_DIR = ".factory/agents"                 # per-repository prompt overrides, in the main checkout
 ROLE_FILES = {"plan": "planner", "test": "tester", "build": "builder", "review": "reviewer", "verify": "verifier",
-              "select": "selector", "land": "lander"}
+              "select": "selector", "land": "lander", "release": "releaser"}
 _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 _VERDICT = re.compile(r"^VERDICT:\s*(APPROVE|CHANGES)\s*$", re.M)
 _LAND_VERDICT = re.compile(r"VERDICT:\s*(MERGE|HOLD)\b")
+_RELEASE_VERDICT = re.compile(r"VERDICT:\s*(PROMOTE|HOLD)\b")
+_RELEASE_NOTES = re.compile(r"^##[ \t]+Release notes[ \t]*\r?\n(.*?)(?=^#{1,2}[ \t]+|\Z)", re.M | re.S)
 _CHOICE = re.compile(r"^CHOICE:\s*(\d+)\s*$", re.M)
 DEFAULT_MODEL = "openrouter:z-ai/glm-5.3"
 PROVIDER_KEYS = {"openrouter": "OPENROUTER_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
@@ -41,7 +43,7 @@ PROVIDER_KEYS = {"openrouter": "OPENROUTER_API_KEY", "anthropic": "ANTHROPIC_API
 
 @dataclass
 class Ctx:
-    task: Task
+    task: Task | None
     worktree: Path
     base_sha: str
     attempt: int
@@ -101,6 +103,18 @@ def parse_land_verdict(text: str) -> str | None:
     """The last MERGE/HOLD verdict in a lander's report, or None when it gave no verdict."""
     found = _LAND_VERDICT.findall(text)
     return found[-1] if found else None
+
+
+def parse_release_verdict(text: str) -> str | None:
+    """The last PROMOTE/HOLD verdict in a releaser's report, or None when it gave no verdict."""
+    found = _RELEASE_VERDICT.findall(text)
+    return found[-1] if found else None
+
+
+def parse_release_notes(text: str) -> str:
+    """The Release notes section without its heading, or an empty string when the report has none."""
+    found = _RELEASE_NOTES.search(text)
+    return found.group(1).strip() if found else ""
 
 
 def has_verdict(text: str) -> bool:
@@ -293,7 +307,7 @@ def role_models(root: Path, override: str | None = None, cfg: Config | None = No
     """The original four roles, for callers not running a flow; optional steps use `flow_models`."""
     cfg = cfg or Config()
     return {role: role_model(root, role, cfg, override) for role in ROLE_FILES
-            if role not in ("test", "select", "land")}
+            if role not in ("test", "select", "land", "release")}
 
 
 def step_model(root: Path, step: Step, cfg: Config, override: str | None = None) -> str:
@@ -360,6 +374,8 @@ REASK = ("Your review ended without a VERDICT line. Reply with your report in th
          "ending with exactly one line: VERDICT: APPROVE or VERDICT: CHANGES.")
 LAND_REASK = ("Your review ended without a VERDICT line. Reply with your report in the format your instructions give,\n"
               "ending with exactly one line: VERDICT: MERGE or VERDICT: HOLD.")
+RELEASE_REASK = ("Your review ended without a VERDICT line. Reply with your report in the format your instructions give,\n"
+                 "ending with exactly one line: VERDICT: PROMOTE or VERDICT: HOLD.")
 # The closing message of a test step that ran out of model calls after writing tests. Without it the try is
 # discarded before its tests are checked, however close they were (land-fix-t01's first try had every named
 # test red at step 103 of 110).
@@ -601,8 +617,8 @@ class LangChainRoles:
         steps = step_limit(step, self.cfg, meta)
         parts = [                                    # (text, per_task): per-task parts stay out of the version
             (instructions.strip(), False),
-            (contract_block(ctx.task), True),
-            (project_rules(self.cfg, tester=step.kind == "test"), False),
+            (contract_block(ctx.task) if step.kind != "release" else "", True),
+            (project_rules(self.cfg, tester=step.kind == "test") if step.kind != "release" else "", False),
             (f"Today: {dt.date.today().isoformat()}. Worktree root is the tools' working directory.", True),
             (_repo_guidance(ctx.worktree, self.cfg.guidance), False),
         ]
@@ -701,9 +717,10 @@ class LangChainRoles:
             ctx.log(tag, f"⚠ stopped: {out.stopped} after {out.steps} steps (raise max_steps for this role in .factory/config.yaml)")
             ctx.record({"type": "stopped", "reason": out.stopped, "steps": out.steps})
         verdict_call_failed = False
-        missing_verdict = (parse_land_verdict(out.text) is None if step.kind == "land"
+        missing_verdict = (parse_release_verdict(out.text) is None if step.kind == "release"
+                           else parse_land_verdict(out.text) is None if step.kind == "land"
                            else not has_verdict(out.text))
-        if step.kind in ("review", "land") and out.stopped == "step limit" and missing_verdict:
+        if step.kind in ("review", "land", "release") and out.stopped == "step limit" and missing_verdict:
             conversation = [*carried, *history]
             reply = self._verdict_call(model, tools, system, trimmer.view(conversation) if trimmer else conversation,
                                        out, tag, ctx)
@@ -712,10 +729,11 @@ class LangChainRoles:
                 history[:] = _answered(history)
                 history.extend([HumanMessage(VERDICT_CALL), reply])
             ctx.progress(out.steps, steps, out.tokens_in, out.tokens_out, out.cost_usd, out.refused)
-        missing_verdict = (parse_land_verdict(out.text) is None if step.kind == "land"
+        missing_verdict = (parse_release_verdict(out.text) is None if step.kind == "release"
+                           else parse_land_verdict(out.text) is None if step.kind == "land"
                            else not has_verdict(out.text))
-        if step.kind in ("review", "land") and missing_verdict and not verdict_call_failed:
-            reask = LAND_REASK if step.kind == "land" else REASK
+        if step.kind in ("review", "land", "release") and missing_verdict and not verdict_call_failed:
+            reask = (RELEASE_REASK if step.kind == "release" else LAND_REASK if step.kind == "land" else REASK)
             out.reasked = True
             self._reask(ctx, tag, out, history, spec, tools, system, trimmer, steps, reask)
         if step.kind == "test" and out.stopped == "step limit" and log is not None and log.written:
@@ -747,6 +765,8 @@ class LangChainRoles:
             out.verdict = parse_verdict(out.text)
         elif step.kind == "land":
             out.verdict = parse_land_verdict(out.text)
+        elif step.kind == "release":
+            out.verdict = parse_release_verdict(out.text)
         return out
 
     def _verdict_call(self, model, tools, system: str, messages: list, out: Output, tag: str, ctx: Ctx) -> AIMessage | None:
@@ -848,6 +868,9 @@ class LangChainRoles:
         if step.kind == "land":
             tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha)
             return tools, f"Review task {ctx.task.id}'s PR at its head. Start with git_diff(stat=True).", None
+        if step.kind == "release":
+            tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha)
+            return tools, "Review the promotion. Start with git_diff(stat=True).", None
         if step.kind == "review":
             tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha)
             if step.prove:
