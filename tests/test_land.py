@@ -290,7 +290,7 @@ def test_dry_run_prints_each_open_pr_and_changes_nothing(land_repo, home, fake_g
     lines = _pr_lines(text)
     assert [l.split()[0] for l in lines] == list(OPEN)
     _shape(lines[0], "alpha-t02", "ready", "https://github.test/pr/1")
-    _shape(lines[1], "alpha-t01", "waits for a human: changes .factory/config.yaml",
+    _shape(lines[1], "alpha-t01", "waits: the lander reviews it first and a person merges it.",
            "https://github.test/pr/2")
     _shape(lines[2], "alpha-t03", "waits: stacked on alpha-t02", "https://github.test/pr/3")
     _shape(lines[3], "zoo-t01", f"waits: changes_requested: {ZOO_NOTE}", "https://github.test/pr/4")
@@ -389,7 +389,7 @@ def test_a_behind_pr_waits_for_the_replay_land_makes(land_repo, home, fake_gh, c
     out = capsys.readouterr()
     lines = _pr_lines(out.out + out.err)
     _shape(lines[0], "alpha-t02", f"waits: behind {TRUNK} (land replays it)", "https://github.test/pr/1")
-    _shape(lines[1], "alpha-t01", "waits for a human: changes .factory/config.yaml",
+    _shape(lines[1], "alpha-t01", "waits: the lander reviews it first and a person merges it.",
            "https://github.test/pr/2")
 
 
@@ -682,7 +682,9 @@ def test_land_never_merges_off_the_trunk(live_land, home, fake_gh, monkeypatch):
     assert main(["land", "--no-sandbox"]) == 0
     assert not calls
     pr = _github(fake_gh)["prs"]["factory/demo-t01"]
-    assert pr["state"] == "OPEN" and not pr["issue_comments"]
+    assert pr["state"] == "OPEN"
+    assert len(pr["issue_comments"]) == 1
+    assert pr["issue_comments"][0]["body"].startswith("<!-- factory-land ")
     assert not [c for c in _github(fake_gh)["calls"] if "PUT" in c]
 
     # Even a pre-existing MERGE verdict cannot land into the configured release branch.

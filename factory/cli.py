@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -14,7 +15,8 @@ import webbrowser
 from pathlib import Path
 
 from . import config as C
-from . import claims, contracts, deploy, factory_home, github, land, promote, repo_root, scheduler, version
+from . import claims, contracts, deploy, factory_home, github, handoff, land, landstate, promote, repo_root
+from . import scheduler, version
 from . import gates as G
 from . import prbody
 from . import sandbox as S
@@ -806,6 +808,176 @@ def _claim_land(home: Path) -> bool:
     return False
 
 
+def _land_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+class _LandHandoffs:
+    """The shared records and notifications around land's existing judgement and merge pass."""
+
+    def __init__(self, root: Path, home: Path, db, cfg: C.Config, ordered: list[contracts.Task],
+                 fixes: land.Fixes, watching: bool, poll: int | None):
+        self.root, self.home, self.db, self.cfg = root, home, db, cfg
+        self.fixes = fixes
+        self.board = claims.board_id(home)
+        self.order = [task.id for task in ordered]
+        self.watching, self.poll = watching, poll if poll is not None else 120
+        self.started_at = _land_now()
+        self.trunk = land.TrunkState("none", self._head())
+        self.snapshot = landstate.Snapshot()
+        self.previous: dict[str, handoff.Handoff] = {}
+        self.last_reminder: dt.datetime | None = None
+        self.failed = False
+
+    def _head(self) -> str:
+        try:
+            return land.git(self.root, "rev-parse", self.cfg.trunk).strip()
+        except Exception:
+            return ""
+
+    def _failure(self, error: Exception) -> None:
+        """Reporting is best-effort, and one broken shared ref must not flood every watch pass."""
+        if self.failed:
+            return
+        self.failed = True
+        land.event(f"land handoff: {type(error).__name__}: {error}")
+
+    def fetch(self) -> landstate.Snapshot:
+        self.failed = False
+        try:
+            return landstate.fetch(self.root)
+        except Exception as e:
+            self._failure(e)
+            return landstate.Snapshot()
+
+    def _instance(self, *, stop_reason: str | None = None) -> handoff.Instance:
+        stopped_at = _land_now() if stop_reason is not None else None
+        return handoff.Instance(
+            board=self.board, host=socket.gethostname(), pid=os.getpid(), watching=self.watching,
+            poll=self.poll, started_at=self.started_at, checked_at=_land_now(),
+            stopped_at=stopped_at, stop_reason=stop_reason, trunk=self.cfg.trunk,
+            trunk_sha=self.trunk.sha, trunk_state=self.trunk.state,
+            trunk_failed=tuple((name if name.startswith("factory /") else f"factory / {name}", "")
+                               for name in self.trunk.failed), trunk_since=None,
+            trunk_commit="", promotion_url=None, promotion_tasks=0)
+
+    def _write_instance(self, instances: dict[str, handoff.Instance],
+                        *, stop_reason: str | None = None) -> None:
+        try:
+            instances[self.board] = landstate.write_board(
+                self.root, self._instance(stop_reason=stop_reason))
+        except Exception as e:
+            self._failure(e)
+
+    def publish(self, fetched: landstate.Snapshot, entries: list[tuple],
+                closed: set[str]) -> landstate.Snapshot:
+        """Write this pass's records, then cache the complete fetched-and-written snapshot."""
+        records = dict(fetched.tasks)
+        try:
+            judged = land.handoff_records(
+                self.db, self.cfg, entries, fetched.tasks, board=self.board, fixes=self.fixes)
+        except Exception as e:
+            self._failure(e)
+            judged = {}
+        for task_id, record in judged.items():
+            old = fetched.tasks.get(task_id)
+            try:
+                written = landstate.write_task(
+                    self.root, task_id, lambda current, record=record: handoff.carry(current, record))
+                records[task_id] = written
+            except Exception as e:
+                self._failure(e)
+                continue
+            changed = old is None or (old.state, old.code, old.reason) != \
+                (written.state, written.code, written.reason)
+            if changed and (written.state == "you" or (old is not None and old.state == "you")):
+                try:
+                    landstate.sync_comment(self.root, written.link, written)
+                except Exception as e:
+                    self._failure(e)
+        for task_id in sorted(closed):
+            if task_id not in records:
+                continue
+            try:
+                landstate.delete_task(self.root, task_id)
+                records.pop(task_id, None)
+            except Exception as e:
+                self._failure(e)
+        try:
+            self.trunk = land.trunk_state(self.root, self.cfg)
+        except Exception as e:
+            self._failure(e)
+        instances = dict(fetched.instances)
+        self._write_instance(instances)
+        self.snapshot = landstate.Snapshot(tasks=records, instances=instances)
+        try:
+            landstate.cache(self.db, self.snapshot, _land_now())
+        except Exception as e:
+            self._failure(e)
+        return self.snapshot
+
+    def finish(self, reason: str) -> None:
+        """A signal or exception is shared before the land process exits."""
+        instances = dict(self.snapshot.instances)
+        self._write_instance(instances, stop_reason=reason)
+        self.snapshot = landstate.Snapshot(tasks=self.snapshot.tasks, instances=instances)
+
+    def _block(self, record: handoff.Handoff) -> None:
+        lines = handoff.render(record, record.link)
+        land.event(lines[0])
+        for line in lines[1:]:
+            print(line, flush=True)
+
+    def announce(self, snapshot: landstate.Snapshot) -> None:
+        """Print changes once across watch passes, whoever wrote the shared record."""
+        current = snapshot.tasks
+        order = self.order + sorted(set(current) - set(self.order))
+        for task_id in order:
+            record = current.get(task_id)
+            old = self.previous.get(task_id)
+            if record is not None and record.state == "you" and (
+                    old is None or old.state != "you" or
+                    (old.code, old.reason) != (record.code, record.reason)):
+                self._block(record)
+            elif record is not None and old is not None and old.state == "you" and \
+                    record.state != "you":
+                land.event(f"{task_id}: no longer needs you ({record.state})")
+        for task_id, old in self.previous.items():
+            if old.state == "you" and task_id not in current:
+                land.event(f"{task_id}: no longer needs you (merged)")
+        self.previous = dict(current)
+        needs = [current[task_id] for task_id in order
+                 if task_id in current and current[task_id].state == "you"]
+        now = dt.datetime.now(dt.timezone.utc)
+        if not needs:
+            self.last_reminder = None
+            return
+        if self.last_reminder is not None and (now - self.last_reminder).total_seconds() < 30 * 60:
+            return
+        names = []
+        for record in needs:
+            try:
+                since = dt.datetime.fromisoformat(record.since)
+                if since.tzinfo is None:
+                    since = since.replace(tzinfo=dt.timezone.utc)
+                minutes = max(0, int((now - since).total_seconds() // 60))
+            except (TypeError, ValueError):
+                minutes = 0
+            names.append(f"{record.task_id} ({minutes}m)")
+        land.event(f"still needs you: {', '.join(names)}: factory status lists them")
+        self.last_reminder = now
+
+    def summary(self) -> None:
+        """A one-shot pass ends with everything in its selected plans that needs a person."""
+        needs = [self.snapshot.tasks[task_id] for task_id in self.order
+                 if task_id in self.snapshot.tasks and self.snapshot.tasks[task_id].state == "you"]
+        if not needs:
+            land.event("nothing needs you")
+            return
+        for record in needs:
+            self._block(record)
+
+
 def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> int:
     """Run real land passes under the board lock; dry-run never reaches this path."""
     from .pipeline import Stopped
@@ -815,6 +987,7 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
         return 1
     db = open_db(home)
     fixes = land.Fixes(db, root, cfg, scheduler.default_launch(root), log=land.event)
+    sharing = _LandHandoffs(root, home, db, cfg, ordered, fixes, a.watch, a.poll)
     reasons: dict[str, str] = {}
     refused = False
     previous = None
@@ -827,11 +1000,9 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
     except ValueError:
         pass                         # a caller embedded off the main thread can't install handlers
 
-    def one_pass() -> land.PassResult:
-        if a.watch:
-            fixes.reap()
-        _refresh(db)                 # exactly the refresh factory status --refresh performs
+    def collect() -> tuple[list[tuple], set[str]]:
         entries = []
+        closed = set()
         for task in ordered:
             row = db.task(task.id)
             if row is None or not row["pr_url"]:
@@ -839,11 +1010,35 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
             pr = _pr_state(row["pr_url"])
             if pr.get("state") == "OPEN":
                 entries.append((task, row, pr))
+            elif pr.get("state") in ("MERGED", "CLOSED"):
+                closed.add(task.id)
+        return entries, closed
+
+    def one_pass() -> land.PassResult:
+        fetched = sharing.fetch()       # every pass reads the shared records before it judges
+        if a.watch:
+            fixes.reap()
+        _refresh(db)                 # exactly the refresh factory status --refresh performs
+        entries, _ = collect()
         if not entries:
             land.event("no open factory PRs")
         result = land.run_pass(db, root, home, cfg, entries, refresh=lambda: _refresh(db),
                                model=a.model, no_sandbox=a.no_sandbox, log=land.event, reasons=reasons)
         fixes.start(entries)
+        try:
+            current, closed = collect()
+        except Exception as e:
+            sharing._failure(e)
+            current, closed = entries, set()
+        before = {task.id: row["candidate_sha"] for task, row, _ in entries}
+        replayed = []
+        for task, row, pr in current:
+            if task.id in before and before[task.id] != row["candidate_sha"]:
+                pr = {**pr, "headRefOid": row["candidate_sha"]}
+            replayed.append((task, row, pr))
+        snapshot = sharing.publish(fetched, replayed, closed)
+        if a.watch:
+            sharing.announce(snapshot)
         return result
 
     try:
@@ -860,15 +1055,19 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
                 except Exception as e:
                     land.event(f"promote failed: {type(e).__name__}: {e}")
             if not a.watch:
+                sharing.summary()
                 return 1 if refused else 0
             poll = a.poll if a.poll is not None else 120
             land.event(f"next land pass in {poll:g}s")
             time.sleep(poll)
     except (KeyboardInterrupt, Stopped):
+        sharing.finish("stopped")
         land.event("factory land stopped")
         return 1 if refused else 0
     except Exception as e:
-        land.event(f"factory land failed: {type(e).__name__}: {e}")
+        reason = f"{type(e).__name__}: {e}"
+        sharing.finish(reason)
+        land.event(f"factory land failed: {reason}")
         return 1
     finally:
         db.close()
@@ -906,6 +1105,11 @@ def cmd_land(a) -> int:
         return _land_live(a, root, cfg, ordered)
 
     home = factory_home()
+    try:
+        fetched = landstate.fetch(root)
+    except Exception as e:
+        land.event(f"land handoff: {type(e).__name__}: {e}")
+        fetched = landstate.Snapshot()
     if not (home / "factory.db").is_file():
         print("no open factory PRs")
         return 0
@@ -917,30 +1121,40 @@ def cmd_land(a) -> int:
                "none": "no checks yet"}[state.state]
     print(f"trunk {cfg.trunk} at {state.sha[:12]}: {summary}")
     db = open_db(home, readonly=True)
-    printed = 0
+    entries = []
     try:
         for task in ordered:
             row = db.task(task.id)
             if row is None or not row["pr_url"]:
                 continue
             pr = _pr_state(row["pr_url"])
-            if pr.get("state") != "OPEN":
-                continue
+            if pr.get("state") == "OPEN":
+                entries.append((task, row, pr))
+        records = land.handoff_records(db, cfg, entries, fetched.tasks, board="")
+        for task, row, pr in entries:
+            record = records[task.id]
             verdict, reason = land.readiness(row, task, pr, cfg)
             blocker = land.fix_blocker(row, cfg)
             if verdict == "waits" and reason == f"behind {cfg.trunk}":
                 reason = f"{reason} (land replays it)"
-            if verdict == "waits" and blocker is not None and row["land_fixes"] < cfg.land.max_fixes \
+            if record.state == "you":
+                detail = f"needs you: {record.reason}"
+            elif record.code == "blocked":
+                detail = f"blocked by {record.blocked_by}"
+            elif record.code == "waits" and verdict == "human":
+                detail = f"waits: {record.reason}"
+            elif verdict == "waits" and blocker is not None and row["land_fixes"] < cfg.land.max_fixes \
                     and not (row["pid"] and pid_alive(row["pid"])):
                 detail = f"would fix: {blocker}"
             else:
                 detail = "ready" if verdict == "ready" else \
                     f"waits: {reason}" if verdict == "waits" else f"waits for a human: {reason}"
             print(f"{task.id:<30} {detail} {row['pr_url']}")
-            printed += 1
+            if record.state == "you" and record.next_step:
+                print(f"  do: {record.next_step}")
     finally:
         db.close()
-    if not printed:
+    if not entries:
         print("no open factory PRs")
     return 0
 
