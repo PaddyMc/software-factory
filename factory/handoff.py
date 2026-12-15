@@ -156,6 +156,7 @@ def describe(code: str, **facts) -> tuple[str, str | None]:
     values["head"] = str(facts.get("head") or facts.get("trunk_sha") or "")[:12]
     values["pr"] = _pr_name(facts.get("pr_url"))
     values.setdefault("trunk", "")
+    values.setdefault("path", "a protected path")
     values["checks"] = facts.get("checks") or ", ".join(
         name for name, _link in facts.get("trunk_failed") or ())
     values["commit"] = facts.get("commit") or facts.get("trunk_commit") or ""
