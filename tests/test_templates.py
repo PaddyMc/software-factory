@@ -1291,3 +1291,216 @@ def test_the_session_log_has_an_entry_for_this_task():
     """The project rules' session log entry for this task: docs/sessions/<today>-evals-t08.md."""
     assert sorted((PACKAGE.parent / "docs/sessions").glob("*-evals-t08.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-evals-t08.md)"
+
+
+# `factory deploy` (deploy-t04): the docs describe it — the reference's command, settings, credentials
+# and troubleshooting rows, the architecture's `Deploying a devbox` section and its Policy, the README's
+# devbox section, NEXT.md's item 24, and the factory-ops skill, in its template and installed copy.
+
+
+def test_the_docs_describe_deploy():
+    """`factory deploy` is documented where its operator looks for it: the reference lists the command
+    with `--dry-run`, `--destroy` and `--yes`, the `deploy:` settings with their defaults, the
+    credentials it reads — HCLOUD_TOKEN, FACTORY_DEPLOY_GH_TOKEN and the fine-grained token's
+    repository permissions — and a troubleshooting row for every refusal and for a box whose bubblewrap
+    can't run; the architecture has a `## Deploying a devbox` section — the module and the state, what
+    cloud-init installs, how the secrets travel and where they never go, the bootstrap steps, re-running
+    and destroying, whose PRs another board's refresh takes up — and a Policy that keeps the spending
+    command yours; the README's devbox section starts with it; NEXT.md marks item 24 done; and the
+    factory-ops skill answers for deploying, destroying and the token's permissions, shipped as a
+    template and copied into this repository, where it stays identical."""
+    repo = PACKAGE.parent
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+
+    # The Commands table lists `factory deploy` with all three of its flags.
+    commands = _table(_section(ref, "## Commands"))
+    row = next((r for r in commands if r.startswith("| `factory deploy")), None)
+    assert row, "the Commands table has no `factory deploy` row"
+    for flag in ("--dry-run", "--destroy", "--yes"):
+        assert flag in row, f"`factory deploy` is documented without its {flag} flag"
+
+    # The `deploy:` settings, each with the default the shipped config gives it.
+    keys = [line for line in _section(ref, "## Configure a project").splitlines()
+            if line.startswith("|")]
+    deploy_rows = [r for r in keys if r.startswith("| `deploy")]
+    assert deploy_rows, "the config table documents no `deploy` settings"
+    settings = "\n".join(deploy_rows)
+    for setting, default in (("provider", "hetzner"), ("name", "factory-devbox"),
+                             ("server_type", "cx33"), ("location", "fsn1"),
+                             ("image", "ubuntu-24.04"), ("ssh_key", "~/.ssh/id_ed25519.pub")):
+        assert f"deploy.{setting}" in settings, f"the config table documents no `deploy.{setting}`"
+        assert default in settings, \
+            f"the config table doesn't give `deploy.{setting}` its default ({default})"
+    assert "deploy.ssh_from" in settings and "0.0.0.0/0" in settings and "::/0" in settings, \
+        "the config table doesn't give `deploy.ssh_from` its default (TCP 22 from anywhere)"
+    engine = next((r for r in deploy_rows if "deploy.engine" in r), None)
+    assert engine and "terraform" in engine and "tofu" in engine and "PATH" in engine, \
+        "the config table doesn't say `deploy.engine` defaults to the first of terraform and tofu on PATH"
+
+    # The credentials `factory deploy` reads, and the fine-grained token's permissions.
+    creds = _section(ref, "## Credentials")
+    assert "HCLOUD_TOKEN" in creds, "the Credentials section doesn't name HCLOUD_TOKEN"
+    assert "FACTORY_DEPLOY_GH_TOKEN" in creds, \
+        "the Credentials section doesn't name FACTORY_DEPLOY_GH_TOKEN"
+    assert any("HCLOUD_TOKEN" in line and re.search(r"Hetzner|deploy", line, re.I)
+               for line in creds.splitlines()), \
+        "HCLOUD_TOKEN isn't documented as the Hetzner token `factory deploy` reads"
+    for permission in ("Contents", "Pull requests", "Workflows", "Actions", "Checks",
+                       "Commit statuses"):
+        assert permission in creds, \
+            f"the Credentials section doesn't give the deploy token its {permission} permission"
+    assert re.search(r"Contents[\s\S]{0,120}Pull requests[\s\S]{0,120}Workflows[\s\S]{0,120}"
+                     r"read and write"
+                     r"|read and write[\s\S]{0,120}Contents[\s\S]{0,120}Pull requests"
+                     r"[\s\S]{0,120}Workflows", creds), \
+        "the Credentials section doesn't say Contents, Pull requests and Workflows are read and write"
+    assert re.search(r"Actions[\s\S]{0,120}Checks[\s\S]{0,120}Commit statuses[\s\S]{0,120}"
+                     r"\bread\b"
+                     r"|\bread\b[\s\S]{0,120}Actions[\s\S]{0,120}Checks[\s\S]{0,120}"
+                     r"Commit statuses", creds), \
+        "the Credentials section doesn't say Actions, Checks and Commit statuses are read"
+
+    # A troubleshooting row for every refusal, and for a box whose bubblewrap can't run.
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    for symptom in ("no deploy: section", "terraform or tofu", "HCLOUD_TOKEN",
+                    "FACTORY_DEPLOY_GH_TOKEN"):
+        assert any(symptom in r for r in trouble), f"no troubleshooting row for `{symptom}`"
+    assert any(re.search(r"bubblewrap can.t run on the box", r) for r in trouble), \
+        "no troubleshooting row for `bubblewrap can't run on the box`"
+    assert any(re.search(r"set \w+ first", r) and re.search(r"deploy", r, re.I)
+               for r in trouble), \
+        "no troubleshooting row for the deploy's missing-provider-key refusal (`set KEY first`)"
+
+    # -------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    body = _section(arch, "## Deploying a devbox")
+
+    # The module the factory ships, and the state it keeps.
+    assert "factory/templates/deploy" in body, \
+        "the section doesn't name the module shipped under factory/templates/deploy/"
+    assert re.search(r"\$FACTORY_HOME/deploy/NAME", body), \
+        "the section doesn't render the module into $FACTORY_HOME/deploy/NAME/"
+    assert any(re.search(r"state", line, re.I)
+               and re.search(r"FACTORY_HOME|terraform|tfstate", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say the Terraform state lives in the deploy directory"
+
+    # What cloud-init installs on the box.
+    assert "cloud-init" in body, "the section doesn't describe what cloud-init does"
+    assert re.search(r"factory.{0,5}user", body), \
+        "the section doesn't say cloud-init creates the factory user"
+    assert re.search(r"sudo", body), "the section doesn't say the factory user has no sudo"
+    assert re.search(r"\bbwrap\b|bubblewrap", body), \
+        "the section doesn't say cloud-init installs bubblewrap"
+    for tool in ("uv", "gh", "git"):
+        assert re.search(rf"\b{tool}\b", body), \
+            f"the section doesn't say cloud-init installs {tool}"
+
+    # How the secrets travel: on ssh's standard input, never in user_data or the state.
+    assert re.search(r"standard input|stdin", body), \
+        "the section doesn't say the secrets travel on ssh's standard input"
+    assert re.search(r"FACTORY_DEPLOY_GH_TOKEN|fine-grained", body), \
+        "the section doesn't name the fine-grained token that bootstraps the box"
+    assert "user_data" in body, "the section doesn't mention cloud-init user_data"
+    assert any(re.search(r"user_data|state", line, re.I)
+               and re.search(r"no secret|holds? none|hold no|never", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say user_data and the state hold no secret"
+
+    # The bootstrap steps.
+    assert re.search(r"bootstrap", body, re.I), "the section doesn't describe the bootstrap"
+    assert any(re.search(r"wait", line, re.I) and re.search(r"cloud-init|ready|ssh", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say the bootstrap waits for the box to be ready"
+    assert re.search(r"10\D{0,4}min", body, re.I), \
+        "the section doesn't give the ten-minute readiness wait"
+    assert "gh auth login" in body, "the section doesn't log gh in with the token"
+    assert re.search(r"user\.name|identity", body, re.I), \
+        "the section doesn't set the box's git identity"
+    assert re.search(r"clone", body, re.I), "the section doesn't clone the repository on the box"
+    assert any(re.search(r"install", line, re.I) and "factory" in line
+               for line in body.splitlines()), \
+        "the section doesn't install the factory on the box"
+    assert re.search(r"sandbox", body, re.I), \
+        "the section doesn't check the sandbox before the worker starts"
+    assert "factory sync" in body, "the section doesn't run `factory sync` on the box"
+    assert re.search(r"factory start", body), \
+        "the section doesn't say how to start the worker on the box"
+
+    # Running it again.
+    assert any(re.search(r"again|re-?run", line, re.I)
+               and re.search(r"updat|idempotent|up to date", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say running `factory deploy` again brings the box up to date"
+
+    # Destroying: the board goes, the PRs stay for another board to take up.
+    assert "--destroy" in body and "--yes" in body, \
+        "the section doesn't cover `factory deploy --destroy --yes`"
+    assert any(re.search(r"board", line, re.I)
+               and re.search(r"delet|remov|gone|with it", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say destroying deletes the box's board"
+    assert any(re.search(r"\bPRs?\b|\bpull requests?\b", line, re.I) and "GitHub" in line
+               and re.search(r"stay|remain|keep|still", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say the box's PRs stay on GitHub when it is destroyed"
+    assert any(re.search(r"refresh", line, re.I)
+               and re.search(r"another board|other board|takes? up", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say another board's `factory status --refresh` takes up those PRs"
+
+    # The Policy: the spending command is yours, never an agent's.
+    policy = _section(arch, "## Policy")
+    bullets = [line for line in policy.splitlines() if re.search(r"deploy", line, re.I)]
+    assert bullets, "the Policy doesn't cover `factory deploy`"
+    assert any(re.search(r"money|spend|bill", line, re.I) for line in bullets), \
+        "the Policy doesn't say `factory deploy` spends money"
+    assert any(re.search(r"agent", line, re.I) and "never" in line
+               and re.search(r"\byou\b|yourself|a person", line, re.I)
+               for line in bullets), \
+        "the Policy doesn't say `factory deploy` is run by you, never by an agent"
+
+    # ---------------------------------------------------------------------- README.md
+    devbox = _section((repo / "README.md").read_text(), "## Run it on a devbox")
+    assert "factory deploy" in devbox.split("\n\n")[0], \
+        "the devbox section doesn't start with `factory deploy`"
+    by_hand = devbox.find("bwrap")                    # the by-hand setup's first requirement
+    assert by_hand == -1 or "Hetzner" in devbox[:by_hand], \
+        "the devbox section doesn't say the `factory deploy` path is Hetzner"
+    assert by_hand == -1 or devbox.find("factory deploy") < by_hand, \
+        "the devbox section puts the by-hand setup before `factory deploy`"
+
+    # ------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    rows = [line for line in nxt.splitlines()
+            if line.startswith("|") and re.search(r"deploy", line, re.I)
+            and re.search(r"box", line, re.I)]
+    assert rows, "NEXT.md's table has no item 24 row (building a box for the worker is by hand)"
+    assert rows[0].startswith("| ✓ |"), "NEXT.md's item 24 isn't marked done"
+    assert "architecture.md#deploying-a-devbox" in rows[0], \
+        "the done item doesn't link docs/architecture.md#deploying-a-devbox"
+    item = _section(nxt, "## 24. Deploy a devbox")
+    assert re.search(r"done|landed|shipped", item, re.I), \
+        "NEXT.md's item 24 section doesn't say deploy is done"
+    assert "architecture.md#deploying-a-devbox" in item, \
+        "NEXT.md's item 24 section doesn't link docs/architecture.md#deploying-a-devbox"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    assert any("factory deploy" in r and "--destroy" not in r for r in requests), \
+        "no request row for deploying a devbox with `factory deploy`"
+    assert any("--destroy" in r for r in requests), \
+        "no request row for destroying the devbox (`factory deploy --destroy --yes`)"
+    assert any(re.search(r"token", r, re.I) and re.search(r"deploy|fine-grained", r, re.I)
+               and any(p in r for p in ("Contents", "Pull requests", "Workflows", "Commit statuses"))
+               for r in requests), \
+        "no request row for the deploy token's repository permissions"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-deploy-t04.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-deploy-t04.md)"
