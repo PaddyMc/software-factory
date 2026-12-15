@@ -738,7 +738,7 @@ def test_the_docs_describe_landing_and_promotion():
 
 # Land fixes (land-fix-t04): the quick `fix` flow with its fixer and fix reviewer, the behind-the-trunk
 # replay, and the fixes land starts in the background with their caps — in the architecture's `Landing
-# on the trunk` and its Agent flows list of built-ins, in the reference's land keys, flows, prompts,
+# on the trunk` and its Agent flows coverage of `fix`, in the reference's land keys, flows, prompts,
 # dry-run lines and errors, in the README's `Run the lander`, in both copies of the factory-ops skill,
 # and in NEXT.md's item 27.
 
@@ -748,7 +748,7 @@ def test_the_docs_describe_land_fixes():
     subsection: what land fixes itself (a conflict, behind the trunk, failing CI, a lander HOLD), what
     waits for a human (a human review request, someone else's push, either cap), the behind replay with
     no agent and the MERGE it carries over, the `fix` flow's steps and prompts, the background children
-    and the three caps; its Agent flows section lists `fix` as a third built-in flow. The reference
+    and the three caps; its Agent flows section covers the factory's `fix` flow. The reference
     documents the three new land keys with their defaults, the `fix` flow, `factory prompt fixer` and
     `factory prompt fix-review`, the new --dry-run lines, and the three new errors. The README's `Run
     the lander` says land fixes conflicts, failing CI and holds itself within those caps, spending from
@@ -799,10 +799,10 @@ def test_the_docs_describe_land_fixes():
     for key in ("land.max_fixes", "land.fix_max_cost", "land.fix_parallel"):
         assert key in fixes, f"the Fixes section doesn't cover `{key}`"
 
-    # The Agent flows section lists `fix` as a third built-in flow.
+    # The Agent flows section still covers the factory's own `fix` flow.
     sentences = re.split(r"(?<=[.!?])\s+", _section(arch, "## Agent flows"))
-    assert any("built-in" in s and "`fix`" in s for s in sentences), \
-        "the Agent flows section doesn't list `fix` as a built-in flow"
+    assert any("`fix`" in s for s in sentences), \
+        "the Agent flows section doesn't cover the `fix` flow"
 
     # ------------------------------------------------------------------ docs/reference.md
     ref = _doc("reference.md")
@@ -810,8 +810,12 @@ def test_the_docs_describe_land_fixes():
     for key, default in (("land.max_fixes", "2"), ("land.fix_max_cost", "3"), ("land.fix_parallel", "2")):
         assert default in _row(keys, key).split("|")[2], \
             f"the config table has no `{key}` row with its default {default}"
-    assert "`fix`" in _row(keys, "flow"), "the `flow` row doesn't list the built-in `fix` flow"
-    assert "`fix`" in _row(keys, "flows"), "the `flows` row doesn't list the built-in `fix` flow"
+    # Flows are configured, with the fallback (flows-config-t01): the rows no longer list built-in
+    # flows; the `fix` flow keeps its own coverage below.
+    assert "fallback" in _row(keys, "flows"), \
+        "the `flows` row doesn't say a repository without `flows:` runs the fallback"
+    assert "flows" in _row(keys, "flow"), \
+        "the `flow` row doesn't tie `flow` to `flows` (required once `flows:` is set)"
     assert "factory prompt fixer" in ref, "the reference doesn't cover `factory prompt fixer`"
     assert "factory prompt fix-review" in ref, "the reference doesn't cover `factory prompt fix-review`"
 

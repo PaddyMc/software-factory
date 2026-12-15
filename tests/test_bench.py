@@ -92,7 +92,9 @@ def bench_repo(repo, home, fake_gh, monkeypatch):
             f"You are the {role.upper()} for one bench task.\n"
         )
     with (repo / ".factory/config.yaml").open("a") as f:
-        f.write("flows:\n  lean: [build, review]\n")
+        # The demo config already sets `flow: default` and defines `default` and `strict`;
+        # the bench also runs `lean`, appended to that same `flows:` block.
+        f.write("  lean: [build, review]\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "bench agents and lean flow")
     monkeypatch.setenv("FAKE_API_KEY", "x")
@@ -407,7 +409,7 @@ def test_bench_run_refuses_before_any_work(bench_repo, home, tmp_path, monkeypat
     assert main(_args(max_cost=None)) == 1
     assert "--max-cost is required" in capsys.readouterr().err
     assert not (home / "bench").exists()
-    refuse(("--flow", "nope"), "unknown flow nope (flows: default, fix, lean, strict)")
+    refuse(("--flow", "nope"), "unknown flow nope (flows: default, lean, strict)")
     refuse(("--case", "nope"), "unknown case nope (cases: adder)")
 
     broken = tmp_path / "broken-cases" / "adder"

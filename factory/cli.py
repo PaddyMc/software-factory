@@ -15,6 +15,7 @@ import webbrowser
 from pathlib import Path
 
 from . import config as C
+from . import flows as F
 from . import claims, contracts, deploy, factory_home, github, handoff, land, landstate, promote, repo_root
 from . import scheduler, version
 from . import gates as G
@@ -328,6 +329,8 @@ def cmd_run_one(a) -> int:
                   if resolution else "")
                + (f", {KINDS[rework.kind].log(rework)}" if rework else "")
                + f"; models {', '.join(f'{r}={m}' for r, m in models.items())}")
+    if flow is F.FALLBACK:
+        log("run", "no flows are configured; the fallback runs build, review and gates")
     if warn:
         log("run", warn)
         print(warn, file=sys.stderr)
@@ -1672,9 +1675,10 @@ def cmd_prompt(a) -> int:
 
     root = repo_root()
     cfg = C.load(root)
-    flow = cfg.flows.get(a.flow or cfg.flow)
-    if flow is None:
-        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+    try:
+        flow = cfg.flow_for(None, a.flow)
+    except C.ConfigError as e:
+        print(e, file=sys.stderr)
         return 2
     if warn := same_model_warning(flow, flow_models(root, flow, cfg)):
         print(warn, file=sys.stderr)

@@ -39,7 +39,21 @@ def config_text(root: Path, session_log: str | None) -> str:
         text = text.replace("# session_log: docs/sessions", f"session_log: {session_log}", 1)
     if unit := unit_test_preset(root):
         text = text.replace('# unit_tests: ["pytest -q tests/unit"]', f"unit_tests: {json.dumps(unit)}", 1)
-    return text
+    # A newly initialised repository keeps the familiar default flow, with strict available too. The
+    # other examples stay commented; an existing or hand-written config without `flows:` uses FALLBACK.
+    lines, in_default_or_strict = [], False
+    for line in text.splitlines():
+        if line in ("# flow: default", "# flows:"):
+            line = line[2:]
+        elif line.startswith(("#   default:", "#   strict:")):
+            in_default_or_strict = True
+            line = line[2:]
+        elif in_default_or_strict and line.startswith("#     -"):
+            line = line[2:]
+        elif line.startswith("#   "):
+            in_default_or_strict = False
+        lines.append(line)
+    return "\n".join(lines) + "\n"
 
 
 def _files(node, prefix: str = ""):

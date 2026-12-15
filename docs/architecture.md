@@ -77,7 +77,7 @@ Dotted lines are observability data, not control flow.
 |---|---|---|
 | Entry | `cli.py` | Commands, pre-run checks (contract valid, factory-runnable, API keys present, dependencies merged or with open PRs), worktree setup, `status --refresh`, `init` and `config` |
 | Settings | `config.py` | Load and validate `.factory/config.yaml` from the **main checkout** (never a task worktree, so an agent can't weaken its own gates) |
-| Flows | `flows.py` | Parse and validate named flows from `flows:` (step kinds, names, models, step limits, `loop`, `prove` and order rules), hold the built-in `default` and `strict` flows, and insert a gates step when one is omitted |
+| Flows | `flows.py` | Parse and validate named flows from `flows:` (step kinds, names, models, step limits, `loop`, `prove` and order rules), provide the build → review → gates fallback when `flows:` is absent, and insert a gates step when one is omitted |
 | Contracts | `contracts.py` | Read the fenced YAML in plans into `Task` objects (8 keys). Validate schema, IDs, dependencies across plans, command selection, placeholders |
 | Scheduling | `scheduler.py` | Run one plan's tasks as child `factory run` processes, up to `--parallel`. A task starts once each dependency is merged or has an open PR |
 | Stacking | `stack.py` | After a merge, rebase the PRs stacked on it onto the trunk and retarget them; edit PRs through the GitHub REST API |
@@ -480,7 +480,7 @@ After landing everything ready in a pass, `factory land` clears the remaining fa
 
 **A PR that is only behind the trunk needs no agent.** Land replays at most one otherwise-ready behind PR per pass, before it reviews the rest: it rebases the candidate onto the fetched trunk, runs no model or agent step, and pushes the rebased branch with a lease on its old head. If the old head's newest lander verdict was `MERGE` and the rebase is patch-identical, that verdict carries to the new head. The fresh head still needs its own CI and gates, and a later pass merges only after those pass; a carried `MERGE` is not permission to skip them. If the commits do not apply, the PR becomes `conflict` and can enter the ordinary fix flow. The one-replay rule stops one pass from merging a queue of heads that CI and the lander have not seen.
 
-The quick fix is the third built-in flow:
+The quick fix uses this factory-provided flow unless `flows.fix` configures a replacement:
 
 ```yaml
 fix:
@@ -607,7 +607,7 @@ No agent can commit, push, call `gh`, run `factory`, or touch the database. The 
 
 ## Agent flows
 
-A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the default for runs. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. The three built-in flows are **`default`**, **`strict`** and **`fix`**, and none can be redefined. `default` — plan, build, review, gates, verify — is today's pipeline; `strict` adds the stricter test, loop and proof behaviours; `fix` is the short fixer → gates → fix-review loop for an existing blocked PR, described under [Fixes](#fixes). A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
+A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the flow for runs and is required whenever `flows:` is set. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. Without `flows:`, the only flow is the fallback **`default`**: build, review, gates, with no planner or verifier; `factory run` records that fallback in its run log and `factory config` prints it. Otherwise `Config.flows` contains exactly the configured flows: **`default`** and **`strict`** are ordinary names that a repository may define, change or omit, not built-ins. This repository and the config template write out the former default — plan, build, review, gates, verify — and the stricter test, loop and proof flow as examples. The separate **`fix`** flow for an existing blocked PR is described under [Fixes](#fixes). A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
 
 ```mermaid
 flowchart TD
@@ -681,15 +681,17 @@ task spends more of its budget up front.
 
 ### The strict flow
 
-`strict` is the second built-in flow. Choose it with `flow: strict` or `factory run TASK --flow strict`. It combines every stricter behaviour and has no planner:
+The `strict` flow below is configured by this repository and offered in the config template. Choose a configured strict flow with `flow: strict` or `factory run TASK --flow strict`. It combines every stricter behaviour and has no planner:
 
 ```yaml
-strict:                                        # built in, like `default`; it can't be redefined
-  - {kind: test, loop: [map, trim, nudge]}
-  - {kind: build, loop: [map, trim, nudge, resume]}
-  - gates
-  - {kind: review, prove: true, loop: [trim]}
-  - verify
+flow: strict
+flows:
+  strict:
+    - {kind: test, loop: [map, trim, nudge]}
+    - {kind: build, loop: [map, trim, nudge, resume]}
+    - gates
+    - {kind: review, prove: true, loop: [trim]}
+    - verify
 ```
 
 | | `default` | `strict` |

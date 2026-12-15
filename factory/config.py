@@ -33,8 +33,8 @@ class ConfigError(ValueError):
 
 
 def _default_flows() -> dict[str, Flow]:
-    from .flows import DEFAULT, FIX, STRICT       # lazy: flows.py imports ConfigError from this module
-    return {"default": DEFAULT, "strict": STRICT, "fix": FIX}
+    from .flows import FALLBACK                   # lazy: flows.py imports ConfigError from this module
+    return {"default": FALLBACK}
 
 
 @dataclass(frozen=True)
@@ -109,7 +109,7 @@ class Config:
     max_steps: dict[str, int] = field(default_factory=dict)   # role -> model calls allowed per agent run
     flow: str = "default"                                     # the flow `factory run` uses; a key of `flows`
     plan_flows: dict[str, str] = field(default_factory=dict)  # plan name -> flow; `flow` is the fallback
-    flows: dict[str, Flow] = field(default_factory=_default_flows)   # name -> flow; default and strict are built in
+    flows: dict[str, Flow] = field(default_factory=_default_flows)   # configured name -> flow; else FALLBACK
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     trunk: str | None = None                   # branch factory PRs build on and target; else the checkout's branch
     deploy: DeployConfig | None = None          # one Hetzner devbox; absent, deploy is not configured
@@ -119,12 +119,16 @@ class Config:
         home = home or Path.home()
         return tuple(home / p[2:] if p.startswith("~/") else Path(p) for p in self.dependency_sources)
 
-    def flow_for(self, plan: str, override: str | None = None) -> Flow:
-        """The command-line override, else the plan's flow, else the configured fallback."""
+    def flow_for(self, plan: str | None, override: str | None = None) -> Flow:
+        """The command-line override, else the plan's flow, else the configured flow."""
         name = override if override is not None else self.plan_flows.get(plan, self.flow)
-        if name not in self.flows:
+        flow = self.flows.get(name)
+        if flow is None and name == "fix":
+            from .flows import FIX                   # lazy: flows.py imports ConfigError from this module
+            flow = FIX
+        if flow is None:
             raise ConfigError(f"unknown flow {name} (flows: {', '.join(sorted(self.flows))})")
-        return self.flows[name]
+        return flow
 
     def home_dir(self) -> Path:
         if os.environ.get("FACTORY_HOME"):
@@ -255,13 +259,14 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
                                 require_checks=require_checks, max_fixes=max_fixes,
                                 fix_max_cost=float(fix_max_cost), fix_parallel=fix_parallel)
     from . import flows as F                                  # lazy: flows.py imports ConfigError from this module
-    defined = F.parse_flows(d["flows"]) if d.get("flows") is not None else {}
-    kw["flows"] = {**defined, "default": F.DEFAULT, "strict": F.STRICT, "fix": F.FIX}  # built-ins always exist
+    kw["flows"] = F.parse_flows(d.get("flows") or {})
+    if "flows" in d and not d.get("flow"):
+        raise ConfigError(f"flow is required when flows is set (flows: {', '.join(sorted(kw['flows']))})")
     kw["flow"] = str(d.get("flow") or "default")
-    if kw["flow"] not in kw["flows"]:
+    if kw["flow"] not in kw["flows"] and kw["flow"] != "fix":
         raise ConfigError(f"flow: unknown flow {kw['flow']} (flows: {', '.join(sorted(kw['flows']))})")
     for plan, name in kw.get("plan_flows", {}).items():
-        if name not in kw["flows"]:
+        if name not in kw["flows"] and name != "fix":
             raise ConfigError(f"plan_flows.{plan}: unknown flow {name} "
                               f"(flows: {', '.join(sorted(kw['flows']))})")
     if d.get("e2e") is not None:

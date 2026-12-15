@@ -1,5 +1,6 @@
-"""The built-in `fix` flow: a `fixer` build step, the gates and a `fix-review` review step reworking
-an open PR's blocker, with shipped prompts of their own.
+"""The factory's own `fix` flow: a `fixer` build step, the gates and a `fix-review` review step
+reworking an open PR's blocker, with shipped prompts of their own. It is not a configured flow: a
+config holds only the flows under `flows:`, and `--flow fix` resolves it whatever the config says.
 
 Everything is real (CLI, LangGraph, LangChain agents and tools, git, bwrap when present) except
 the LLM (ScriptedModel) and GitHub (fake `gh` + a bare `origin`).
@@ -100,23 +101,24 @@ def _github_says(fake_gh, branch, **fields):
     fake_gh.write_text(json.dumps(state))
 
 
-def test_the_fix_flow_is_built_in_and_reserved():
-    """The fix flow is a built-in: fixer -> gates -> fix-review, always configured next to default
-    and strict, with its name and its step names reserved for the factory's own use."""
+def test_the_fix_flow_is_the_factorys_own_and_fix_is_no_longer_reserved():
+    """The fix flow is the factory's own — fixer -> gates -> fix-review — still run by `factory run
+    --flow fix` and by the lander's fix children. But it is not a configured flow any more: a config
+    without `flows:` holds only the fallback `default`, and a config may define its own `fix` flow,
+    for no flow name is refused for being built in. The fix steps' names stay reserved."""
     assert F.FIX == F.Flow("fix", (
         F.Step("fixer", "build", max_steps=60, loop=("map", "trim", "nudge")),
         F.Step("gates", "gates"),
         F.Step("fix-review", "review", max_steps=40, loop=("trim",)),
     ))
     assert {"fixer", "fix-review"} <= set(F.RESERVED)                 # no config flow may take them
-    cfg = C.parse({})
-    assert cfg.flows == {"default": F.DEFAULT, "strict": F.STRICT, "fix": F.FIX}
-    with pytest.raises(C.ConfigError) as e:                           # the ConfigError the other
-        C.parse({"flows": {"fix": ["build", "review"]}})              # built-ins raise
-    assert "the built-in `fix` flow cannot be redefined" in str(e.value)
+    assert set(C.parse({}).flows) == {"default"}                      # no built-in flows in a config
+    cfg = C.parse({"flow": "fix", "flows": {"fix": ["build", "review"]}})   # fix, an ordinary name
+    assert set(cfg.flows) == {"fix"}
+    assert [s.kind for s in cfg.flows["fix"].steps] == ["build", "review", "gates"]
     for name in ("fixer", "fix-review"):
         with pytest.raises(C.ConfigError) as e:
-            C.parse({"flows": {"mine": ["build", {"name": name, "kind": "review"}]}})
+            C.parse({"flow": "mine", "flows": {"mine": ["build", {"name": name, "kind": "review"}]}})
         assert name in str(e.value) and "reserved step name" in str(e.value)
 
 

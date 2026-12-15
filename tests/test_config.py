@@ -134,29 +134,32 @@ def test_land_is_a_role_for_models_and_max_steps():
 
 def test_plan_flows_name_a_known_flow_for_a_plan():
     """`plan_flows` maps a plan name (the plan file's stem, what `factory run PLAN` takes) to the flow
-    its tasks run on. Every value must name a flow that is defined or built in."""
+    its tasks run on. Every value must name a flow the config defines."""
     assert C.parse({}).plan_flows == {}                     # empty by default: `flow` stays the fallback
-    cfg = C.parse({"plan_flows": {"demo": "strict", "other": "default"}})
+    cfg = C.parse({"flow": "default", "flows": {"default": ["build", "review"],
+                                               "strict": ["build", "review", "verify"]},
+                   "plan_flows": {"demo": "strict", "other": "default"}})
     assert cfg.plan_flows == {"demo": "strict", "other": "default"}
 
-    # a flow that is neither defined nor built in is refused, the flows listed in sorted order
+    # a flow the config doesn't define is refused, listing only the configured flows in sorted order
     with pytest.raises(C.ConfigError) as e:
-        C.parse({"flows": {"zeal": ["build", "review"]}, "plan_flows": {"demo": "nope"}})
-    assert str(e.value) == "plan_flows.demo: unknown flow nope (flows: default, fix, strict, zeal)"
+        C.parse({"flow": "zeal", "flows": {"zeal": ["build", "review"]},
+                 "plan_flows": {"demo": "nope"}})
+    assert str(e.value) == "plan_flows.demo: unknown flow nope (flows: zeal)"
 
     for bad in (["demo"], "demo", {"demo": None}, {"demo": ["strict"]}, {"demo": 3}):
         with pytest.raises(C.ConfigError, match="plan_flows must map plan names to flow names"):
             C.parse({"plan_flows": bad})
 
     # flow_for: an override beats plan_flows, plan_flows beats the config's `flow`
-    cfg = C.parse({"flow": "lean", "flows": {"lean": ["build", "review"]},
+    cfg = C.parse({"flow": "lean", "flows": {"lean": ["build", "review"], "strict": ["build", "review"]},
                    "plan_flows": {"demo": "strict"}})
     assert cfg.flow_for("demo") is cfg.flows["strict"]        # the plan's flow
     assert cfg.flow_for("elsewhere") is cfg.flows["lean"]     # an unnamed plan: the config's `flow`
     assert cfg.flow_for("demo", "lean") is cfg.flows["lean"]  # the override wins
     with pytest.raises(C.ConfigError) as e:
         cfg.flow_for("demo", "nope")
-    assert str(e.value) == "unknown flow nope (flows: default, fix, lean, strict)"
+    assert str(e.value) == "unknown flow nope (flows: lean, strict)"
 
 
 def test_factory_config_shows_plan_flows(repo, home, monkeypatch, capsys):
@@ -165,7 +168,8 @@ def test_factory_config_shows_plan_flows(repo, home, monkeypatch, capsys):
     monkeypatch.chdir(repo)
     assert main(["config"]) == 0
     assert "plan_flows: {}" in capsys.readouterr().out       # the default: no plan names a flow
-    (repo / ".factory/config.yaml").write_text("plan_flows:\n  demo: strict\n")
+    (repo / ".factory/config.yaml").write_text("plan_flows:\n  demo: default\n")
     assert main(["config"]) == 0
     out = capsys.readouterr().out
-    assert "plan_flows:" in out and "demo: strict" in out and "plan_flows: {}" not in out
+    assert "plan_flows:" in out and "demo: default" in out and "plan_flows: {}" not in out
+    assert "flow: default" in out                            # the fallback, the flow in effect, printed

@@ -10,7 +10,7 @@ Run it at the root of a repository (any subdirectory works; it finds the main ch
 
 | File | What |
 |---|---|
-| `.factory/config.yaml` | Settings, every key documented in comments. `name` is the directory name, `session_log: docs/sessions` is on, and `unit_tests` is guessed from `Cargo.toml` (`cargo test --workspace`) or `pyproject.toml` (`uv run pytest -q`) |
+| `.factory/config.yaml` | Settings, every key documented in comments. `name` is the directory name, `session_log: docs/sessions` is on, `unit_tests` is guessed from `Cargo.toml` (`cargo test --workspace`) or `pyproject.toml` (`uv run pytest -q`), and the default and strict flows are written out |
 | `.claude/skills/{plan-workstream,review-task,factory-ops}/` | The workflow skills, copied from the installed factory |
 | `.agents/skills/{plan-workstream,review-task,factory-ops}` | Relative symlinks to those same skill folders, for Codex discovery |
 | `docs/sessions/README.md` | The session-log convention, when the directory is new or empty |
@@ -53,8 +53,8 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `lockfiles` | common lockfiles | Files the `diff` gate notes when they change |
 | `dependency_sources` | cargo registry and git sources, rustup toolchains | Directories the agents' file tools may also read, by absolute path (never write) |
 | `test_paths` | `[]` | Globs where a `test` step may write, in the syntax of `plans` and `exclude`; required by a flow with a test step (`factory run` refuses without it) |
-| `flow` | `default` | The flow `factory run` uses: a name from `flows` (the built-ins are `default`, today's pipeline, `strict`, and the open-PR rework flow `fix`); `factory run --flow` overrides it per run |
-| `plan_flows` | `{}` | A map from plan file name (without `.md`) to a key in `flows`, giving each plan its own flow. It overrides `flow` for that plan; a run's or worker's `--flow` overrides both |
+| `flow` | `default` | The flow `factory run` uses; `factory run --flow` overrides it per run. It is required whenever `flows:` is set. Without `flows:`, `default` is the fallback build → review → gates flow |
+| `plan_flows` | `{}` | A map from plan file name (without `.md`) to a configured flow, giving each plan its own flow. It overrides `flow` for that plan; a run's or worker's `--flow` overrides both |
 | `deploy.provider` | `hetzner` | Required in a `deploy:` block, and the only supported provider |
 | `deploy.name` | `factory-devbox` | Server and deploy-directory name; 1–63 lowercase letters, digits and hyphens |
 | `deploy.server_type` | `cx33` | Hetzner server type |
@@ -63,7 +63,7 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `deploy.ssh_key` | `~/.ssh/id_ed25519.pub` | Public key allowed to log in as `factory` |
 | `deploy.ssh_from` | `["0.0.0.0/0", "::/0"]` | CIDRs allowed to reach TCP 22. The default allows anywhere; narrow it to your own addresses |
 | `deploy.engine` | first of `terraform` and `tofu` on `PATH` | Provisioner to run; an explicit value must be `terraform` or `tofu` |
-| `flows` | `{default: …, strict: …, fix: …}` | Named agent flows: name → ordered step list. `default`, `strict` and `fix` are always present and none can be redefined. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates`. Exactly one gates step; one is inserted after the last review (else build) step when omitted |
+| `flows` | — | Named agent flows: name → ordered step list, with no flows added by the config loader. `default` and `strict` are ordinary names that may be defined, changed or omitted. Without this key, the only configured flow is the fallback `default`: build → review → gates. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates`. Exactly one gates step; one is inserted after the last review (else build) step when omitted |
 | `models` | `{}` | Model per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role and the `land` role, e.g. `{review: "anthropic:claude-…"}`; over the prompt's frontmatter |
 | `max_steps` | `{}` | Model calls per agent run, per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role and the `land` role; over the prompt's frontmatter |
 | `denied_commands` | `[]` | Extra regexes the agents' `run` tool refuses, matched anywhere in the command. Built in: git push/commit/reset…, `sudo`, `gh`, `terraform apply/destroy` and `factory`, matched only where the shell runs a command, so a heredoc body, a quoted string or a path that mentions one is allowed |
@@ -73,7 +73,7 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `sandbox.env` / `offline_env` | cargo/uv cache dirs / `CARGO_NET_OFFLINE`, `UV_OFFLINE` | Environment (`~` = home, `{cache}` = `$FACTORY_HOME/cache`); `offline_env` applies without `--network` |
 | `sandbox.cache_dirs` | `target`, `uv` | Subdirectories of the shared cache to create |
 
-**Agent flows:** choose one with `flow:` or `factory run --flow`; see [Agent flows](architecture.md#agent-flows) for how a flow runs.
+**Agent flows:** choose a configured one with `flow:` (required with `flows:`) or `factory run --flow`; see [Agent flows](architecture.md#agent-flows) for how a flow runs. A repository without `flows:` runs the fallback `default`: builder → reviewer → gates → PR, with no planner or verifier. `factory config` prints the selected flow and every flow in effect, including this fallback.
 
 ```yaml
 flow: careful
@@ -126,22 +126,24 @@ directly, an invalid selector choice falls back to the smallest passing diff, an
 candidate with the fewest failing gates carries on. See [Build candidates](architecture.md#build-candidates)
 for the selection, feedback and cost details.
 
-The built-in `strict` flow combines those options and omits the planner. It is written out here for reference, not as a `flows:` entry to copy: like `default`, it cannot be redefined.
+The `strict` flow used by this repository and offered by the config template combines those options and omits the planner. Define or change it like any other configured flow:
 
 ```yaml
-strict:
-  - {kind: test, loop: [map, trim, nudge]}
-  - {kind: build, loop: [map, trim, nudge, resume]}
-  - gates
-  - {kind: review, prove: true, loop: [trim]}
-  - verify
+flow: strict
+flows:
+  strict:
+    - {kind: test, loop: [map, trim, nudge]}
+    - {kind: build, loop: [map, trim, nudge, resume]}
+    - gates
+    - {kind: review, prove: true, loop: [trim]}
+    - verify
 ```
 
-Choose it with `flow: strict` or `factory run TASK --flow strict`; see [The strict flow](architecture.md#the-strict-flow) for the red check, lock and proof rules. To price one behaviour alone, the `default-trim` example above adds only `trim` to default's build step: bench it against `default` with `factory bench run --flow default --flow default-trim --repeat 3 --max-cost USD`.
+Choose a configured strict flow with `flow: strict` or `factory run TASK --flow strict`; see [The strict flow](architecture.md#the-strict-flow) for the red check, lock and proof rules. To price one behaviour alone, define the `default` and `default-trim` examples and bench them with `factory bench run --flow default --flow default-trim --repeat 3 --max-cost USD`.
 
-The third built-in, **`fix`**, is the short loop `fixer → gates → fix-review`. `factory run TASK --flow fix` reworks the existing PR of a `conflict`, `ci_failed` or `changes_requested` task, keeping its branch and base; it refuses a fresh-build or unblocked status. The fixer uses its shipped build prompt, repository map, trimming and nudges (60 model calls by default), the project gates run, and the fix reviewer uses its own shipped review prompt and trimming (40 calls by default). For a land-started fix, CHANGES returns to the fixer once, for two attempts, because land passes `--max-attempts 2`; a manual fix run keeps the default of three attempts. There is no verify step. See [Fixes](architecture.md#fixes) for the push lease and landing rules.
+The separate **`fix`** flow is the short loop `fixer → gates → fix-review`, available when the config does not define `flows.fix`. `factory run TASK --flow fix` reworks the existing PR of a `conflict`, `ci_failed` or `changes_requested` task, keeping its branch and base; it refuses a fresh-build or unblocked status. The fixer uses its shipped build prompt, repository map, trimming and nudges (60 model calls by default), the project gates run, and the fix reviewer uses its own shipped review prompt and trimming (40 calls by default). For a land-started fix, CHANGES returns to the fixer once, for two attempts, because land passes `--max-attempts 2`; a manual fix run keeps the default of three attempts. There is no verify step. See [Fixes](architecture.md#fixes) for the push lease and landing rules.
 
-Print the exact prompts and their effective model and limits with `factory prompt fixer --flow fix` and `factory prompt fix-review --flow fix`. Repository overrides are `.factory/agents/fixer.md` and `.factory/agents/fix-review.md`; the flow and both step names are reserved. With `land:` configured, `factory land` starts this flow in the background for its own conflicts, failed CI and HOLDs, bounded by `land.max_fixes`, `land.fix_max_cost` and `land.fix_parallel`. A PR that merely trails the trunk is replayed without an agent instead.
+Print the exact prompts and their effective model and limits with `factory prompt fixer --flow fix` and `factory prompt fix-review --flow fix`. Repository prompt overrides are `.factory/agents/fixer.md` and `.factory/agents/fix-review.md`; both step names are reserved, and `flows.fix` may replace the flow. With `land:` configured, `factory land` starts this flow in the background for its own conflicts, failed CI and HOLDs, bounded by `land.max_fixes`, `land.fix_max_cost` and `land.fix_parallel`. A PR that merely trails the trunk is replayed without an agent instead.
 
 **A Rust workspace** with a dedicated e2e crate (`my-e2e`); changes to the core crates run the whole e2e suite:
 
