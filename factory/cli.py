@@ -306,6 +306,10 @@ def cmd_run_one(a) -> int:
                   pr_url=claim.url if claim else (row["pr_url"] if open_pr_run and not a.no_pr else None),
                   land_hold=None, land_holds=0, land_fixes=0, attempts=0, note=None,
                   progress=None)
+        try:
+            landstate.delete_task(root, task.id)
+        except Exception as e:
+            print(f"warning: couldn't delete {task.id}'s shared land record: {e}", file=sys.stderr)
     db.claim(task.id, os.getpid())
 
     def _stopped(signum, frame):
@@ -850,6 +854,17 @@ class _LandHandoffs:
             self._failure(e)
             return landstate.Snapshot()
 
+    def adopt(self, fetched: landstate.Snapshot) -> None:
+        """Make this board's caps at least as high as every count just fetched."""
+        for task_id, record in fetched.tasks.items():
+            row = self.db.task(task_id)
+            if row is None:
+                continue
+            holds = max(row["land_holds"] or 0, len(record.counts.holds))
+            fixes = max(row["land_fixes"] or 0, record.counts.fixes)
+            if holds != row["land_holds"] or fixes != row["land_fixes"]:
+                self.db.update(task_id, land_holds=holds, land_fixes=fixes)
+
     def _instance(self, *, stop_reason: str | None = None) -> handoff.Instance:
         stopped_at = _land_now() if stop_reason is not None else None
         return handoff.Instance(
@@ -1016,6 +1031,7 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
 
     def one_pass() -> land.PassResult:
         fetched = sharing.fetch()       # every pass reads the shared records before it judges
+        sharing.adopt(fetched)
         if a.watch:
             fixes.reap()
         _refresh(db)                 # exactly the refresh factory status --refresh performs
