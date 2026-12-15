@@ -6,11 +6,11 @@ import datetime as dt
 import json
 import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from . import ci, config as C, contracts, gates as G, handoff, lander, prbody, sandbox as S, stack
+from . import ci, config as C, contracts, gates as G, handoff, lander, landstate, prbody, sandbox as S, stack
 from .db import DB, pid_alive
 from .pipeline import Stopped, git, remove_worktree
 from .stack import PR_NUMBER, comment
@@ -319,6 +319,35 @@ class Fixes:
                 self.db.update(task_id, pid=None)
             del self.children[task_id]
 
+    def _cap(self, task_id: str, row) -> None:
+        note = fix_cap_note(row)
+        if row["note"] != note and _comment(self.root, row["pr_url"], note, self.log, task_id):
+            self.db.update(task_id, note=note)
+
+    def _reserve(self, task: contracts.Task, row) -> bool:
+        """Claim one shared fix slot; the cap check is repeated inside every leased retry."""
+        seed = _seed_handoff(self.db, row, row["candidate_sha"])
+        claimed = False
+
+        def update(old: handoff.Handoff | None) -> handoff.Handoff:
+            nonlocal claimed
+            record = handoff.carry(seed, old) if old is not None else seed
+            claimed = record.counts.fixes < self.cfg.land.max_fixes
+            if not claimed:
+                return record
+            counts = replace(record.counts, fixes=record.counts.fixes + 1)
+            return replace(record, counts=counts)
+
+        try:
+            written = landstate.write_task(self.root, task.id, update)
+        except Exception as e:
+            self.log(f"{task.id}: couldn't record its fix: {type(e).__name__}: {e}")
+            return False
+        current = self.db.task(task.id)
+        if current is not None:
+            self.db.update(task.id, land_fixes=max(current["land_fixes"] or 0, written.counts.fixes))
+        return claimed
+
     def start(self, entries: list[tuple]) -> None:
         """Start eligible fixes in plan order, after the pass has landed everything ready."""
         for task, old_row, pr in entries:
@@ -331,9 +360,7 @@ class Fixes:
             if self.db.deps(task)[1]:   # `factory run` refuses until each dependency is merged or has an open PR
                 continue
             if row["land_fixes"] >= self.cfg.land.max_fixes:
-                note = fix_cap_note(row)
-                if row["note"] != note and _comment(self.root, row["pr_url"], note, self.log, task.id):
-                    self.db.update(task.id, note=note)
+                self._cap(task.id, row)
                 continue
             child = self.children.get(task.id)
             if child is not None and child.poll() is None:
@@ -343,6 +370,11 @@ class Fixes:
             running = sum(kid.poll() is None for kid in self.children.values())
             if running >= self.cfg.land.fix_parallel:
                 continue
+            if not self._reserve(task, row):
+                row = self.db.task(task.id)
+                if row is not None and row["land_fixes"] >= self.cfg.land.max_fixes:
+                    self._cap(task.id, row)
+                continue
             args = ["--flow", "fix", "--quiet", "--max-cost", str(self.cfg.land.fix_max_cost),
                     "--max-attempts", "2"]
             try:
@@ -351,7 +383,6 @@ class Fixes:
                 self.log(f"{task.id}: couldn't start a fix: {type(e).__name__}: {e}")
                 continue
             self.children[task.id] = child
-            self.db.update(task.id, land_fixes=self.db.task(task.id)["land_fixes"] + 1)
             self.log(f"{task.id}: fixing {blocker} (pid {getattr(child, 'pid', '?')})")
 
 
@@ -385,6 +416,38 @@ def _fix_running(row, cfg: C.Config, fixes: Fixes | None) -> bool:
     child = fixes.children.get(row["id"]) if fixes is not None else None
     return bool((child is not None and child.poll() is None) or
                 (row["pid"] and pid_alive(row["pid"])))
+
+
+def _board_counts(db: DB, row, head: str, *, exclude_hold: int | None = None) -> handoff.Counts:
+    """Seed a missing shared record from the board and its current hold history."""
+    count = row["land_holds"] or 0
+    held = []
+    if count:
+        reviews = db.conn.execute(
+            "SELECT id, sha FROM runs WHERE task_id=? AND role='land' AND step='review' "
+            "AND outcome='hold' AND sha IS NOT NULL AND sha != '' ORDER BY id", (row["id"],))
+        for review in reviews:
+            if review["id"] != exclude_hold and review["sha"] not in held:
+                held.append(review["sha"])
+        held = held[-count:]
+        if len(held) < count and head and head not in held:
+            held.append(head)
+        while len(held) < count and held:
+            # A pre-sharing board has a count but may not name all of its old heads.
+            held.append(held[-1])
+    return handoff.Counts(holds=tuple(held), fixes=row["land_fixes"] or 0,
+                          no_verdict={}, refused=None)
+
+
+def _seed_handoff(db: DB, row, head: str, *, exclude_hold: int | None = None) -> handoff.Handoff:
+    """Make the first record a hold or fix can update before this pass's full judgement."""
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    return handoff.Handoff(
+        task_id=row["id"], head=head, state="waits", code="waits",
+        reason=_sentence(row["note"] or "factory land is updating its shared counts"),
+        next_step=None, link=row["pr_url"], blocks=(), blocked_by=None,
+        since=now, board="", checked_at=now,
+        counts=_board_counts(db, row, head, exclude_hold=exclude_hold))
 
 
 def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
@@ -452,7 +515,7 @@ def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
             reason=reason, next_step=next_step, link=link,
             blocks=tuple(handoff.stack_above(parents, task.id)), blocked_by=blocked_by,
             since=now, board=board, checked_at=now,
-            counts=handoff.Counts(holds=(), fixes=0, no_verdict={}, refused=None))
+            counts=_board_counts(db, row, head))
         record = handoff.carry(fetched.get(task.id), record)
         records[task.id] = record
         judged[task.id] = record
@@ -462,10 +525,23 @@ def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
 def _hold(root: Path, db: DB, task_id: str, url: str, head: str, report: str, cfg: C.Config,
           log: Callable[[str], None]) -> None:
     row = db.task(task_id)
-    previous = row["land_holds"] or 0
-    holds = previous + 1
-    if previous < cfg.land.max_holds:
-        held = _reviews_at(db, task_id, head)[-1]
+    held = _reviews_at(db, task_id, head)[-1]
+    seed = _seed_handoff(db, row, head, exclude_hold=held["id"])
+
+    def update(old: handoff.Handoff | None) -> handoff.Handoff:
+        record = handoff.carry(seed, old) if old is not None else seed
+        if head in record.counts.holds:
+            return record
+        counts = replace(record.counts, holds=(*record.counts.holds, head))
+        return replace(record, counts=counts)
+
+    try:
+        written = landstate.write_task(root, task_id, update)
+    except Exception as e:
+        log(f"{task_id}: couldn't record its HOLD: {type(e).__name__}: {e}")
+        return
+    holds = max(row["land_holds"] or 0, len(written.counts.holds))
+    if holds <= cfg.land.max_holds:
         note = f"The lander holds it at {head}: `factory run {task_id}` addresses it"
         db.update(task_id, status="changes_requested", land_hold=held["id"], land_holds=holds, note=note)
         _comment(root, url, f"The lander holds this PR at {head}\n\n{_capped(task_id, report)}", log, task_id)

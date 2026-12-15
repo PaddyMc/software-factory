@@ -204,7 +204,11 @@ def from_json(text: str) -> Counts | Handoff | Instance:
 
 
 def _carried_counts(old: Counts, new: Counts) -> Counts:
-    holds = tuple(dict.fromkeys((*old.holds, *new.holds)))
+    held = list(dict.fromkeys((*old.holds, *new.holds)))
+    while len(held) < max(len(old.holds), len(new.holds)) and held:
+        # Legacy boards can know how many holds happened without naming every old head.
+        held.append(held[-1])
+    holds = tuple(held)
     no_verdict = dict(new.no_verdict)
     for head, count in old.no_verdict.items():
         no_verdict[head] = max(count, no_verdict.get(head, 0))
