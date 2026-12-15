@@ -198,8 +198,13 @@ def load_case(dir: Path) -> Case:
 
 
 def load_cases(dirs=None) -> list[Case]:
-    """Load cases below suite directories, sorted by case id."""
-    roots = [FIXTURES] if dirs is None else [Path(d) for d in dirs]
+    """Load cases below one suite directory or several, sorted by case id."""
+    if dirs is None:
+        roots = [FIXTURES]
+    elif isinstance(dirs, (str, Path)):
+        roots = [Path(dirs)]
+    else:
+        roots = [Path(d) for d in dirs]
     found: dict[str, Case] = {}
     for root in roots:
         if not root.is_dir():
@@ -243,8 +248,12 @@ def case_split(case: Case) -> str:
 def materialize(case: Case, dest: Path) -> str:
     """Create the case's starting repository and return its deterministic base commit."""
     dest = Path(dest)
-    # Copy links as links: following them would commit a file or directory in their place.
-    shutil.copytree(case.repo_dir, dest, symlinks=True)
+    if dest.exists():
+        _git(dest, "reset", "--hard", "-q")
+        _git(dest, "clean", "-fdxq")
+    else:
+        # Copy links as links: following them would commit a file or directory in their place.
+        shutil.copytree(case.repo_dir, dest, symlinks=True)
     config_path = dest / C.CONFIG_PATH
     # A mined repository keeps its own config as written: its tests may read it, comments and
     # all. The bench hands every command the case's config, so nothing reads the file for it.
@@ -260,7 +269,9 @@ def materialize(case: Case, dest: Path) -> str:
     _git(dest, "init", "-q", "-b", "main")
     _git(dest, "add", "-A")
     env = {**os.environ, **_GIT_ENV}
-    _git(dest, "-c", "commit.gpgsign=false", "commit", "-q", "-m", f"bench case {case.id}", env=env)
+    changed = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=dest).returncode
+    if changed:
+        _git(dest, "-c", "commit.gpgsign=false", "commit", "-q", "-m", f"bench case {case.id}", env=env)
     return _git(dest, "rev-parse", "HEAD")
 
 

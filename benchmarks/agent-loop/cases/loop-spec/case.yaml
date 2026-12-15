@@ -1,0 +1,44 @@
+title: Document bench visibility and independent solved outcomes
+kind: refactor
+requires:
+- python3
+config:
+  test_paths:
+  - tests/**
+  dependency_sources: []
+  sandbox:
+    ro_binds: []
+    rw_binds: []
+    hide: []
+    path: []
+    env: {}
+    cache_dirs: []
+  unit_tests:
+  - python3 -c "import sys,types,unittest;sys.modules['pytest']=types.SimpleNamespace(mark=types.SimpleNamespace(parametrize=lambda
+    *a,**k:lambda f:f));sys.modules['factory.gates']=types.ModuleType('factory.gates');sys.modules['conftest']=types.ModuleType('conftest');sys.modules['conftest'].git=None;sys.path.insert(0,'tests');m=__import__('test_bench_cases');s=unittest.TestSuite(unittest.FunctionTestCase(getattr(m,n),description=n)
+    for n in ('test_the_shipped_suite_has_five_cases_of_five_kinds',));r=unittest.TextTestRunner(verbosity=2).run(s);sys.exit(not
+    r.wasSuccessful())"
+contract:
+  id: loop-spec-t01
+  goal: Specify chapter 09 so agents cannot confuse visible gate success with an independent hidden solve
+    or inflate the solved-rate denominator with ineligible cells.
+  spec_refs:
+  - docs/plans/loop-spec-t01.md
+  - docs/spec/09-spec.txt
+  depends_on: []
+  non_goals:
+  - Changing bench runner behavior
+  - Writing the spec to please its keyword checks
+  acceptance:
+  - Document starting-tree visibility and the no-sandbox exception.
+  - Define solved, false_pass, failed and ineligible cell outcomes independently.
+  - Zero selected tests is inconclusive and only solved, false_pass and failed are eligible.
+  - Show the three-cell interruption example with a one-cell denominator.
+  verification:
+  - python3 -c "import sys,types,unittest;sys.modules['pytest']=types.SimpleNamespace(mark=types.SimpleNamespace(parametrize=lambda
+    *a,**k:lambda f:f));sys.modules['factory.gates']=types.ModuleType('factory.gates');sys.modules['conftest']=types.ModuleType('conftest');sys.modules['conftest'].git=None;sys.path.insert(0,'tests');m=__import__('test_bench_cases');s=unittest.TestSuite(unittest.FunctionTestCase(getattr(m,n),description=n)
+    for n in ('test_the_shipped_suite_has_five_cases_of_five_kinds', 'chapter_09_covers_cases_and_visibility'));r=unittest.TextTestRunner(verbosity=2).run(s);sys.exit(not
+    r.wasSuccessful())"
+  risk: low
+hidden:
+- python3 -m unittest -v bench_hidden.test_chapter
