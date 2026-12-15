@@ -236,7 +236,7 @@ class App:
                 valid_attempts = False
             if not valid_attempts:
                 errors["max_attempts"] = "Enter a whole number from 1 to 5."
-            if flow not in self.config.flows:
+            if flow not in self.config.flows and flow != "fix":
                 errors["flow"] = "Pick a flow from the list."
             if errors:
                 page = views.run_page(db, self.config, self.home, self.root, self.port, self.token,

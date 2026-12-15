@@ -1923,6 +1923,47 @@ def test_a_flow_without_planner_or_report_opens_a_pr_on_passing_gates(factory_re
     assert "| verification | PASS |" in body
 
 
+def test_a_repository_without_flows_runs_build_review_and_gates(factory_repo, home, fake_gh, monkeypatch):
+    """A repository whose config sets no `flows:` runs the fallback `default`: a build, a review,
+    then the gates and the PR — no plan run, no verify report — and the run log says on one line
+    that no flows are configured and that the fallback runs build, review and gates."""
+    (factory_repo / ".factory/config.yaml").write_text(   # the demo settings, no flow settings at all
+        "name: demo\n"
+        "exclude: [\"docs/user/**\"]\n"
+        "session_log: docs/sessions\n"
+        "e2e:\n"
+        "  dir: crates/e2e/tests/\n"
+        "  language: rust\n"
+        "  run_new: \"cargo test -p demo-e2e --test {target} {name} -- --exact\"\n"
+        "  run_all: \"cargo test -p demo-e2e\"\n"
+        "unit_tests: [\"cargo test --workspace --exclude demo-e2e\"]\n")
+    git(factory_repo, "add", "-A")
+    git(factory_repo, "commit", "-q", "-m", "config: no flows")
+    git(factory_repo, "push", "-q", "origin", "main")
+    calls = _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["attempts"] == 1
+    runs = db.runs("demo-t01")
+    assert [(r["flow"], r["role"], r["step"], r["outcome"]) for r in runs] == \
+        [("default", "build", "build", "committed"), ("default", "review", "review", "APPROVE"),
+         ("default", "verify", "gates", "pass"), ("default", "pr", "pr", "opened")]
+    assert "PLANNER" not in {r for r, _ in calls} and "VERIFIER" not in {r for r, _ in calls}
+
+    sent = open(runs[0]["transcript"]).read()      # no plan step: the builder plans from the contract
+    assert "(This flow has no plan step: plan from the contract.)" in sent
+    body = json.loads(fake_gh.read_text())["prs"]["factory/demo-t01"]["body"]
+    assert "**Flow** `default`: build, review, gates" in body and "Verifier report" not in body
+
+    log = (home / "logs/demo-t01.log").read_text()
+    lines = [line for line in log.splitlines() if "no flows are configured" in line]
+    assert len(lines) == 1                     # one run-log line announces the fallback
+    assert "fallback" in lines[0]
+    assert "build" in lines[0] and "review" in lines[0] and "gates" in lines[0]
+
+
 def test_a_second_reviewer_requesting_changes_sends_the_build_back(factory_repo, home, fake_gh, monkeypatch):
     _flow_config(factory_repo, "flow: careful\nflows:\n  careful:\n    - plan\n    - build\n    - review\n"
                                "    - {name: second-review, kind: review}\n    - verify\n")
@@ -2725,7 +2766,7 @@ def test_the_flow_flag_overrides_the_configured_flow(factory_repo, home, fake_gh
 def test_an_unknown_flow_is_refused_before_any_work(factory_repo, home, monkeypatch, capsys):
     assert main(["run", "demo-t01", "--flow", "nope", *SANDBOX]) == 1
     err = capsys.readouterr().err
-    assert "unknown flow nope (flows: default, fix, strict)" in err
+    assert "unknown flow nope (flows: default, strict)" in err
     assert not (home / "worktrees/demo-t01").exists()
     assert open_db(home).task("demo-t01") is None and open_db(home).runs("demo-t01") == []
 
@@ -2888,7 +2929,9 @@ def test_show_filters_runs_by_step(factory_repo, home, fake_gh, monkeypatch, cap
 
 # The demo plan file is docs/plans/demo/demo.md, so its plan name is `demo`: what `factory run demo` takes.
 PAIR = ("plan_flows:\n  demo: pair\n"
-        "flows:\n  pair:\n    - build\n    - review\n    - {name: second-review, kind: review}\n")
+        "flow: pair\n"                                 # `flows:` demands a `flow:` of its own
+        "flows:\n  pair:\n    - build\n    - review\n    - {name: second-review, kind: review}\n"
+        "  default: [plan, build, review, gates, verify]\n")   # so --flow default still names a flow
 
 
 def test_a_task_runs_on_its_plans_flow_unless_flow_is_given(factory_repo, home, fake_gh, monkeypatch, capsys):
@@ -2967,13 +3010,13 @@ def test_a_task_runs_on_its_plans_flow_unless_flow_is_given(factory_repo, home, 
     assert {r["flow"] for r in open_db(home).runs("demo-t02")} == {"default"}
 
 
-TESTED = ("plan_flows:\n  demo: tested\nflows:\n  tested:\n    - plan\n    - test\n"
+TESTED = ("plan_flows:\n  demo: tested\nflow: tested\nflows:\n  tested:\n    - plan\n    - test\n"
           "    - build\n    - review\n    - verify\n")
 
 
 def test_a_task_checks_its_plans_flow_for_test_paths_and_provider_keys(factory_repo, home, monkeypatch, capsys):
     """The flow plan_flows names is checked up front, exactly as the config's `flow` would be."""
-    _flow_config(factory_repo, TESTED)                      # the config's `flow` stays `default`
+    _flow_config(factory_repo, TESTED)                      # the config's `flow` is `tested` too
     assert main(["run", "demo-t01", *SANDBOX]) == 1
     assert capsys.readouterr().err.strip() == "flow tested has a test step: set test_paths in .factory/config.yaml"
     assert not (home / "worktrees/demo-t01").exists() and open_db(home).task("demo-t01") is None

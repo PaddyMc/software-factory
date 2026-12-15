@@ -164,7 +164,7 @@ class Options:
     stacked_on: tuple[str, ...] = ()       # open dependency PRs this task is built on ("task-t01 (url)")
     resolution: Resolution | None = None   # resolve this PR's conflicts instead of building from the plan
     rework: Rework | None = None           # rework this open PR's head (its failing CI) instead of building from the plan
-    flow: flows.Flow = flows.DEFAULT       # the agent flow a fresh build runs (rework entries are fixed)
+    flow: flows.Flow = flows.FALLBACK      # the agent flow a fresh build runs (rework entries are fixed)
     claim: claims.Claim | None = None      # a fresh build's empty commit and draft PR, already on origin
 
 

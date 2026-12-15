@@ -411,7 +411,9 @@ def test_each_task_gets_its_plans_flow_and_a_max_cost_within_the_budget(repo, ho
     pass-through flags, and its --max-cost is the smaller of --max-cost and the budget left at
     that moment — the budget left alone when --max-cost isn't given."""
     _config(repo, "plan_flows:\n  alpha: solo\n  delta: solo\n  zeta: solo\n"
-                  "flows:\n  solo:\n    - build\n    - review\n    - verify\n")
+                  "flow: default\n"          # every flow the run names is configured: none is built in
+                  "flows:\n  solo:\n    - build\n    - review\n    - verify\n"
+                  "  default: [plan, build, review, gates, verify]\n")
     _plans(repo, alpha=_task("a-t01"), beta=_task("b-t01"), gamma=_task("c-t01"),
            delta=_task("d-t01"), zeta=_task("z-t01"))
     board.sync(contracts.load_all(repo))
@@ -1331,7 +1333,8 @@ def test_start_refuses_up_front_like_a_plan_run(repo, home, fake_gh, capsys, mon
 
     for var in agents.PROVIDER_KEYS.values():
         monkeypatch.setenv(var, "x")
-    _config(repo, "flows:\n  tested:\n    - plan\n    - test\n    - build\n    - review\n    - verify\n"
+    _config(repo, "flow: tested\nflows:\n  tested:\n    - plan\n    - test\n    - build\n"
+                  "    - review\n    - verify\n"
                   "plan_flows:\n  alpha: tested\n")
     capsys.readouterr()
     assert main(["start", "--budget", "5", "--until-idle"]) == 1

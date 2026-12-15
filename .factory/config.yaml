@@ -57,8 +57,11 @@ max_steps:
   select: 80
 
 # Agent flows: named step lists, chosen with `flow:` or per run with `factory run --flow NAME`.
-# The built-in `default` is plan, build, review, gates, verify. Steps follow
-# [plan]? [test]? build+ (review | gates)* [verify]?; a gates step goes after the last review when omitted.
+# Without `flows:`, the factory runs the fallback: build, review and the gates.
+# Once `flows:` is set, `flow:` is required. Steps follow [plan]? [test]? build+ (review | gates)* [verify]?; a
+# gates step goes after the last review when omitted. The default and strict flows are written out below,
+# beside three examples. `default` and `strict` are ordinary names.
+# A build step with candidates (2 to 5) builds and gates them one after another on the first attempt; later attempts build one.
 # strict: test step, resumed builds, gates first, a proving review.
 #   test (map, trim, nudge) → build (map, trim, nudge, resume) → gates → review (prove, trim) → verify
 # The tester writes failing tests from the contract on another model, the builder can't change them,
@@ -74,6 +77,18 @@ max_steps:
 #     - verify
 flow: strict
 flows:
+  default:                  # plan → build → review → gates → verify
+    - plan
+    - build
+    - review
+    - gates
+    - verify
+  strict:                   # test → build → gates → proving review → verify
+    - {kind: test, loop: [map, trim, nudge]}
+    - {kind: build, loop: [map, trim, nudge, resume]}
+    - gates
+    - {kind: review, prove: true, loop: [trim]}
+    - verify
   gates-first:              # the board's best before strict (81% first-attempt pass). Use it for docs-only
     - plan                  # tasks, whose test commands have nothing to turn red: --flow gates-first
     - build

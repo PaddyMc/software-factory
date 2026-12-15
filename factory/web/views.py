@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .. import observe, scheduler
-from ..config import Config
+from ..config import Config, ConfigError
 from ..db import ACTIVE, DB, pid_alive, seconds_since
 from ..log import log_path
 from . import jobs
@@ -507,7 +507,7 @@ def run_page(db: DB, cfg: Config, home: Path, root: Path, port: int | None, toke
   <span class="hint">Independent tasks run side by side.</span>
 </div>"""
     options = "".join(f'<option{" selected" if name == values["flow"] else ""}>{esc(name)}</option>'
-                      for name in sorted(cfg.flows))
+                      for name in sorted({*cfg.flows, "fix"}))
     quiet = '<input type="checkbox" name="quiet" checked hidden>' if kind == "task" else ""
     flags = run_flags(kind, target, values["max_cost"], values["parallel"], values["max_attempts"],
                       values["flow"], cfg)
@@ -522,7 +522,10 @@ def run_page(db: DB, cfg: Config, home: Path, root: Path, port: int | None, toke
     cost = (f"Agents call your model provider, which costs money: at most ${cap:.2f} for each of "
             f"{total_tasks} tasks, ${cap * total_tasks:.2f} in all. The run keeps going if you close this page. "
             "Stop it from the board.")
-    flow = cfg.flows.get(values["flow"], cfg.flows[cfg.flow])
+    try:
+        flow = cfg.flow_for(plan_name, values["flow"])
+    except ConfigError:                         # an invalid form still renders with its error
+        flow = cfg.flow_for(plan_name)
     missing = missing_keys(flow_models(root, flow, cfg), os.environ)
     keys = ""
     if missing:

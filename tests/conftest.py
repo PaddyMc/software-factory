@@ -26,7 +26,10 @@ TASK = """\
 """
 
 # The demo project's settings: a Rust-style e2e requirement and a session log, so the gates under
-# test are the full set. Tests that need a different project write their own config.
+# test are the full set. Tests that need a different project write their own config. Its config
+# defines the `default` and `strict` flows — the ones the code used to build in — and runs
+# `default`, so the CLI tests that run the demo repository, with or without --flow default or
+# --flow strict, keep their flows.
 DEMO_CONFIG = """\
 name: demo
 exclude: ["docs/user/**"]
@@ -37,6 +40,15 @@ e2e:
   run_new: "cargo test -p demo-e2e --test {target} {name} -- --exact"
   run_all: "cargo test -p demo-e2e"
 unit_tests: ["cargo test --workspace --exclude demo-e2e"]
+flow: default
+flows:
+  default: [plan, build, review, gates, verify]
+  strict:
+    - {kind: test, loop: [map, trim, nudge]}
+    - {kind: build, loop: [map, trim, nudge, resume]}
+    - gates
+    - {kind: review, prove: true, loop: [trim]}
+    - verify
 """
 
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
