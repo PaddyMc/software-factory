@@ -153,6 +153,7 @@ def _sentence(text: object) -> str:
 def describe(code: str, **facts) -> tuple[str, str | None]:
     """Fill the catalogue's fixed reason and next step for one case."""
     values = dict(facts)
+    values.setdefault("task_id", "")
     values["head"] = str(facts.get("head") or facts.get("trunk_sha") or "")[:12]
     values["pr"] = _pr_name(facts.get("pr_url"))
     values.setdefault("trunk", "")
@@ -218,7 +219,7 @@ def _carried_counts(old: Counts, new: Counts) -> Counts:
         refused = dict(old.refused) if old.refused is not None else None
     else:
         refused = dict(new.refused)
-        if old.refused is not None:
+        if old.refused is not None and old.refused.get("head") == new.refused.get("head"):
             refused["passes"] = max(int(old.refused.get("passes", 0)),
                                     int(new.refused.get("passes", 0)))
     return Counts(holds=holds, fixes=max(old.fixes, new.fixes),
@@ -230,8 +231,10 @@ def carry(old: Handoff | None, new: Handoff) -> Handoff:
     if old is None:
         return new
     same_case = (old.task_id, old.head, old.code) == (new.task_id, new.head, new.code)
-    return dataclasses.replace(new, since=old.since if same_case else new.since,
-                               counts=_carried_counts(old.counts, new.counts))
+    counts = _carried_counts(old.counts, new.counts)
+    if old.head != new.head and counts.refused is not None and counts.refused["head"] != new.head:
+        counts = dataclasses.replace(counts, refused=None)
+    return dataclasses.replace(new, since=old.since if same_case else new.since, counts=counts)
 
 
 def _time(text: str) -> dt.datetime:

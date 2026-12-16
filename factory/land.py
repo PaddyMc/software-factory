@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import ci, config as C, contracts, gates as G, handoff, lander, landstate, prbody, sandbox as S, stack
-from .db import DB, pid_alive
+from .db import ACTIVE, DB, pid_alive
 from .pipeline import Stopped, git, remove_worktree
 from .stack import PR_NUMBER, comment
 
@@ -96,6 +96,7 @@ class PassResult:
 
     refused: bool = False
     merged: list[str] = field(default_factory=list)
+    records: dict[str, handoff.Handoff] = field(default_factory=dict)
 
 
 def event(message: str) -> None:
@@ -469,6 +470,10 @@ def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
         pr_head = pr.get("headRefOid") or row["candidate_sha"] or ""
         head = row["candidate_sha"] or pr_head
         link = pr.get("html_url") or row["pr_url"]
+        old = fetched.get(task.id)
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now = now_dt.isoformat(timespec="seconds")
+        since = now
         blocked_by = None
         parent = parents.get(task.id)
         seen = set()
@@ -482,6 +487,16 @@ def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
         code = "waits"
         reason = _sentence(why or verdict)
         next_step = None
+        note = row["note"] or ""
+        gone = re.search(r"process (\d+) exited mid-run", note)
+        active_gone = row["status"] in ACTIVE and row["pid"] and not pid_alive(row["pid"])
+        missing = sum(review["outcome"] == "no_verdict"
+                      for review in _reviews_at(db, task.id, head))
+        if old is not None:
+            missing = max(missing, old.counts.no_verdict.get(head, 0))
+        refused = old.counts.refused if old is not None else None
+        if refused is not None and refused["head"] != head:
+            refused = None
         if blocked_by is not None:
             code = "blocked"
             reason, next_step = handoff.describe(
@@ -490,6 +505,57 @@ def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
         elif _fix_running(row, cfg, fixes):
             code = "fixing"
             reason = _sentence(why or row["note"] or "factory land is fixing it")
+        elif row["status"] == "changes_requested" and row["land_hold"] is None:
+            logins = sorted({(review.get("author") or review.get("user") or {}).get("login")
+                             for review in pr.get("reviews") or []
+                             if review.get("state") == "CHANGES_REQUESTED"
+                             and (review.get("author") or review.get("user") or {}).get("login")})
+            if not logins:
+                logins = re.findall(r"@([\w-]+)", note.split(":", 1)[0])
+            code = "review"
+            reason, next_step = handoff.describe(
+                code, task_id=task.id, logins=", ".join(f"@{login}" for login in logins) or "A reviewer",
+                pr_url=link)
+        elif active_gone or (row["status"] == "failed" and gone is not None):
+            code = "gone"
+            pid = row["pid"] or (int(gone.group(1)) if gone is not None else 0)
+            reason, next_step = handoff.describe(code, task_id=task.id, pid=pid)
+        elif row["status"] == "failed":
+            code = "failed"
+            reason, next_step = handoff.describe(
+                code, task_id=task.id, note=note.splitlines()[0] if note else "no note")
+        elif refused is not None:
+            if int(refused["passes"]) >= 2:
+                code = "refused"
+                reason, next_step = handoff.describe(
+                    code, task_id=task.id, head=head, count=int(refused["passes"]),
+                    message=refused["message"], trunk=cfg.trunk)
+            else:
+                reason = _sentence(f"GitHub refused the merge: {refused['message']}; "
+                                   "factory land retries on the next pass")
+        elif missing >= 2:
+            code = "no_verdict"
+            reason, next_step = handoff.describe(
+                code, task_id=task.id, head=head, count=missing, pr_url=link)
+        elif cfg.land is not None and cfg.land.require_checks and not pr.get("statusCheckRollup"):
+            waiting = old is not None and old.head == head and (
+                old.code == "no_checks" or (old.code == "waits" and old.reason.lower() == "waiting for checks."))
+            if waiting:
+                since = old.since
+            try:
+                started = dt.datetime.fromisoformat(since.replace("Z", "+00:00"))
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=dt.timezone.utc)
+                minutes = max(0, int((now_dt - started).total_seconds() // 60))
+            except ValueError:
+                since = now
+                minutes = 0
+            if minutes >= 10:
+                code = "no_checks"
+                reason, next_step = handoff.describe(
+                    code, task_id=task.id, head=head, minutes=minutes, trunk=cfg.trunk, pr_url=link)
+            else:
+                reason = _sentence("waiting for checks")
         elif verdict == "human":
             human_code = _human_code(task, why or "")
             reviewed = any(review["outcome"].upper() == "MERGE"
@@ -509,17 +575,53 @@ def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
             code = "ready"
             reason, next_step = handoff.describe(
                 code, task_id=task.id, head=head, pr_url=link, trunk=cfg.trunk)
-        now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
         record = handoff.Handoff(
             task_id=task.id, head=head, state=handoff.CASES[code], code=code,
             reason=reason, next_step=next_step, link=link,
             blocks=tuple(handoff.stack_above(parents, task.id)), blocked_by=blocked_by,
-            since=now, board=board, checked_at=now,
+            since=since, board=board, checked_at=now,
             counts=_board_counts(db, row, head))
-        record = handoff.carry(fetched.get(task.id), record)
+        record = handoff.carry(old, record)
         records[task.id] = record
         judged[task.id] = record
     return judged
+
+
+def _count_no_verdict(root: Path, db: DB, row, head: str,
+                      log: Callable[[str], None]) -> handoff.Handoff | None:
+    """Count this review once in the shared record, whichever board made it."""
+    seed = _seed_handoff(db, row, head)
+
+    def update(old: handoff.Handoff | None) -> handoff.Handoff:
+        record = old or seed
+        counts = dict(record.counts.no_verdict)
+        counts[head] = counts.get(head, 0) + 1
+        return replace(record, counts=replace(record.counts, no_verdict=counts))
+
+    try:
+        return landstate.write_task(root, row["id"], update)
+    except Exception as e:
+        log(f"{row['id']}: couldn't record its verdict-less review: {type(e).__name__}: {e}")
+        return None
+
+
+def _count_refusal(root: Path, db: DB, row, head: str, message: str,
+                   log: Callable[[str], None]) -> handoff.Handoff | None:
+    """Count consecutive refusals of one head in the shared record."""
+    seed = _seed_handoff(db, row, head)
+
+    def update(old: handoff.Handoff | None) -> handoff.Handoff:
+        record = old or seed
+        previous = record.counts.refused
+        passes = int(previous["passes"]) + 1 if previous is not None and previous["head"] == head else 1
+        refused = {"head": head, "message": message, "passes": passes}
+        return replace(record, counts=replace(record.counts, refused=refused))
+
+    try:
+        return landstate.write_task(root, row["id"], update)
+    except Exception as e:
+        log(f"{row['id']}: couldn't record GitHub's refusal: {type(e).__name__}: {e}")
+        return None
 
 
 def _hold(root: Path, db: DB, task_id: str, url: str, head: str, report: str, cfg: C.Config,
@@ -616,6 +718,7 @@ class TrunkState:
     failed: tuple[str, ...] = ()
     pending: int = 0
     total: int = 0
+    failed_links: tuple[tuple[str, str], ...] = ()
 
 
 def _api_json(root: Path, args: list[str]) -> dict:
@@ -665,6 +768,7 @@ def trunk_state(root: Path, cfg: C.Config) -> TrunkState:
         latest_statuses.setdefault(status.get("context"), status)
 
     failed: list[str] = []
+    failed_links: list[tuple[str, str]] = []
     pending = 0
     for run in latest_runs.values():
         status = str(run.get("status") or "").lower()
@@ -672,11 +776,16 @@ def trunk_state(root: Path, cfg: C.Config) -> TrunkState:
         if status != "completed":
             pending += 1
         elif conclusion not in ("success", "neutral", "skipped"):
-            failed.append(str(run.get("name")))
+            name = str(run.get("name"))
+            failed.append(name)
+            display = name if name.startswith("factory /") else f"factory / {name}"
+            failed_links.append((display, str(run.get("html_url") or "")))
     for name, status in latest_statuses.items():
         state = str(status.get("state") or "").lower()
         if state in ("failure", "error"):
             failed.append(str(name))
+            display = name if name.startswith("factory /") else f"factory / {name}"
+            failed_links.append((display, str(status.get("target_url") or "")))
         elif state != "success":
             pending += 1
 
@@ -689,7 +798,8 @@ def trunk_state(root: Path, cfg: C.Config) -> TrunkState:
         state = "green"
     else:
         state = "none" if cfg.land is None or cfg.land.require_checks else "green"
-    return TrunkState(state=state, sha=sha, failed=tuple(failed), pending=pending, total=total)
+    return TrunkState(state=state, sha=sha, failed=tuple(failed), pending=pending, total=total,
+                      failed_links=tuple(failed_links))
 
 
 # A watch runs many passes in one process. Log each distinct wait once, but log it again after
@@ -717,7 +827,8 @@ def _green_trunk_head(root: Path, cfg: C.Config, log: Callable[[str], None]) -> 
 
 def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple], *,
              refresh: Callable[[], None], model: str | None = None, no_sandbox: bool = False,
-             log: Callable[[str], None] = event, reasons: dict[str, str] | None = None) -> PassResult:
+             log: Callable[[str], None] = event, reasons: dict[str, str] | None = None,
+             shared: dict[str, handoff.Handoff] | None = None) -> PassResult:
     """Judge a snapshot of open PRs in plan order and land those whose decisions permit it.
 
     The snapshot matters for stacks: after a bottom PR merges, refresh restacks the top PR, which is
@@ -725,6 +836,7 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
     """
     result = PassResult()
     reasons = reasons if reasons is not None else {}
+    shared = shared if shared is not None else {}
     trunk_head = _green_trunk_head(root, cfg, log)
     if trunk_head is None:
         return result
@@ -740,6 +852,9 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
                 row = db.task(task.id)
         kind, why = readiness(row, task, pr, cfg)
         human_only = _human_review(task, kind, why)
+        if (kind == "ready" or human_only) and cfg.land.require_checks and not pr.get("statusCheckRollup"):
+            _reason(reasons, task.id, "waits", "waiting for checks", log)
+            continue
         prior = _reviews_at(db, task.id, head) if head else []
         latest = prior[-1] if prior else None
         on_trunk = pr.get("baseRefName") == cfg.trunk and pr.get("baseRefName") != cfg.land.release
@@ -771,8 +886,11 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
             continue
         else:
             missing = sum(r["outcome"] == "no_verdict" for r in prior)
+            previous = shared.get(task.id)
+            if previous is not None:
+                missing = max(missing, previous.counts.no_verdict.get(head, 0))
             if missing >= 2:
-                _reason(reasons, task.id, "waits", "the lander gave no verdict twice at this head", log)
+                _reason(reasons, task.id, "no_verdict", "the lander gave no verdict twice at this head", log)
                 continue
             log(f"{task.id}: reviewing {head[:12]}" + (" (retry without a verdict)" if missing else ""))
             merge_base = git(root, "merge-base", _trunk_ref(root, cfg.trunk), head)
@@ -789,6 +907,9 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
             _hold(root, db, task.id, row["pr_url"], head, review.report, cfg, log)
             continue
         if review.decision != "MERGE":
+            written = _count_no_verdict(root, db, row, head, log)
+            if written is not None:
+                result.records[task.id] = written
             _reason(reasons, task.id, "waits", "the lander gave no verdict at this head", log)
             continue
         if human_only:
@@ -812,8 +933,17 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
         log(f"{task.id}: merging {head[:12]} with {cfg.land.method}")
         response = _merge(root, row["pr_url"], cfg.land.method, head)
         if response.returncode != 0:
-            message = (response.stderr or response.stdout).strip() or "GitHub refused the merge"
+            text = (response.stderr or response.stdout).strip()
+            try:
+                payload = json.loads(text)
+                message = str(payload.get("message") or text) if isinstance(payload, dict) else text
+            except json.JSONDecodeError:
+                message = text
+            message = message or "GitHub refused the merge"
             log(f"{task.id}: GitHub refused the merge: {message}")
+            written = _count_refusal(root, db, row, head, message, log)
+            if written is not None:
+                result.records[task.id] = written
             result.refused = True
             continue
         _comment(root, row["pr_url"],
