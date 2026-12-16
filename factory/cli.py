@@ -1407,6 +1407,28 @@ def cmd_logs(a) -> int:
                 return 0
 
 
+def cmd_say(a) -> int:
+    db = _db()
+    row = db.task(a.task_id)
+    if row is None:
+        print(f"{a.task_id} isn't on the board", file=sys.stderr)
+        return 1
+    if row["status"] not in ACTIVE or not pid_alive(row["pid"]):
+        print(f"{a.task_id} isn't running ({row['status']}); there's nothing to tell", file=sys.stderr)
+        return 1
+    text = sys.stdin.read() if a.message == ["-"] else " ".join(a.message)
+    text = text.strip()
+    if not text:
+        print("the message is empty", file=sys.stderr)
+        return 1
+    if len(text) > 4_000:
+        print(f"the message is {len(text):,} characters; the limit is 4,000", file=sys.stderr)
+        return 1
+    db.add_message(a.task_id, text)
+    print(f"sent to {a.task_id}: the agent gets it before its next model call")
+    return 0
+
+
 def cmd_show(a) -> int:
     db = _db()
     row = db.task(a.task_id)
@@ -1420,6 +1442,21 @@ def cmd_show(a) -> int:
         print(f"- cost: ${row['cost_usd']:.4f}")
     if row["status"] in ACTIVE:
         print(f"- process: {row['pid']} ({'alive' if pid_alive(row['pid']) else 'GONE'}), now: {row['activity']}")
+    messages = db.run_messages(a.task_id)
+    if messages:
+        print("\n## Messages this run")
+        for message in messages:
+            sent = dt.datetime.fromisoformat(message["sent_at"].replace("Z", "+00:00"))
+            sent = sent.replace(tzinfo=dt.timezone.utc) if sent.tzinfo is None else sent.astimezone(dt.timezone.utc)
+            if message["dropped_at"]:
+                fate = "not delivered: the run ended first"
+            elif message["delivered_at"]:
+                received = db.conn.execute("SELECT * FROM runs WHERE id=?", (message["run_id"],)).fetchone()
+                label = received["step"] or received["role"]
+                fate = f"{label}#{received['attempt']} got it before step {message['before_step']}"
+            else:
+                fate = "waiting"
+            print(f"- {sent:%H:%M:%S} UTC — {fate} — {message['text']}")
     for r in db.runs(a.task_id):
         if a.role and r["role"] != a.role:
             continue
@@ -2080,6 +2117,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--wait", type=float, default=10.0, metavar="SECONDS",
                    help="seconds to wait for each process before SIGKILL (default: 10)")
     s.set_defaults(fn=cmd_stop)
+
+    s = sub.add_parser("say", help="send a message to a running task's agent")
+    s.add_argument("task_id", metavar="TASK")
+    s.add_argument("message", nargs="+", metavar="MESSAGE", help="the message, or - to read it from stdin")
+    s.set_defaults(fn=cmd_say)
 
     s = sub.add_parser("top", help="live dashboard: plans with their task counters, running tasks, recent events")
     s.add_argument("plan", nargs="?", help="only this plan (name or path)")
