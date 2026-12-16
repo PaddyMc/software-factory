@@ -14,6 +14,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 from factory import claims
 from factory.cli import main
 from factory.contracts import parse_text
@@ -22,6 +24,14 @@ from factory.db import open_db
 from conftest import plan_text
 
 HIDDEN = " hidden (merged, held or waiting): factory status -v lists every task"
+
+
+@pytest.fixture(autouse=True)
+def without_land(tmp_path, monkeypatch):
+    """These are the no-land board's golden lines, not the developer checkout's land board."""
+    monkeypatch.chdir(tmp_path)
+
+
 WORKER = ("worker: pid {pid} since 09:05 UTC · waiting · $0.00 of $20.00 today · "
           "3 PRs wait for a merge: #87, #89, #93")
 
