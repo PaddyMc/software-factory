@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import json
 import os
@@ -788,6 +789,14 @@ def _refresh(db) -> None:
             msg = restack(db, repo_root(), home, row["id"])
             if msg:
                 print(msg, file=sys.stderr)
+    root = repo_root()
+    if C.load(root).land:
+        try:
+            snapshot = landstate.fetch(root)
+        except Exception as e:
+            print(f"warning: couldn't fetch shared land records: {type(e).__name__}: {e}", file=sys.stderr)
+        else:
+            landstate.cache(db, snapshot, _land_now())
 
 
 def _claim_land(home: Path) -> bool:
@@ -1257,8 +1266,78 @@ def cmd_promote(a) -> int:
     return 0
 
 
-def _detail(db, r) -> str:
-    return observe.detail(db, r)
+def _detail(db, r, record=None) -> str:
+    return observe.detail(db, r, record)
+
+
+def _land_configured() -> bool:
+    """Read the checkout's config without making a read-only board command call git."""
+    directory = Path.cwd().resolve()
+    for root in (directory, *directory.parents):
+        if (root / C.CONFIG_PATH).is_file():
+            return C.load(root).land is not None
+    return False
+
+
+def _land_seconds(value: str | None, now: dt.datetime) -> float | None:
+    if not value:
+        return None
+    try:
+        stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=dt.timezone.utc)
+        return max(0, (now - stamp).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def _land_clock(value: str | None) -> str:
+    try:
+        return dt.datetime.fromisoformat((value or "").replace("Z", "+00:00")).strftime("%H:%M")
+    except ValueError:
+        return value or "unknown time"
+
+
+def _print_land_status(groups, snapshot, fetched_at, records, now) -> None:
+    instances = []
+    for instance in snapshot.instances.values():
+        active_at = instance.stopped_at or instance.checked_at
+        age = _land_seconds(active_at, now)
+        if age is not None and age <= 24 * 3600:
+            instances.append((instance, age))
+    if not snapshot.instances:
+        print("land: no land has shared its state with this board")
+    fetched = observe.human_secs(_land_seconds(fetched_at, now)) if fetched_at else None
+    for instance, age in instances:
+        if instance.stopped_at or instance.stop_reason:
+            stopped = _land_clock(instance.stopped_at or instance.checked_at)
+            state = f"stopped {stopped}: {instance.stop_reason or 'stopped'}"
+        elif instance.watching:
+            state = f"watching, last pass {observe.human_secs(age)} ago"
+        else:
+            state = f"one pass {observe.human_secs(age)} ago"
+        line = (f"land on {instance.host}: {state} · {instance.trunk} {instance.trunk_state} "
+                f"at {instance.trunk_sha[:7]}")
+        if fetched is not None:
+            line += f" · fetched {fetched} ago"
+        print(line)
+
+    rows = [row for _name, rs in groups for row in rs]
+    open_prs = sum(row["status"] == "pr_open" for row in rows)
+    cases = handoff.board_cases(snapshot.instances.values(), open_prs, now)
+    needs = [(row, records[row["id"]]) for row in rows
+             if row["id"] in records and records[row["id"]].state == "you"]
+    if not cases and not needs:
+        return
+    print("needs you:")
+    for code, reason, next_step in cases:
+        print(f"NEEDS YOU {code}")
+        print(f"    why:    {reason}")
+        if next_step:
+            print(f"    do:     {next_step}")
+    for row, record in needs:
+        for line in handoff.render(record, row["pr_url"] or record.link or ""):
+            print(line)
 
 
 def cmd_status(a) -> int:
@@ -1266,16 +1345,30 @@ def cmd_status(a) -> int:
     if a.refresh:
         _refresh(db)
     rows = observe.in_plan(db.tasks(), a.plan)
+    land_configured = _land_configured()
+    snapshot, fetched_at, records = landstate.Snapshot(), None, {}
+    if land_configured:
+        snapshot, fetched_at = landstate.cached(db)
+        records = landstate.current(db, snapshot)
     if a.json:
-        print(json.dumps([dict(r) | {"detail": _detail(db, r)} for r in rows], indent=2))
+        result = []
+        for row in rows:
+            item = dict(row) | {"detail": _detail(db, row)}
+            if row["id"] in records:
+                item["land"] = dataclasses.asdict(records[row["id"]])
+            result.append(item)
+        print(json.dumps(result, indent=2))
         return 0
+    groups = observe.plan_groups(db, rows)
     if worker := observe.worker_line(db, factory_home()):
         print(worker)
+    if land_configured:
+        _print_land_status(groups, snapshot, fetched_at, records, dt.datetime.now(dt.timezone.utc))
     if not rows:
         print(f"no tasks in {a.plan}" if a.plan else "no tasks yet — `factory sync` loads every contract from the plans")
     compact = not a.plan and not a.verbose
     done, hidden = [], 0
-    for name, rs in observe.plan_groups(db, rows):
+    for name, rs in groups:
         if compact and all(r["status"] in observe.DONE for r in rs):
             done.append(name)
             hidden += len(rs)
@@ -1287,7 +1380,8 @@ def cmd_status(a) -> int:
                 continue
             cost = f"${r['cost_usd']:.2f}" if r["cost_usd"] is not None else ""
             status = "DEAD" if observe.liveness(r) else r["status"]
-            print(f"  {r['id']:<32} {status:<10} builds={r['attempts']:<2} {cost:>6} {_detail(db, r)}")
+            print(f"  {r['id']:<32} {status:<10} builds={r['attempts']:<2} {cost:>6} "
+                  f"{_detail(db, r, records.get(r['id']))}")
     if done:
         print(f"done: {', '.join(done)} ({len(done)} plan{'s' if len(done) != 1 else ''})")
     if hidden:
@@ -1473,6 +1567,22 @@ def cmd_show(a) -> int:
         print(f"- cost: ${row['cost_usd']:.4f}")
     if row["status"] in ACTIVE:
         print(f"- process: {row['pid']} ({'alive' if pid_alive(row['pid']) else 'GONE'}), now: {row['activity']}")
+    record = None
+    if _land_configured():
+        snapshot, _fetched_at = landstate.cached(db)
+        record = landstate.current(db, snapshot).get(a.task_id)
+    if record is not None:
+        counts = record.counts
+        print("\n## land\n")
+        print(f"- state: {record.state}")
+        print(f"- reason: {record.reason}")
+        print(f"- next step: {record.next_step or '-'}")
+        print(f"- since: {record.since}")
+        print(f"- blocks: {', '.join(record.blocks) or '-'}")
+        print(f"- counts: holds={','.join(counts.holds) or '0'}, fixes={counts.fixes}, "
+              f"no_verdict={json.dumps(counts.no_verdict, sort_keys=True)}, refused={counts.refused}")
+        print(f"- board: {record.board}")
+        print(f"- checked_at: {record.checked_at}")
     for r in db.runs(a.task_id):
         if a.role and r["role"] != a.role:
             continue

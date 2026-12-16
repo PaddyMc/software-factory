@@ -62,7 +62,8 @@ def _dead_pid():
     return process.pid
 
 
-def test_status_and_top_show_the_worker(home, capsys):
+def test_status_and_top_show_the_worker(home, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)                         # assert the no-land board's lines
     db = _db(home)
     _spend(db, "demo-t01", 6.4)
     _spend(db, "demo-t02", 100.0, days_ago=1)        # yesterday's spend doesn't count today

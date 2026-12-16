@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import shutil
 import time
 from collections import Counter
@@ -62,7 +63,23 @@ def failing_summary(note: str | None) -> str:
     return (note or "").splitlines()[0] if note else ""
 
 
-def detail(db: DB, row) -> str:
+def _land_suffix(record) -> str:
+    if record.state == "you":
+        return f"needs you: {record.reason}"
+    if record.state == "blocked":
+        blocker = record.blocked_by
+        if blocker is None:
+            match = re.match(r"Stacked on ([^,]+), which needs you\.", record.reason)
+            blocker = match.group(1) if match else "its blocker"
+        return f"blocked by {blocker}"
+    if record.state == "fixing":
+        return f"land: fixing {record.reason}".rstrip()
+    if record.state == "ready":
+        return "land: ready"
+    return f"land: {record.reason or record.state}"
+
+
+def detail(db: DB, row, record=None) -> str:
     """One-line description of where a task is (shared by `status` and `top`)."""
     st = row["status"]
     if st in ACTIVE:
@@ -80,8 +97,14 @@ def detail(db: DB, row) -> str:
         ready = db.readiness(row["id"])
         return ready + (f" · last run: {failing_summary(row['note'])}" if st == "failed" and row["note"] else "")
     if st == "pr_open":
+        if record is not None and row["pr_url"]:
+            stacked = f"stacked on {row['stacked_on']} · " if row["stacked_on"] else ""
+            return f"{stacked}{row['pr_url']} · {_land_suffix(record)}"
         return (row["pr_url"] or "") + (f" · stacked on {row['stacked_on']}" if row["stacked_on"] else "")
     if st in ("conflict", "ci_failed", "changes_requested"):
+        if record is not None and row["pr_url"]:
+            note = failing_summary(row["note"])
+            return (f"{note} · " if note else "") + f"{row['pr_url']} · {_land_suffix(record)}"
         return f"{row['pr_url'] or ''} · {failing_summary(row['note'])}"
     return failing_summary(row["note"])
 
