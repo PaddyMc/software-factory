@@ -620,7 +620,7 @@ class LangChainRoles:
             (contract_block(ctx.task) if step.kind != "release" else "", True),
             (project_rules(self.cfg, tester=step.kind == "test") if step.kind != "release" else "", False),
             (f"Today: {dt.date.today().isoformat()}. Worktree root is the tools' working directory.", True),
-            (_repo_guidance(ctx.worktree, self.cfg.guidance), False),
+            (_repo_guidance(self.root, self.cfg.guidance), False),
         ]
         if step.kind == "review" and step.prove:
             parts.insert(3, (proof_rules(), False))
