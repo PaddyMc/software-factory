@@ -55,6 +55,17 @@ CREATE TABLE IF NOT EXISTS runs (
     tokens_out INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id, id);
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY,
+    task_id      TEXT NOT NULL,
+    run_started  TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    sent_at      TEXT NOT NULL,
+    run_id       INTEGER,
+    before_step  INTEGER,
+    delivered_at TEXT,
+    dropped_at   TEXT
+);
 CREATE TABLE IF NOT EXISTS land_tasks (
     task_id    TEXT PRIMARY KEY,
     record     TEXT NOT NULL,
@@ -163,6 +174,28 @@ class DB:
     def ready(self, task_id: str) -> bool:
         """Every dependency is merged or has an open PR to build on."""
         return not self.deps(self.contract(task_id))[1]
+
+    # ------------------------------------------------------------ messages
+
+    def add_message(self, task_id: str, text: str) -> int:
+        """Store a message for the task's current run and return its id."""
+        row = self.task(task_id)
+        if row is None:
+            raise KeyError(task_id)
+        cur = self.conn.execute(
+            "INSERT INTO messages (task_id, run_started, text, sent_at) VALUES (?, ?, ?, ?)",
+            (task_id, row["started_at"], text, now()))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def run_messages(self, task_id: str) -> list[sqlite3.Row]:
+        """The task's current run's messages, oldest first."""
+        row = self.task(task_id)
+        if row is None:
+            return []
+        return self.conn.execute(
+            "SELECT * FROM messages WHERE task_id=? AND run_started=? ORDER BY id",
+            (task_id, row["started_at"])).fetchall()
 
     # ------------------------------------------------------------ runs
 
