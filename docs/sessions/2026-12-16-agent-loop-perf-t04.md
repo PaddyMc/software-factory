@@ -33,3 +33,24 @@
 - `uv run --offline python3 benchmarks/agent-loop/export.py --help` — exit 0, confirmed the
   positional `repo suite destination` interface.
 - `uv run pytest -q` — exit 0, 971 passed.
+
+## Review round 3
+
+- Resolved and expanded `--out` before creating run, case or cell paths, so relative and
+  `~`-style values remain valid when a bench child changes to its arm checkout. A relative
+  output regression check retained all 36 solved cells and all 36 native `cell.json` files.
+- Printed the union of baseline and candidate role names, including candidate-only roles.
+- Made checkout interruption cleanup cover partially created worktrees and moved both checkout
+  calls inside their callers' cleanup regions.
+- Corrected the guide's preflight description and documented the driver's exact
+  `$FACTORY_HOME/cache/uv` warm-cache seed location.
+
+### Additional commands run
+
+- Relative `--out rel-results` fixture-window check — final exit 0, 36 solved cells and 36
+  preserved native `cell.json` files. Two initial ad hoc harness invocations exited 1 before
+  starting the runner because their own import path/`tempfile` setup was incomplete.
+- Candidate-only role output and interrupted-checkout cleanup check — final exit 0.
+- `uv run --offline pytest -q tests/test_loop_perf_run.py::test_preview_resolves_both_real_configurations_without_calls tests/test_loop_perf_run.py::test_run_and_report_use_the_same_recorded_cells tests/test_loop_perf_run.py::test_budget_and_interruption_cannot_turn_green tests/test_loop_perf_run.py::test_schedule_overlap_does_not_start_a_second_run` —
+  exit 0, 4 passed.
+- `uv run pytest -q` — exit 0, 971 passed.

@@ -94,15 +94,15 @@ def _checkout_arms(driver: Path, parent: Path, revisions: dict[str, str]) -> dic
     try:
         for arm in ARMS:
             root = parent / "checkouts" / arm
+            roots[arm] = root  # Include a partially created checkout in interrupt cleanup.
             root.parent.mkdir(parents=True, exist_ok=True)
             result = subprocess.run(["git", "worktree", "add", "--detach", str(root), revisions[arm]],
                                     cwd=driver, capture_output=True, text=True)
             if result.returncode:
                 raise EvaluationError(f"cannot check out {arm} revision {revisions[arm]}: "
                                       f"{result.stderr.strip()}")
-            roots[arm] = root
         return roots
-    except Exception:
+    except BaseException:
         for root in roots.values():
             _remove_worktree(driver, root)
         raise
@@ -468,10 +468,11 @@ def _changed_roles(evidence: dict) -> None:
     for flow in FLOWS:
         baseline = evidence["baseline"].get("variants", {}).get(flow, {}).get("steps", [])
         candidate = evidence["candidate"].get("variants", {}).get(flow, {}).get("steps", [])
-        after = {step.get("name"): step for step in candidate}
-        for before in baseline:
-            name = before.get("name")
-            other = after.get(name, {})
+        before_steps = {step.get("name"): step for step in baseline}
+        after_steps = {step.get("name"): step for step in candidate}
+        for name in dict.fromkeys([*before_steps, *after_steps]):
+            before = before_steps.get(name, {})
+            other = after_steps.get(name, {})
             if all(before.get(key) == other.get(key) for key in ("model", "max_steps", "prompt_sha")):
                 continue
             changed = True
@@ -519,9 +520,10 @@ def _execute_window(driver: Path, home: Path, revisions: dict[str, str], budget:
     frozen = run_dir / "cases"
     shutil.copytree(driver / "benchmarks" / "agent-loop" / "cases", frozen, symlinks=True)
     loaded, case_records, suite_sha = _load_suite(frozen)
-    roots = _checkout_arms(driver, run_dir, revisions)
-    started_at = _now()
+    roots = {}
     try:
+        roots = _checkout_arms(driver, run_dir, revisions)
+        started_at = _now()
         records, configs = _resolve_arms(roots, revisions, case_records, suite_sha, window_id, started_at)
         _check_prices(records)
         _preflight(roots, configs, loaded)
@@ -608,8 +610,9 @@ def _execute_window(driver: Path, home: Path, revisions: dict[str, str], budget:
 def _preview(driver: Path, revisions: dict[str, str]) -> int:
     loaded, case_records, suite_sha = _load_suite(driver / "benchmarks" / "agent-loop" / "cases")
     with tempfile.TemporaryDirectory(prefix="agent-loop-preview-") as scratch:
-        roots = _checkout_arms(driver, Path(scratch), revisions)
+        roots = {}
         try:
+            roots = _checkout_arms(driver, Path(scratch), revisions)
             records, _ = _resolve_arms(roots, revisions, case_records, suite_sha,
                                        "preview", _now())
             _check_prices(records)
@@ -738,8 +741,9 @@ def main(argv: list[str] | None = None) -> int:
         budget = _positive_budget(args.max_cost)
         cfg = C.load(driver)
         home = cfg.home_dir().expanduser().resolve()
+        out = args.out.expanduser().resolve() if args.out is not None else None
         with _RunLock(home, driver):
-            return _execute_window(driver, home, revisions, budget, args.out, first, first_path)
+            return _execute_window(driver, home, revisions, budget, out, first, first_path)
     except EvaluationError as error:
         print(f"agent-loop: {error}", file=sys.stderr)
         return 2

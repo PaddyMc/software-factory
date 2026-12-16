@@ -9,9 +9,12 @@ three cases × three repeats. Baseline-first and candidate-first pairs alternate
 ## Prerequisites
 
 Run the driver from a trusted checkout with Git objects for both revisions and for all three
-case manifests. Each arm needs its locked dependencies in the offline `uv` cache. The driver
-uses its own `benchmarks/agent-loop/cases`; it copies that suite into the result directory
-before either arm can make a paid call.
+case manifests. Each arm's locked dependencies must already be warm in the **driver's**
+`$FACTORY_HOME/cache/uv`, not only in `uv`'s global default cache. Warm that cache for both
+revisions before going offline. The runner snapshots `$FACTORY_HOME/cache` once, seeds both
+arm state directories from that snapshot, and points each install at its own seeded `uv`
+cache. The driver uses its own `benchmarks/agent-loop/cases`; it copies that suite into the
+result directory before either arm can make a paid call.
 
 Preview and run also require a cached price for every model assigned to a planning, testing,
 building, review or verification role. OpenRouter prices are read from
@@ -71,8 +74,9 @@ separate state directories populated from one cache snapshot. The frozen case di
 attempt cap, sandbox setting and cache policy are shared.
 
 Before scheduling, the runner preflights **every case for both arms**. This checks provider
-requirements, required tools, offline dependency sources, read-only inputs and hidden-check
-execution. A failed preflight, unknown ref, missing price or invalid budget refuses the run
+requirements, required tools, offline dependency sources, read-only inputs, and that
+hidden/solution files are not exposed inside the sandbox; it does not execute the hidden
+checks. A failed preflight, unknown ref, missing price or invalid budget refuses the run
 before a paid cell.
 
 The result is printed as `evidence: PATH`. By default it is a new directory under
