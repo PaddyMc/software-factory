@@ -293,7 +293,7 @@ def test_dry_run_prints_each_open_pr_and_changes_nothing(land_repo, home, fake_g
     _shape(lines[1], "alpha-t01", "waits: the lander reviews it first and a person merges it.",
            "https://github.test/pr/2")
     _shape(lines[2], "alpha-t03", "waits: stacked on alpha-t02", "https://github.test/pr/3")
-    _shape(lines[3], "zoo-t01", f"waits: changes_requested: {ZOO_NOTE}", "https://github.test/pr/4")
+    _shape(lines[3], "zoo-t01", "needs you: @alice requested changes.", "https://github.test/pr/4")
     # merged, queued and PR-less tasks have no open factory PR
     assert not _pr_lines(text, ("zoo-t02", "zoo-t03", "solo-t01"))
 
