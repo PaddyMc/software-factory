@@ -633,7 +633,9 @@ def test_a_head_without_a_verdict_is_retried_at_most_twice(live_land, home, fake
         "SELECT * FROM runs WHERE role='land' AND step='review' AND outcome='no_verdict'").fetchall()
     assert len(runs) == 2 and all(r["sha"] == head for r in runs)
     pr = _github(fake_gh)["prs"]["factory/demo-t01"]
-    assert pr["state"] == "OPEN" and not pr["issue_comments"]
+    assert pr["state"] == "OPEN"
+    assert len(pr["issue_comments"]) == 1               # only the needs-you handoff, no review comment
+    assert pr["issue_comments"][0]["body"].startswith("<!-- factory-land ")
 
 
 def test_a_merge_github_refuses_is_retried_without_a_new_review(live_land, home, fake_gh, monkeypatch, capsys):

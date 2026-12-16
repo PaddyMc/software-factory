@@ -182,6 +182,12 @@ def test_no_verdict_twice_needs_you_on_every_board(boards, fake_gh, monkeypatch,
     assert record.counts.no_verdict == {head: 2}         # the count is shared between boards
     assert (record.code, record.state) == ("no_verdict", "you")
     assert "twice" in record.reason and head[:12] in record.reason
+    pr = _github(fake_gh)["prs"]["factory/demo-t01"]
+    assert len(pr["issue_comments"]) == 1               # its one land comment says a person is needed
+    body = pr["issue_comments"][0]["body"]
+    assert body.startswith(landstate.COMMENT_PREFIX)
+    assert "## factory land: needs you" in body
+    assert [label["name"] for label in pr["labels"]] == [landstate.LABEL]
 
     code, _ = _pass(monkeypatch, home_a, capsys)         # no land reviews that head again
     assert code == 0

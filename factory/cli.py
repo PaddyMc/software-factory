@@ -959,8 +959,7 @@ class _LandHandoffs:
                 continue
             changed = old is None or (old.state, old.code, old.reason) != \
                 (written.state, written.code, written.reason)
-            if changed and written.code != "no_verdict" and (
-                    written.state == "you" or (old is not None and old.state == "you")):
+            if changed and (written.state == "you" or (old is not None and old.state == "you")):
                 try:
                     landstate.sync_comment(self.root, written.link, written)
                 except Exception as e:

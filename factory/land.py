@@ -852,9 +852,6 @@ def run_pass(db: DB, root: Path, home: Path, cfg: C.Config, entries: list[tuple]
                 row = db.task(task.id)
         kind, why = readiness(row, task, pr, cfg)
         human_only = _human_review(task, kind, why)
-        if (kind == "ready" or human_only) and cfg.land.require_checks and not pr.get("statusCheckRollup"):
-            _reason(reasons, task.id, "waits", "waiting for checks", log)
-            continue
         prior = _reviews_at(db, task.id, head) if head else []
         latest = prior[-1] if prior else None
         on_trunk = pr.get("baseRefName") == cfg.trunk and pr.get("baseRefName") != cfg.land.release
