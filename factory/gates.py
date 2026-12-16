@@ -1,9 +1,9 @@
 """Deterministic gates for a candidate commit. These — not an agent — decide pass/fail.
 
 Always: clean, diff, conflict_markers, plan_untouched, verification. A test commit adds
-acceptance_untouched. When the project configures them (`.factory/config.yaml`): session_log,
-e2e_written, unit_tests, e2e_tests. Order: clean, diff, conflict_markers, plan_untouched,
-acceptance_untouched, session_log, e2e_written, verification, unit_tests, e2e_tests.
+acceptance_untouched. When the project configures them (`.factory/config.yaml`): secrets,
+session_log, e2e_written, unit_tests, e2e_tests. Order: clean, diff, conflict_markers, plan_untouched,
+acceptance_untouched, secrets, session_log, e2e_written, verification, unit_tests, e2e_tests.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ from pathlib import Path
 
 from .config import E2E, Config
 from .contracts import Task
+from .globs import matches_any
+from .security import secret_lines
 from .tools import denied_pattern
 from .verification import PASS, classify, tests_run
 
@@ -126,7 +128,8 @@ def run_gates(task: Task, worktree: Path, base: str, sha: str, sandbox, cfg: Con
     changed = f"{len(files)} files changed" + (f" (lockfile changes: {', '.join(lock)})" if lock else "")
     add(Gate("diff", bool(files), changed if files else "no changes"))
 
-    markers = conflict_markers(git(worktree, "diff", f"{base}..{sha}"))
+    patch = git(worktree, "diff", f"{base}..{sha}")
+    markers = conflict_markers(patch)
     add(Gate("conflict_markers", not markers, ("conflict markers left at " + ", ".join(markers[:20])) if markers
              else "no conflict markers"))
 
@@ -140,13 +143,28 @@ def run_gates(task: Task, worktree: Path, base: str, sha: str, sandbox, cfg: Con
             if path not in present:
                 removed.append(f"{path} deleted")
                 continue
-            patch = git(worktree, "diff", f"{test_commit}..{sha}", "--", path)
-            count = sum(line.startswith("-") and not line.startswith("---") for line in patch.splitlines())
+            test_patch = git(worktree, "diff", f"{test_commit}..{sha}", "--", path)
+            count = sum(line.startswith("-") and not line.startswith("---") for line in test_patch.splitlines())
             if count:
                 removed.append(f"{path}: {count} lines removed")
         detail = ("; ".join(removed) if removed else
                   f"locked: {', '.join(test_files)}; red: {', '.join(test_red)}")
         add(Gate("acceptance_untouched", not removed, detail))
+
+    if cfg.security:
+        matches = secret_lines(patch)
+        blocked = [m for m in matches if not matches_any(m[0], cfg.security.allow_secrets)]
+        allowed = len(matches) - len(blocked)
+        detail = [f"{path}:{line} {name}" for path, line, name in matches[:20]]
+        if len(matches) > 20:
+            detail.append(f"{len(matches) - 20} more matches not shown")
+        if allowed:
+            detail.append(f"{allowed} match{'es' if allowed != 1 else ''} in allow_secrets paths (not failed)")
+        if blocked:
+            detail.append("remove the credential and read it from the environment")
+        elif not matches:
+            detail.append("no credential-shaped strings in added lines")
+        add(Gate("secrets", not blocked, "\n".join(detail)))
 
     if cfg.session_log:
         today = today or dt.date.today().isoformat()

@@ -58,6 +58,14 @@ _BWRAP_OFFLINE_ENV = {"CARGO_NET_OFFLINE": "true", "UV_OFFLINE": "1"}
 
 
 @dataclass(frozen=True)
+class SecurityConfig:
+    """Opt-in credential and sensitive-path checks for every candidate."""
+    guarded_paths: tuple[str, ...] = ()
+    allow_secrets: tuple[str, ...] = ()
+    threat_model: str | None = None
+
+
+@dataclass(frozen=True)
 class SandboxConfig:
     """What a sandbox exposes. `~` is the user's home, `{cache}` is $FACTORY_HOME/cache."""
     ro_binds: tuple[str, ...] = ("~/.rustup", "~/.local/bin", "~/.local/share/uv")
@@ -120,6 +128,7 @@ class Config:
     guidance: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")   # the first that exists joins every agent's prompt
     session_log: str | None = None               # e.g. "docs/sessions": every task adds <dir>/<today>-<task id>.md
     e2e: E2E | None = None
+    security: SecurityConfig | None = None       # absent, no security gates run
     unit_tests: tuple[str, ...] = ()             # commands for the unit_tests gate
     lockfiles: tuple[str, ...] = ("Cargo.lock", "uv.lock", "package-lock.json", "poetry.lock", "go.sum")
     denied_commands: tuple[str, ...] = ()        # extra regexes the agents' `run` tool refuses
@@ -218,6 +227,26 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
                                                        for k, v in plan_flows.items()):
             raise ConfigError("plan_flows must map plan names to flow names")
         kw["plan_flows"] = dict(plan_flows)
+    if d.get("security") is not None:
+        security = d["security"]
+        if not isinstance(security, dict):
+            raise ConfigError("security must be a mapping")
+        _known(security, set(SecurityConfig.__dataclass_fields__), "security")
+        values = {}
+        for key in ("guarded_paths", "allow_secrets"):
+            if key not in security:
+                continue
+            globs = security[key]
+            if not isinstance(globs, list) or not all(isinstance(p, str) and p for p in globs):
+                raise ConfigError(f"security.{key} must be a list of path globs")
+            values[key] = tuple(globs)
+        threat_model = security.get("threat_model")
+        if threat_model is not None:
+            if (not isinstance(threat_model, str) or not threat_model or Path(threat_model).is_absolute()
+                    or ".." in Path(threat_model).parts):
+                raise ConfigError("security.threat_model must be a repository-relative path")
+            values["threat_model"] = threat_model
+        kw["security"] = SecurityConfig(**values)
     if d.get("deploy") is not None:
         deploy = d["deploy"]
         if not isinstance(deploy, dict):
