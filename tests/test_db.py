@@ -92,6 +92,59 @@ def test_old_database_is_migrated(tmp_path):
     assert db.task("demo-t01")["reviews_addressed"] == 7
 
 
+def _message_columns(conn):
+    """The messages table as PRAGMA sees it: column name -> (type, notnull, pk)."""
+    return {r[1]: (r[2], r[3], r[5]) for r in conn.execute("PRAGMA table_info(messages)")}
+
+
+def _assert_the_messages_table(conn):
+    """Every board opened with open_db has a messages table (steer-t01): id INTEGER PRIMARY KEY,
+    task_id/run_started/text/sent_at TEXT NOT NULL, and the nullable run_id/before_step INTEGER
+    and delivered_at/dropped_at TEXT that no message has set yet."""
+    cols = _message_columns(conn)
+    assert set(cols) == {"id", "task_id", "run_started", "text", "sent_at",
+                         "run_id", "before_step", "delivered_at", "dropped_at"}
+    assert cols["id"][0] == "INTEGER" and cols["id"][2] == 1
+    for name in ("task_id", "run_started", "text", "sent_at"):
+        assert cols[name] == ("TEXT", 1, 0), name
+    for name in ("run_id", "before_step"):
+        assert cols[name] == ("INTEGER", 0, 0), name
+    for name in ("delivered_at", "dropped_at"):
+        assert cols[name] == ("TEXT", 0, 0), name
+
+
+def test_every_board_opened_has_a_messages_table(tmp_path):
+    db = open_db(tmp_path)
+    try:
+        _assert_the_messages_table(db.conn)
+    finally:
+        db.close()
+
+
+def test_a_board_created_before_the_messages_change_gets_the_table_and_keeps_its_own(tmp_path):
+    old = sqlite3.connect(tmp_path / "factory.db")
+    old.executescript("""
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, plan TEXT NOT NULL, contract TEXT NOT NULL, status TEXT NOT NULL,
+            branch TEXT, base_ref TEXT, base_sha TEXT, candidate_sha TEXT, pr_url TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0, note TEXT, updated_at TEXT NOT NULL);
+        CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, role TEXT NOT NULL,
+            attempt INTEGER NOT NULL, model TEXT, started_at TEXT NOT NULL, ended_at TEXT, outcome TEXT,
+            sha TEXT, report TEXT);""")
+    before = {t: {(r[1], r[2], r[3], r[5]) for r in old.execute(f"PRAGMA table_info({t})")}
+              for t in ("tasks", "runs")}
+    old.close()
+
+    db = open_db(tmp_path)
+    try:
+        _assert_the_messages_table(db.conn)
+        after = {t: {(r[1], r[2], r[3], r[5]) for r in db.conn.execute(f"PRAGMA table_info({t})")}
+                 for t in ("tasks", "runs")}
+        for table in ("tasks", "runs"):    # no existing table changed: its columns are as they were
+            assert before[table] <= after[table], table
+    finally:
+        db.close()
+
+
 def _hammer_writer(path, task_id, run_id, number, seconds, results):
     who = f"writer-{number}"
     count = 0
