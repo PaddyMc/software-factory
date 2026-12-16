@@ -160,10 +160,13 @@ before use. To materialize the original snapshots separately from an evaluation,
 exporter from a full trusted clone with warm locked dependency caches:
 
 ```sh
-uv run --offline python3 benchmarks/agent-loop/export.py --out /secure/agent-loop-cases
+uv run --offline python3 benchmarks/agent-loop/export.py \
+  /srv/full-clone benchmarks/agent-loop/cases /secure/agent-loop-cases
 ```
 
-The exporter checks that each `reference` merge's first parent is the declared `base`, builds
-only the listed extraction paths from local Git objects, and verifies the hidden tests. Keep
-that export and its evaluator checks outside the workload sandbox. Historical `/tmp`
-measurements are not a substitute for this pinned baseline.
+Here `/srv/full-clone` is the full local clone containing the pinned Git objects. The exporter
+checks that each `reference` merge's first parent is the declared `base`, builds only the
+listed extraction paths from local Git objects, and checks the held-out files against the
+manifest digest. It does not execute the hidden tests. Keep that export and its evaluator
+checks outside the workload sandbox. Historical `/tmp` measurements are not a substitute for
+this pinned baseline.

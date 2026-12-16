@@ -29,9 +29,14 @@ import tempfile
 import time
 import uuid
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
 import yaml
 
-from factory import agents, config as C, prices
+from factory import config as C, prices
 from factory.bench import cases, loop_verdict, run as bench
 
 
@@ -52,19 +57,19 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def _factory_version() -> str:
+def _factory_version(root: Path) -> str:
+    """Read the arm's project version; fixture-only checkouts use the installed driver."""
+    try:
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
+        version = project.get("version")
+        if isinstance(version, str) and version:
+            return version
+    except (OSError, tomllib.TOMLDecodeError):
+        pass
     try:
         return importlib.metadata.version("software-factory")
     except importlib.metadata.PackageNotFoundError:
         return "0.1.0"
-
-
-def _git(driver: Path, *args: str) -> str:
-    result = subprocess.run(["git", *args], cwd=driver, capture_output=True, text=True)
-    if result.returncode:
-        detail = result.stderr.strip() or result.stdout.strip()
-        raise EvaluationError(f"git {' '.join(args)} failed: {detail}")
-    return result.stdout.strip()
 
 
 def _resolve_commit(driver: Path, ref: str) -> str:
@@ -175,6 +180,7 @@ def _resolve_arms(roots: dict[str, Path], revisions: dict[str, str],
             selected = bench.variants(cfg, list(FLOWS))
         except (C.ConfigError, bench.BenchError) as error:
             raise EvaluationError(f"{arm}: {error}") from None
+        factory_version = _factory_version(roots[arm])
         variants = {}
         for variant in selected:
             steps = bench.variant_steps(roots[arm], variant.flow, cfg)
@@ -182,7 +188,7 @@ def _resolve_arms(roots: dict[str, Path], revisions: dict[str, str],
                 "flow": variant.flow_name,
                 "model": None,
                 "steps": steps,
-                "fingerprint": bench.variant_fingerprint(steps, MAX_ATTEMPTS, _factory_version()),
+                "fingerprint": bench.variant_fingerprint(steps, MAX_ATTEMPTS, factory_version),
             }
         records[arm] = {
             "run": {
@@ -190,7 +196,7 @@ def _resolve_arms(roots: dict[str, Path], revisions: dict[str, str],
                 "source_revision": revisions[arm],
                 "started_at": started_at,
                 "ended_at": None,
-                "factory": _factory_version(),
+                "factory": factory_version,
                 "repeat": REPEATS,
                 "sandbox": True,
                 "max_attempts": MAX_ATTEMPTS,
@@ -739,6 +745,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except KeyboardInterrupt:
         print("agent-loop: interrupted before a window could be saved", file=sys.stderr)
+        return 2
+    except Exception as error:
+        print(f"agent-loop: unexpected {type(error).__name__}: {error}", file=sys.stderr)
         return 2
 
 
