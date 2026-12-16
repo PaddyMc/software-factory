@@ -293,7 +293,7 @@ def test_dry_run_prints_each_open_pr_and_changes_nothing(land_repo, home, fake_g
     _shape(lines[1], "alpha-t01", "waits: the lander reviews it first and a person merges it.",
            "https://github.test/pr/2")
     _shape(lines[2], "alpha-t03", "waits: stacked on alpha-t02", "https://github.test/pr/3")
-    _shape(lines[3], "zoo-t01", f"waits: changes_requested: {ZOO_NOTE}", "https://github.test/pr/4")
+    _shape(lines[3], "zoo-t01", "needs you: @alice requested changes.", "https://github.test/pr/4")
     # merged, queued and PR-less tasks have no open factory PR
     assert not _pr_lines(text, ("zoo-t02", "zoo-t03", "solo-t01"))
 
@@ -633,7 +633,9 @@ def test_a_head_without_a_verdict_is_retried_at_most_twice(live_land, home, fake
         "SELECT * FROM runs WHERE role='land' AND step='review' AND outcome='no_verdict'").fetchall()
     assert len(runs) == 2 and all(r["sha"] == head for r in runs)
     pr = _github(fake_gh)["prs"]["factory/demo-t01"]
-    assert pr["state"] == "OPEN" and not pr["issue_comments"]
+    assert pr["state"] == "OPEN"
+    assert len(pr["issue_comments"]) == 1               # only the needs-you handoff, no review comment
+    assert pr["issue_comments"][0]["body"].startswith("<!-- factory-land ")
 
 
 def test_a_merge_github_refuses_is_retried_without_a_new_review(live_land, home, fake_gh, monkeypatch, capsys):

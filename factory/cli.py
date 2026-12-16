@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -490,7 +491,7 @@ def _pr_state(url: str) -> dict:
     GitHub computes `mergeable` lazily: UNKNOWN now is usually known by the next refresh."""
     # The head comes from `commits`: older gh (2.4, Ubuntu's) has no `headRefOid` field and rejects the call.
     p = subprocess.run(["gh", "pr", "view", url, "--json",
-                        "state,mergeable,mergeStateStatus,commits,statusCheckRollup,baseRefName,files,title,body,isDraft"],
+                        "state,mergeable,mergeStateStatus,commits,statusCheckRollup,baseRefName,files,title,body,isDraft,reviews"],
                        capture_output=True, text=True)
     try:
         pr = json.loads(p.stdout) if p.returncode == 0 else {}
@@ -868,32 +869,82 @@ class _LandHandoffs:
             if holds != row["land_holds"] or fixes != row["land_fixes"]:
                 self.db.update(task_id, land_holds=holds, land_fixes=fixes)
 
-    def _instance(self, *, stop_reason: str | None = None) -> handoff.Instance:
-        stopped_at = _land_now() if stop_reason is not None else None
+    def _promotion(self) -> tuple[str | None, int] | None:
+        """Read the open promotion PR once; None means its old value should be kept."""
+        if not self.cfg.land.release:
+            return None, 0
+        response = subprocess.run(
+            ["gh", "pr", "list", "--head", self.cfg.trunk, "--base", self.cfg.land.release,
+             "--state", "open", "--limit", "1", "--json", "url,body"],
+            cwd=self.root, capture_output=True, text=True)
+        if response.returncode != 0:
+            return None
+        try:
+            prs = json.loads(response.stdout)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(prs, list) or not prs:
+            return None, 0
+        pr = prs[0]
+        return pr.get("url"), (pr.get("body") or "").count("landed by factory land")
+
+    def _trunk_commit(self) -> str:
+        subject = land.git(self.root, "log", "-1", "--format=%s", self.trunk.sha).strip()
+        match = re.search(r"\(#(\d+)\)$", subject)
+        if match is not None:
+            number = match.group(1)
+            task = next((row for row in self.db.tasks()
+                         if (row["pr_url"] or "").rstrip("/").endswith(f"/{number}")), None)
+            if task is not None:
+                landed = self.db.conn.execute(
+                    "SELECT 1 FROM runs WHERE task_id = ? AND role = 'land' AND outcome = 'merged'",
+                    (task["id"],)).fetchone()
+                who = "landed by factory land" if landed is not None else "merged by a person"
+                return f"{self.trunk.sha[:12]} is #{number} ({task['id']}), {who}"
+        return f"{self.trunk.sha[:12]} is {json.dumps(subject, ensure_ascii=False)}"
+
+    def _instance(self, previous: handoff.Instance | None = None, *,
+                  stop_reason: str | None = None) -> handoff.Instance:
+        now = _land_now()
+        stopped_at = now if stop_reason is not None else None
+        same_wait = previous is not None and previous.trunk_sha == self.trunk.sha and \
+            previous.trunk_state == self.trunk.state
+        trunk_since = previous.trunk_since if same_wait else now
+        if self.trunk.state not in ("red", "none"):
+            trunk_since = None
+        failed = self.trunk.failed_links or tuple(
+            (name if name.startswith("factory /") else f"factory / {name}", "")
+            for name in self.trunk.failed)
+        promotion = self._promotion() if stop_reason is None else None
+        if promotion is None:
+            promotion = ((previous.promotion_url, previous.promotion_tasks)
+                         if previous is not None else (None, 0))
         return handoff.Instance(
             board=self.board, host=socket.gethostname(), pid=os.getpid(), watching=self.watching,
-            poll=self.poll, started_at=self.started_at, checked_at=_land_now(),
+            poll=self.poll, started_at=self.started_at, checked_at=now,
             stopped_at=stopped_at, stop_reason=stop_reason, trunk=self.cfg.trunk,
             trunk_sha=self.trunk.sha, trunk_state=self.trunk.state,
-            trunk_failed=tuple((name if name.startswith("factory /") else f"factory / {name}", "")
-                               for name in self.trunk.failed), trunk_since=None,
-            trunk_commit="", promotion_url=None, promotion_tasks=0)
+            trunk_failed=failed if self.trunk.state == "red" else (), trunk_since=trunk_since,
+            trunk_commit=self._trunk_commit() if self.trunk.state == "red" else "",
+            promotion_url=promotion[0], promotion_tasks=promotion[1])
 
     def _write_instance(self, instances: dict[str, handoff.Instance],
                         *, stop_reason: str | None = None) -> None:
         try:
             instances[self.board] = landstate.write_board(
-                self.root, self._instance(stop_reason=stop_reason))
+                self.root, self._instance(instances.get(self.board), stop_reason=stop_reason))
         except Exception as e:
             self._failure(e)
 
     def publish(self, fetched: landstate.Snapshot, entries: list[tuple],
-                closed: set[str]) -> landstate.Snapshot:
+                closed: set[str], updates: dict[str, handoff.Handoff] | None = None) -> landstate.Snapshot:
         """Write this pass's records, then cache the complete fetched-and-written snapshot."""
-        records = dict(fetched.tasks)
+        shared = dict(fetched.tasks)
+        shared.update(updates or {})
+        records = dict(shared)
         try:
             judged = land.handoff_records(
-                self.db, self.cfg, entries, fetched.tasks, board=self.board, fixes=self.fixes)
+                self.db, self.cfg, entries, shared, board=self.board, fixes=self.fixes)
         except Exception as e:
             self._failure(e)
             judged = {}
@@ -1042,7 +1093,8 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
         if not entries:
             land.event("no open factory PRs")
         result = land.run_pass(db, root, home, cfg, entries, refresh=lambda: _refresh(db),
-                               model=a.model, no_sandbox=a.no_sandbox, log=land.event, reasons=reasons)
+                               model=a.model, no_sandbox=a.no_sandbox, log=land.event, reasons=reasons,
+                               shared=fetched.tasks)
         fixes.start(entries)
         try:
             current, closed = collect()
@@ -1055,7 +1107,7 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
             if task.id in before and before[task.id] != row["candidate_sha"]:
                 pr = {**pr, "headRefOid": row["candidate_sha"]}
             replayed.append((task, row, pr))
-        snapshot = sharing.publish(fetched, replayed, closed)
+        snapshot = sharing.publish(fetched, replayed, closed, result.records)
         if a.watch:
             sharing.announce(snapshot)
         return result
