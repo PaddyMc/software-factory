@@ -128,7 +128,7 @@ def test_land_is_a_role_for_models_and_max_steps():
     assert "land" in C.ROLES
     assert C.parse({"models": {"land": "openrouter:z-ai/glm-5.3"}}).models == {"land": "openrouter:z-ai/glm-5.3"}
     assert C.parse({"max_steps": {"land": 3}}).max_steps == {"land": 3}
-    with pytest.raises(C.ConfigError, match=r"unknown role\(s\) pilot \(roles: .*\bland\b\)"):
+    with pytest.raises(C.ConfigError, match=r"unknown role\(s\) pilot \(roles: .*\bland\b[),]"):
         C.parse({"models": {"pilot": "x"}})
 
 

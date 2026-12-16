@@ -266,8 +266,9 @@ def test_a_repository_can_override_a_prompt_and_set_models(repo):
     assert load_role(repo, "review") == ({"model": "openrouter:a/override", "max_steps": 5}, "You are our REVIEWER.\n")
     shipped = load_role(repo, "plan")[0]["model"]
     cfg = C.parse({"models": {"plan": "anthropic:claude-x"}, "max_steps": {"build": 7}})
-    assert role_models(repo, cfg=cfg) == {"plan": "anthropic:claude-x", "build": load_role(repo, "build")[0]["model"],
-                                          "review": "openrouter:a/override", "verify": load_role(repo, "verify")[0]["model"]}
+    models = role_models(repo, cfg=cfg)         # per role: ROLE_FILES also carries the roles added since
+    assert models["plan"] == "anthropic:claude-x" and models["build"] == load_role(repo, "build")[0]["model"]
+    assert models["review"] == "openrouter:a/override" and models["verify"] == load_role(repo, "verify")[0]["model"]
     assert set(role_models(repo, "openai:gpt-x", cfg).values()) == {"openai:gpt-x"}      # --model wins
     assert shipped.startswith("openrouter:") and cfg.max_steps == {"build": 7}
 
