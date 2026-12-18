@@ -8,6 +8,7 @@ runs:  one row per role invocation (plan/test/build/select/review/verify/pr/merg
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -31,6 +32,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     base_sha      TEXT,
     candidate_sha TEXT,
     pr_url        TEXT,
+    claim         TEXT,
+    claim_failed_at TEXT,
     attempts      INTEGER NOT NULL DEFAULT 0,
     note          TEXT,
     progress      TEXT,
@@ -52,13 +55,41 @@ CREATE TABLE IF NOT EXISTS runs (
     tokens_out INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id, id);
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY,
+    task_id      TEXT NOT NULL,
+    run_started  TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    sent_at      TEXT NOT NULL,
+    run_id       INTEGER,
+    before_step  INTEGER,
+    delivered_at TEXT,
+    dropped_at   TEXT
+);
+CREATE TABLE IF NOT EXISTS land_tasks (
+    task_id    TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    code       TEXT NOT NULL,
+    checked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS land_instances (
+    board      TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    checked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS land_cache (
+    id         INTEGER PRIMARY KEY CHECK (id=1),
+    fetched_at TEXT NOT NULL
+);
 """
 # Columns added after the first release; ALTERed into older databases on open.
 MIGRATIONS = {
     "tasks": [("progress", "TEXT"), ("pid", "INTEGER"), ("started_at", "TEXT"), ("heartbeat_at", "TEXT"),
               ("activity", "TEXT"), ("cost_usd", "REAL"), ("trunk", "TEXT"), ("stacked_on", "TEXT"),
               ("reviews_addressed", "INTEGER"), ("land_hold", "INTEGER"),
-              ("land_holds", "INTEGER NOT NULL DEFAULT 0")],
+              ("land_holds", "INTEGER NOT NULL DEFAULT 0"),
+              ("land_fixes", "INTEGER NOT NULL DEFAULT 0"), ("claim", "TEXT"), ("claim_failed_at", "TEXT")],
     "runs": [("steps", "INTEGER NOT NULL DEFAULT 0"), ("tokens_in", "INTEGER NOT NULL DEFAULT 0"),
              ("tokens_out", "INTEGER NOT NULL DEFAULT 0"), ("cost_usd", "REAL"),
              ("refused", "INTEGER NOT NULL DEFAULT 0"), ("transcript", "TEXT"),
@@ -144,6 +175,28 @@ class DB:
         """Every dependency is merged or has an open PR to build on."""
         return not self.deps(self.contract(task_id))[1]
 
+    # ------------------------------------------------------------ messages
+
+    def add_message(self, task_id: str, text: str) -> int:
+        """Store a message for the task's current run and return its id."""
+        row = self.task(task_id)
+        if row is None:
+            raise KeyError(task_id)
+        cur = self.conn.execute(
+            "INSERT INTO messages (task_id, run_started, text, sent_at) VALUES (?, ?, ?, ?)",
+            (task_id, row["started_at"], text, now()))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def run_messages(self, task_id: str) -> list[sqlite3.Row]:
+        """The task's current run's messages, oldest first."""
+        row = self.task(task_id)
+        if row is None:
+            return []
+        return self.conn.execute(
+            "SELECT * FROM messages WHERE task_id=? AND run_started=? ORDER BY id",
+            (task_id, row["started_at"])).fetchall()
+
     # ------------------------------------------------------------ runs
 
     def start_run(self, task_id: str, role: str, attempt: int, model: str | None = None,
@@ -217,7 +270,33 @@ class DB:
         return added, updated, orphaned
 
     def readiness(self, task_id: str) -> str:
-        """For a queued/failed task: 'ready', 'ready, stacks on <open PRs>', or what it waits for."""
+        """A claim's holder, or 'ready', 'ready, stacks on <open PRs>', or what a task waits for."""
+        row = self.task(task_id)
+        if row is not None and row["claim"]:
+            try:
+                block = json.loads(row["claim"])
+            except json.JSONDecodeError:
+                block = {}
+
+            def clock(value) -> tuple[str, dt.datetime | None]:
+                text = str(value or "")
+                try:
+                    when = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+                    when = when.replace(tzinfo=dt.timezone.utc) if when.tzinfo is None \
+                        else when.astimezone(dt.timezone.utc)
+                    return f"{when:%H:%M}", when
+                except ValueError:
+                    return text[11:16], None
+
+            host = block.get("host") or "another board"
+            since, _ = clock(block.get("since"))
+            heartbeat, heard = clock(block.get("heartbeat") or block.get("since"))
+            from .claims import TTL             # claims imports DB; resolve the cycle only when needed
+            silent = heard is not None and (dt.datetime.now(dt.timezone.utc) - heard).total_seconds() > TTL
+            if silent:
+                return f"claim on {host} silent since {heartbeat} UTC; a run takes it over"
+            url = block.get("url") or row["pr_url"]
+            return f"claimed on {host} since {since} UTC" + (f": {url}" if url else "")
         open_, unmet = self.deps(self.contract(task_id))
         if unmet:
             return "waits for " + ", ".join(unmet)
@@ -225,6 +304,15 @@ class DB:
 
     def runs(self, task_id: str) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM runs WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
+
+    def spent_today(self) -> float:
+        """USD spent by every run on this board since 00:00 UTC today; unpriced runs count as zero."""
+        midnight = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0) AS spent FROM runs WHERE started_at >= ?",
+            (midnight.isoformat(timespec="seconds"),),
+        ).fetchone()
+        return float(row["spent"])
 
     def last_report(self, task_id: str, role: str, outcome: str) -> str:
         """The newest report of `role` that ended with `outcome`, e.g. the plan a PR was built from."""

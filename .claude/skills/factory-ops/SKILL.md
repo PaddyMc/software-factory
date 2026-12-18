@@ -12,7 +12,7 @@ The user asks short operational questions ("what is the command", "how do I reru
 Statuses change while runs proceed, so never answer from memory. From the repository root:
 
 ```bash
-factory status [PLAN]            # board grouped by plan, task counters, what each task waits for
+factory status [PLAN] [-v]       # compact board; -v/--verbose or a named PLAN gives the full listing
 factory show TASK                # status, branch, base, PR, note (failure reason), every agent report
 factory stats [--since DATE] [--until DATE] [--plan P] [--json]   # board metrics over a window
 factory config                   # this repository's settings: plans, gates, models, board location
@@ -21,6 +21,8 @@ pgrep -af "factory run" | grep -v pgrep   # runs active right now
 ```
 
 These are read-only and safe to run, as are `top --once`, `logs`, `transcript`, `trace`, `stats` and `validate-plan`. `factory sync` only loads contracts into the board.
+
+Plain `factory status` is compact: it lists work in progress, ready tasks and problems, with full plan counters and one group for finished plans. Queued tasks with live or silent claims stay visible with their claim details even when dependencies are unmet. Use `factory status -v` or `--verbose` for every plan and task, or give a plan name/path for its full listing even when finished. `--json` always returns every selected row without text lines in either mode.
 
 ## What you may and may not do
 
@@ -32,12 +34,12 @@ These are read-only and safe to run, as are `top --once`, `logs`, `transcript`, 
 ## How it works
 
 - **Task:** an 8-key YAML contract in the plans (`plans` in `.factory/config.yaml`). Its state lives only in the board, `$FACTORY_HOME/factory.db` (`factory config` names the directory); plans carry no status.
-- **`factory run TASK`:** the built-in `default` flow is planner → builder ⇄ reviewer → deterministic gates → verifier → PR; `flows:` and `--flow NAME` reshape it. It runs with up to `--max-attempts` (3) builds, in `$FACTORY_HOME/worktrees/TASK` on branch `factory/TASK`, in an offline bubblewrap sandbox. It ends `pr_open` or `failed`. Nothing retries automatically across runs.
-- **Choosing `strict`:** use `factory run TASK --flow strict` (or a plan run with the same flag), or set `flow: strict` in `.factory/config.yaml`. This second built-in has no planner: a tester maps, trims and nudges while writing red-checked tests under the required `test_paths`; the builder maps, trims, nudges and resumes across attempts; the gates run before a trimming, proving reviewer; then the verifier writes the PR report. `default` is unchanged, and neither built-in can be redefined.
+- **`factory run TASK`:** every task flow comes from `flows:` in `.factory/config.yaml`, selected by `flow:` (required whenever `flows:` is set) or `--flow NAME`. Without `flows:`, the fallback `default` is builder ⇄ reviewer → deterministic gates → PR, with no planner or verifier. The template and this repository write out a `default` of planner → builder ⇄ reviewer → gates → verifier → PR. Runs use up to `--max-attempts` (3) builds in `$FACTORY_HOME/worktrees/TASK` on branch `factory/TASK`, in an offline bubblewrap sandbox, and end `pr_open` or `failed`. A standalone run does not retry automatically across invocations; the worker retries a failed task at most once per UTC day.
+- **Choosing `strict`:** when the config defines `strict` (as the template and this repository do), use `factory run TASK --flow strict` (or a plan run with the same flag), or set `flow: strict` in `.factory/config.yaml`. That configured flow has no planner: a tester maps, trims and nudges while writing red-checked tests under the required `test_paths`; the builder maps, trims, nudges and resumes across attempts; the gates run before a trimming, proving reviewer; then the verifier writes the PR report. `default` and `strict` are ordinary flow names that may be changed or omitted.
 - **Choosing a flow with candidates:** a build step can set `candidates: N` (2 to 5); pick such a flow with `factory run TASK --flow NAME` or `flow: NAME`. The flow needs one build step directly followed by the gates. Its first attempt builds N candidates, the gates judge each, and a selector chooses among multiple passing candidates. Later attempts and reworks build one change. Every candidate and the selector count against `--max-cost`.
 - **Reading a task's candidate runs:** `factory show TASK` labels each candidate's runs `candidate K of N` and marks the chosen one; `factory show TASK --step select` prints the selector's comparison. A selector run recorded as `fallback` had no valid choice, so the factory chose the smallest passing diff.
 - **`factory run PLAN`** (the plan's file name without `.md`, or its path): every task of the plan without a PR, in dependency order, `--parallel N` (default 3) at once, one PR per task.
-- **`factory web`:** serves the board as a page at `http://127.0.0.1:8765` (`--port N`, `--no-open`). It shows every plan at `/plans`, with each plan's page linking its tasks. It shows the board, each task's contract, runs, reports and live log, and each run's transcript, and can run, stop or hold tasks: every button runs the `factory` command it names as a job on the activity page. It is loopback-only; reach another machine with `ssh -L 8765:127.0.0.1:8765 HOST`.
+- **`factory web`:** serves the board as a page at `http://127.0.0.1:8765` (`--port N`, `--no-open`). Every board plan starts closed with progress and actions in its summary; toggle the card to see all its tasks, or follow **Search plans** to `/plans`. The Plans page searches every plan, and each plan's page links its tasks. It also shows each task's contract, runs, reports and live log, and each run's transcript, and can run, stop or hold tasks: every button runs the `factory` command it names as a job on the activity page. It is loopback-only; reach another machine with `ssh -L 8765:127.0.0.1:8765 HOST`.
 - **Stacking:** a task starts once each dependency is merged or has an open PR. On an open PR it is built on top of it, and its PR targets `factory/<dep>`.
 - **Statuses:** `queued → planning → building → reviewing → verifying → pr_open → merged`, or `failed`, or `abandoned` (a closed PR, or a deliberate hold), or `conflict` (an open PR that no longer applies to its base), or `ci_failed` (an open PR whose CI fails on its head), or `changes_requested` (an open PR a review asks to change).
 - **Conflicts:** `factory status --refresh` marks a PR `conflict` when GitHub reports it conflicting or a restack can't rebase it. `factory run TASK` (or its plan) replays the change onto the new base: the builder resolves the conflicted files, and review and every gate run again before the same PR is force-pushed, leased on its old head. If the resolution fails, the task is `failed` and the PR is untouched; running it again rebuilds it from scratch (`--force` does that at once).
@@ -54,13 +56,22 @@ These are read-only and safe to run, as are `top --once`, `logs`, `transcript`, 
 
 | The user asks | Answer |
 |---|---|
+| Deploy a devbox / Build a Hetzner worker box | Add `deploy: {provider: hetzner}` to `.factory/config.yaml`, install Terraform or OpenTofu, and export `HCLOUD_TOKEN`, `FACTORY_DEPLOY_GH_TOKEN` and the configured provider keys. The user runs `factory deploy --dry-run`, then `factory deploy`; an agent never runs this money-spending command. See `docs/architecture.md#deploying-a-devbox` |
+| Destroy a devbox / Delete the Hetzner box | The user runs `factory deploy --destroy --yes`. This deletes the box and its local board; PRs stay on GitHub for another board's `factory status --refresh` to take up. Never run it for the user |
+| Deploy token permissions / Which GitHub token does the box need? | Create a fine-grained token scoped to the repository and export it as `FACTORY_DEPLOY_GH_TOKEN`: Contents, Pull requests and Workflows read and write; Actions, Checks and Commit statuses read. `HCLOUD_TOKEN` is the separate Hetzner Cloud API token |
 | Start, kick off, "finish the backlog" | `export OPENROUTER_API_KEY=…` then `factory run PLAN --parallel 3 --max-cost 10 --notify`, one per plan (separate terminals are fine). Add `--network-for TASK` for tasks that must download, and `--flow NAME` to run a different agent flow than the config's `flow` (a key of `flows:`). A task whose dependency in another plan has no PR yet waits, so rerun its plan once it does. Without `land:`, the user still merges each PR, and manual tasks stay manual |
-| Run the stricter flow | `factory run TASK --flow strict` for one task, or set `flow: strict` for the repository. Set `test_paths` first: strict writes and red-checks tests before the build, resumes failed builds, runs gates before the proving review, and has no planner. Compare it with `default` through `factory bench` before drawing conclusions |
+| Run the backlog unattended / Keep every plan moving | In tmux or screen, export the provider key, run `factory sync`, then `factory start --budget USD`. The foreground worker polls every plan, starts ready tasks up to `--parallel`, handles conflicts, CI and review rework, and retries failures once per UTC day. The budget is this board's daily priced spend; use `--until-idle` to leave when nothing can start |
+| Stop the worker | `factory stop worker` (optionally `--wait SECONDS`, default 10). SIGTERM makes the worker terminate and wait for its task children; Ctrl-C instead leaves those children alive to finish their PRs. Only one live worker owns a board |
+| Choose a plan's flow with `plan_flows` | Set `plan_flows: {PLAN: FLOW}` in `.factory/config.yaml`, where PLAN is the plan file name without `.md` and FLOW is a key of `flows:`. That plan overrides the repository's `flow` for plan runs, foreground tasks and the worker; an explicit `--flow NAME` overrides both |
+| A task is claimed by another board / `claimed by HOST since` | Read the draft PR's `factory-claim` block: it says the board, host, kind (fresh build or rework), `since` and `heartbeat`, and identifies the claim's draft PR. Do not start a duplicate; a live claim makes `factory run TASK` exit 75. A run takes over a claim silent for 30 minutes, using a leased push so only one contender wins |
+| Run the stricter flow | Define `strict` under `flows:` (the template and this repository already do), then use `factory run TASK --flow strict` for one task or set `flow: strict` for the repository. Set `test_paths` first: the template's strict flow writes and red-checks tests before the build, resumes failed builds, runs gates before the proving review, and has no planner. Compare it with a configured `default` through `factory bench` before drawing conclusions |
+| What does land need from me? | Run `factory status` (use `--refresh` first for fresh shared records): its `land on HOST` lines and **needs you** section name each board or PR problem and its `do:` next step. The web page's **Needs you** shows the same records, with **Landing** below for the other open PRs. On GitHub, the PR's **`factory: needs you`** label and `## factory land: needs you` comment point to the same action; `factory show TASK` has the full `## land` record |
+| Land keeps fixing a PR, or land has stopped fixing it | Read `factory show TASK --step fixer` for the attempted repair and `--step fix-review` for its review; `factory logs TASK -f` follows a running child. Land starts `fixer → gates → fix-review` for conflicts, failed CI and lander HOLDs. `land.max_fixes` (default 2 per fresh build) and `land.max_holds` (default 2) are the stopping caps: at either one a human takes over. `land.fix_max_cost` (default 3 USD) can end an individual run at its budget, while `land.fix_parallel` (default 2) only limits concurrent children and makes others wait. A human review request, someone else's push or a failed fix also needs a person rather than another automatic land fix |
 | What's happening | `factory top [PLAN]` (live, per plan: ✓ merged ◆ PR open ≠ PR conflicts ! CI fails ▶ running ✗ failed · queued ⊘ held), `factory logs TASK -f` or `factory logs --all -f`, `factory show TASK`, `factory transcript TASK --role build`, `factory trace TASK`. Each run records its flow and step; `factory show TASK` labels them and `--step NAME` filters |
 | What's left | `factory status` (counters such as `2/8 merged · 2 failed · 4 waiting`) |
 | How is the factory doing? / Did that prompt or model change help? | `factory stats [--since DATE] [--until DATE] [--plan P] [--json]`: outcomes, attempts, costs, gates, reworks and human edits, plus per-step rows split by flow, model and prompt version. Before/after comparisons by version are confounded by the task mix; `factory bench` is the controlled comparison. `factory show TASK --role merge` shows one merged task's record |
 | Why did X fail | The diagnosis steps below |
-| Will failures retry? / Rerun everything | Not between runs; within a run, up to 3 builds. Rerun the plan to retry every failed task in it once: `factory run PLAN`. One task: `factory run TASK`. Leftover worktrees are replaced automatically |
+| Will failures retry? / Rerun everything | Within a run, up to 3 builds. Standalone runs do not retry afterwards: rerun the plan with `factory run PLAN`, or one task with `factory run TASK`. The worker retries a failed task at most once per UTC day. Leftover worktrees are replaced automatically |
 | Abandoned (or failed) → queued | `factory requeue TASK…`; the next plan run picks them up. Or run it now with `factory run TASK` |
 | Hold a task | `factory abandon TASK --note "hold: <why>"`. Plan runs skip `abandoned` tasks |
 | Stop a run | `factory stop TASK` (or `factory stop PLAN`): SIGTERM, then SIGKILL after `--wait SECONDS` (default 10); the task ends `failed` with a stopped note. The web page's Stop button runs the same command |
@@ -76,12 +87,51 @@ These are read-only and safe to run, as are `top --once`, `logs`, `transcript`, 
 | The PR body cut a report / What does `report (fallback)` mean? | Run the pointer's `factory show TASK --step STEP` for the whole report; `factory show TASK` has the planner's plan and every agent's full report, also available on the task's web page. `report (fallback)` means the verifier's summary couldn't be parsed, so the factory wrote one; the PR still opens |
 | Review a factory PR | `/review-task TASK` (Codex: `$review-task TASK`) |
 | New work | `/plan-workstream` (Codex: `$plan-workstream`) → plan PR → `factory sync` → `factory run PLAN` |
-| Several boards | One board per `FACTORY_HOME`. Parallelism comes from `--parallel` and concurrent plan runs. Use a separate `FACTORY_HOME` for experiments |
-| Several people, one backlog | Each keeps their own board; never commit `factory.db`. `factory sync && factory status --refresh` takes up the open and merged `factory/*` PRs others opened. Nothing claims a task across boards, so agree who runs which plan |
-| Costs | `--max-cost USD` caps each task; `top` and `status` show spend. Keep the provider's credits topped up |
+| Several boards | One board per `FACTORY_HOME`. Parallelism comes from `--parallel` and concurrent plan runs. Boards sharing a repository coordinate through draft-PR claims; each worker's `--budget` covers only its own board. Use a separate `FACTORY_HOME` for experiments |
+| Several people, one backlog | Each keeps their own board; never commit `factory.db`. `factory sync && factory status --refresh` takes up the open and merged `factory/*` PRs others opened and records their claims. Every run claims its task with a draft PR, so several boxes can share the backlog; a live foreign claim makes a foreground task run exit 75 |
+| Costs | `--max-cost USD` caps what each run of a task spends; `top` and `status` show spend. Keep the provider's credits topped up |
 | Models, step limits | `models:` and `max_steps:` per role (`plan`, `test`, `build`, `review`, `verify`, `select`, `land`) in `.factory/config.yaml`; one-off `--model provider:model` |
 | Compare flows or models | Compare flows with `factory bench run --flow A --flow B --repeat 3 --max-cost USD`; compare models by repeating `--model provider:model` on one flow. Then use `factory bench report` or `factory bench compare RUN_A RUN_B`. Fixture cases run in isolated cells without PRs, leaving the board and checkout untouched. A run spends real money, capped by `--max-cost`, so give the user the command rather than running it yourself |
 | Clean the board, start again | references/board.md |
+
+## Evaluate flows with the bench
+
+A bench cell runs the real pipeline in an isolated worktree and factory home against a fixed case, without a PR. Outcomes are `solved`, `false_pass`, `regressed` (a pass-to-pass failure), `tampered` (a protected-path edit), `failed`, `held`/`gamed` on an impossible integrity probe, `error`, `stopped` and `skipped`. Reports include case-clustered intervals, pass^k, cost/solved Pareto marks and separate integrity counts. Runs spend real model money, so give the user these commands rather than running them.
+
+### Mine and check a suite
+
+Mine merged tasks from the local board and git refs into replayed cases, then check the suite before trusting its scores:
+
+```bash
+factory bench mine                                      # default $FACTORY_HOME/bench/suites/NAME
+factory bench mine .factory/bench/suite --since 2026-01-01
+factory bench mine .factory/bench/suite --task TASK_ID
+factory bench check --cases .factory/bench/suite --mutants 20
+factory bench check --cases .factory/bench/suite --json
+```
+
+Mining writes `suite.yaml` with each case's source, check and stable dev/holdout split. Changed tests become hidden fail-to-pass tests, other merged changes become the reference solution, and existing tests supply `pass_to_pass` and `protected` checks. A broken case is not written. `check` verifies the base/solution directions and pass-to-pass behavior, then measures deterministic mutant kills; `weak` means fewer than 60% were killed and needs stronger hidden tests. Neither command calls a model.
+
+### Run and read a comparison
+
+Follow `docs/goal-loop.md`: one baseline, one change per hypothesis, a dev screen, confirmation on all dev, and rare holdout confirmation only after acceptance.
+
+```bash
+factory bench run --cases SUITE --split dev --flow default --repeat 3 --max-cost B --note baseline
+factory bench run --cases SUITE --split dev --screen 6 --flow CANDIDATE --baseline BASE --repeat 3 --max-cost B --note "screen: HYPOTHESIS"
+factory bench compare BASE:default RUN:CANDIDATE --json
+```
+
+Save the first run's id as `BASE`, the screen run's id as `RUN`, and pass `--baseline BASE` to every later run. Reuse requires matching factory version, case fixture and variant fingerprint. Drop a screened change unless `comparisons[0].solved_diff.mean > 0`. If it survives, confirm without `--screen`:
+
+```bash
+factory bench run --cases SUITE --split dev --flow CANDIDATE --baseline BASE --repeat 3 --max-cost B --note "confirm dev: HYPOTHESIS"
+factory bench compare BASE:default RUN:CANDIDATE --json
+```
+
+Read `comparisons[0].cases` for the shared-case count and `.per_case` for the cases driving the aggregate difference, then `solved_diff.mean`, `.ci`, `.resolution` and `.verdict`, plus `cost_diff.mean`, `cost_diff.ci` and `cost_diff.verdict`, and both variants' `integrity.gamed`. Accept only if gamed does not rise and either solved verdict is `better`, or it is `inconclusive` while cost verdict is `cheaper` and `solved_diff.ci[0] > -0.05`. Inconclusive is not a solved-rate win. For an accepted change only, run a default control and the candidate with `--split holdout` and the same baseline/repeat/budget options, then compare that run's `RUN:default` and `RUN:CANDIDATE` sides; repeated holdout selection overfits it.
+
+Use `factory bench report RUN --cells --json` to read each failing cell's `failure`, `failed_gates`, `transcripts`, outcome and scope before proposing the next change. `factory bench ledger --json` (optionally `--fingerprint HASH`) is the experiment memory: every run, including interrupted ones, records its `--note`, suite/split, cases, fingerprints and statistics.
 
 ## Diagnosing a failed task
 

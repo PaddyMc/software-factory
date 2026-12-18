@@ -2,7 +2,7 @@ import pytest
 
 from factory import config as C
 from factory.sandbox import Unsandboxed
-from factory.tools import PathGuard, ToolLog, read_tools, run_tool, write_tools
+from factory.tools import PathGuard, ToolLog, denied_pattern, read_tools, run_tool, write_tools
 
 
 @pytest.fixture
@@ -61,6 +61,47 @@ def test_reads_reach_dependency_sources_only(wt, tmp_path_factory):
 def test_run_refuses_privileged_commands(wt, cmd):
     t, log = _tools(wt)
     assert t["run"].invoke({"command": cmd}).startswith("refused") and log.commands == []
+
+
+@pytest.mark.parametrize("cmd", [
+    "uv run factory top",
+    "cd src && gh pr list",
+    "FACTORY_HOME=$(mktemp -d) uv run --offline factory run demo-t01",
+    "uv run python -m factory run demo-t01",
+    "/usr/bin/gh pr list",
+    "if true; then gh pr list; fi",
+    "bash -c 'gh pr merge 1'",
+    "bash <<'EOF'\ngit push origin main\nEOF",
+    "cat <<EOF | sh\ngh pr merge 1\nEOF",
+    'echo "$(factory run demo-t01)"',
+    "ls  # don't\nfactory run demo-t01",
+    "echo 'unclosed\nfactory run demo-t01",
+    "ls\n# a comment, don't\nfactory run demo-t01",
+    "echo $((1<<2))\nfactory run demo-t01\n2",
+])
+def test_run_refuses_a_denied_command_wherever_the_shell_runs_it(wt, cmd):
+    t, log = _tools(wt)
+    assert t["run"].invoke({"command": cmd}).startswith("refused") and log.commands == []
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 - <<'EOF'\nfrom factory import agents\nprint(agents.READ_CAP)\nEOF",
+    'python3 -c "from factory import agents"',
+    'grep -rn "factory run\\|gh pr view" docs',
+    "cat > /tmp/fake_gh.py <<'PY'\nsubprocess.run(['gh', 'pr', 'view'])\ngit commit -qm init\nPY",
+    'cd "$(pwd)" && cat >> tests/test_x.py <<\'PY\'\nassert "factory run" in out\nPY',
+    "cd /work/software-factory 2>/dev/null; ruff check factory tests",
+    "git merge-base HEAD origin/main",
+    "which gh; cat bin/gh-state.json",
+    "ruff check \\\n  factory tests",
+])
+def test_text_that_only_mentions_a_denied_command_is_no_command(cmd):
+    # Test sources, grep patterns, paths and heredoc bodies: the board's testers were refused 113 of these.
+    assert denied_pattern(cmd) is None
+
+
+def test_a_projects_own_denied_commands_match_anywhere():
+    assert denied_pattern('psql -c "DROP TABLE users"', (r"DROP TABLE",)) == "DROP TABLE"
 
 
 def test_run_executes_in_worktree(wt):

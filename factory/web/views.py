@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from .. import observe, scheduler
-from ..config import Config
+from .. import handoff, landstate, observe, scheduler
+from ..config import Config, ConfigError
 from ..db import ACTIVE, DB, pid_alive, seconds_since
 from ..log import log_path
 from . import jobs
@@ -181,8 +181,7 @@ def _needs_next(db: DB, row, info: Status) -> tuple[str, str]:
     return first, "Every gate passed. Merging is your approval."
 
 
-def _needs_row(db: DB, row, info: Status, token: str) -> str:
-    next_step, why = _needs_next(db, row, info)
+def _needs_actions(row, info: Status, token: str) -> list[str]:
     actions = []
     if info.kind in ("failed", "conflict", "ci_failed", "changes_requested"):
         actions.append(_run_again(row["id"]))
@@ -191,9 +190,18 @@ def _needs_row(db: DB, row, info: Status, token: str) -> str:
     elif info.kind == "failed":
         command = f'factory abandon {row["id"]} --note "put on hold from factory web"'
         actions.append(action_form("abandon", token, "/", "Put on hold", command, row["id"]))
+    return actions
+
+
+def _pr_action(row) -> str:
     url = safe_url(row["pr_url"])
-    if url:
-        actions.append(f'<a class="btn" href="{esc(url)}">Open pull request</a>')
+    return f'<a class="btn" href="{esc(url)}">Open pull request</a>' if url else ""
+
+
+def _needs_row(db: DB, row, info: Status, token: str) -> str:
+    next_step, why = _needs_next(db, row, info)
+    actions = _needs_actions(row, info, token)
+    actions.append(_pr_action(row))
     action = "".join(actions)
     return f"""<li class="row">
   {status_html(info)}
@@ -204,6 +212,142 @@ def _needs_row(db: DB, row, info: Status, token: str) -> str:
   </div>
   <div class="end"><div class="acts">{action}</div></div>
 </li>"""
+
+
+def _land_seconds(value: str | None, now: dt.datetime) -> float | None:
+    if not value:
+        return None
+    try:
+        stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=dt.timezone.utc)
+        return max(0, (now - stamp).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def _record_rerun(record: handoff.Handoff) -> bool:
+    """Only the exact task's factory-run next step earns the existing Run again link."""
+    command = rf"factory run {re.escape(record.task_id)}(?![\w-])"
+    return bool(record.next_step and re.search(command, record.next_step))
+
+
+def _land_needs_row(db: DB, row, info: Status, record: handoff.Handoff,
+                    token: str, now: dt.datetime) -> str:
+    next_step = record.next_step or _needs_next(db, row, info)[0]
+    actions = _needs_actions(row, info, token)
+    if _record_rerun(record) and info.kind not in ("failed", "conflict", "ci_failed", "changes_requested"):
+        actions.insert(0, _run_again(row["id"]))
+    actions.append(_pr_action(row))
+    blocks = (f'<div class="why land-blocks">Blocks {esc(", ".join(record.blocks))}</div>'
+              if record.blocks else "")
+    needed_for = observe.human_secs(_land_seconds(record.since, now))
+    return f"""<li class="row">
+  {status_html(info)}
+  <a class="id" href="/tasks/{quote(row['id'], safe='')}">{esc(row['id'])}</a>
+  <div class="what">
+    <div class="next">{html.escape(str(next_step), quote=False)}</div>
+    <div class="why">{esc(record.reason)}</div>
+    <div class="why land-since">needs you for {esc(needed_for)}</div>
+    {blocks}
+  </div>
+  <div class="end"><div class="acts">{''.join(actions)}</div></div>
+</li>"""
+
+
+def _land_case_row(case: tuple[str, str, str], instances: list[handoff.Instance],
+                   now: dt.datetime) -> str:
+    code, reason, next_step = case
+    titles = {
+        "trunk_red": "The trunk is red",
+        "trunk_no_checks": "The trunk has no checks",
+        "land_stopped": "A land instance stopped",
+        "land_not_running": "No land is running",
+    }
+    checks = []
+    if code == "trunk_red":
+        instance = _trunk_instance(instances, now)
+        for name, url in instance.trunk_failed if instance else ():
+            link = safe_url(url)
+            checks.append(f'<a href="{esc(link)}">{esc(name)}</a>' if link else esc(name))
+    checks_html = f'<div class="why land-checks">Failed checks: {", ".join(checks)}</div>' if checks else ""
+    return f"""<li class="row">
+  <div class="what">
+    <div class="next">{esc(titles.get(code, code.replace('_', ' ')))}</div>
+    <div class="why">{esc(reason)}</div>
+    <div class="why">{esc(next_step or '')}</div>
+    {checks_html}
+  </div>
+</li>"""
+
+
+def _blocked_by(record: handoff.Handoff) -> str | None:
+    if record.blocked_by:
+        return record.blocked_by
+    if record.code == "blocked":
+        match = re.match(r"Stacked on ([^,]+), which needs you\.", record.reason)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _landing_row(db: DB, row, info: Status, record: handoff.Handoff | None) -> str:
+    if record is None:
+        next_step = "factory land hasn't judged this head yet"
+        reason = ""
+    else:
+        blocker = _blocked_by(record)
+        next_step = (f'Blocked by <a href="/tasks/{quote(blocker, safe="")}">{esc(blocker)}</a>'
+                     if blocker else esc(record.reason))
+        reason = record.reason if blocker else ""
+    reason_html = f'<div class="why">{esc(reason)}</div>' if reason else ""
+    return f"""<li class="row">
+  {status_html(info)}
+  <a class="id" href="/tasks/{quote(row['id'], safe='')}">{esc(row['id'])}</a>
+  <div class="what"><div class="next">{next_step}</div>{reason_html}</div>
+  <div class="end"><div class="acts">{_pr_action(row)}</div></div>
+</li>"""
+
+
+def _trunk_instance(instances: list[handoff.Instance], now: dt.datetime) -> handoff.Instance | None:
+    if not instances:
+        return None
+    live = [instance for instance in instances if handoff.running(instance, now)]
+    return max(live or instances, key=lambda instance: instance.checked_at)
+
+
+def _land_banner(snapshot: landstate.Snapshot, fetched_at: str | None, now: dt.datetime) -> str:
+    instances = list(snapshot.instances.values())
+    lines = []
+    if not instances and fetched_at is None:
+        lines.append('<p class="land-empty">Land — no land has shared its state with this board yet.</p>')
+    for instance in instances:
+        last_pass = observe.human_secs(_land_seconds(instance.checked_at, now))
+        if handoff.running(instance, now):
+            state = f"{'watching' if instance.watching else 'running'}, last pass {last_pass} ago"
+        elif instance.stopped_at or instance.stop_reason:
+            stopped = f" at {instance.stopped_at}" if instance.stopped_at else ""
+            reason = instance.stop_reason or "no stop reason recorded"
+            state = f"stopped{stopped} · {reason}"
+        else:
+            state = f"not running, last pass {last_pass} ago"
+        lines.append(f'<p class="land-instance">land on {esc(instance.host)}: {esc(state)}</p>')
+        url = safe_url(instance.promotion_url)
+        if url:
+            number = _pr_number(url)
+            label = f"Promotion PR #{number}" if number else "Promotion PR"
+            count = instance.promotion_tasks
+            tasks = "1 landed task" if count == 1 else f"{count} landed tasks"
+            lines.append(f'<p class="land-promotion"><a href="{esc(url)}">{esc(label)}</a> '
+                         f'carries {esc(tasks)}</p>')
+    trunk = _trunk_instance(instances, now)
+    if trunk is not None:
+        lines.append(f'<p class="land-trunk">Trunk {esc(trunk.trunk)} {esc(trunk.trunk_state)} '
+                     f'at {esc(trunk.trunk_sha[:7])}</p>')
+    if fetched_at is not None:
+        fetched = observe.human_secs(_land_seconds(fetched_at, now))
+        lines.append(f'<p class="land-fetched">Records fetched {esc(fetched)} ago</p>')
+    return f'<aside class="land-banner" aria-label="Land and trunk">{"".join(lines)}</aside>'
 
 
 def _running_row(db: DB, row, info: Status) -> str:
@@ -244,7 +388,7 @@ def _running_row(db: DB, row, info: Status) -> str:
 def _plan_task_row(db: DB, row, info: Status) -> str:
     goal = _goal(db, row)
     why = ""
-    if info.kind == "waiting":
+    if info.kind == "waiting" or row["claim"]:
         why = f'<div class="why">{esc(db.readiness(row["id"]))}</div>'
     attempts = row["attempts"] or 0
     builds = f"{attempts} build" if attempts == 1 else f"{attempts} builds" if attempts else ""
@@ -507,7 +651,7 @@ def run_page(db: DB, cfg: Config, home: Path, root: Path, port: int | None, toke
   <span class="hint">Independent tasks run side by side.</span>
 </div>"""
     options = "".join(f'<option{" selected" if name == values["flow"] else ""}>{esc(name)}</option>'
-                      for name in sorted(cfg.flows))
+                      for name in sorted({*cfg.flows, "fix"}))
     quiet = '<input type="checkbox" name="quiet" checked hidden>' if kind == "task" else ""
     flags = run_flags(kind, target, values["max_cost"], values["parallel"], values["max_attempts"],
                       values["flow"], cfg)
@@ -522,7 +666,10 @@ def run_page(db: DB, cfg: Config, home: Path, root: Path, port: int | None, toke
     cost = (f"Agents call your model provider, which costs money: at most ${cap:.2f} for each of "
             f"{total_tasks} tasks, ${cap * total_tasks:.2f} in all. The run keeps going if you close this page. "
             "Stop it from the board.")
-    flow = cfg.flows.get(values["flow"], cfg.flows[cfg.flow])
+    try:
+        flow = cfg.flow_for(plan_name, values["flow"])
+    except ConfigError:                         # an invalid form still renders with its error
+        flow = cfg.flow_for(plan_name)
     missing = missing_keys(flow_models(root, flow, cfg), os.environ)
     keys = ""
     if missing:
@@ -597,18 +744,41 @@ def board(db: DB, cfg: Config, home: Path, port: int | None, token: str = "",
     held = sum(row["status"] == "abandoned" for row in rows)
     spent = sum(row["cost_usd"] or 0 for row in rows)
     running = len(running_rows)
-    needs = len(needs_rows)
 
+    snapshot = records = fetched_at = now = cases = None
+    if cfg.land:
+        snapshot, fetched_at = landstate.cached(db)
+        records = landstate.current(db, snapshot)
+        now = dt.datetime.now(dt.timezone.utc)
+        open_prs = sum(row["status"] == "pr_open" for row in rows)
+        cases = handoff.board_cases(snapshot.instances.values(), open_prs, now)
+    record_rows = [row for row in rows
+                   if records and row["pr_url"] and records.get(row["id"]) and
+                   records[row["id"]].state == "you"]
+    record_ids = {row["id"] for row in record_rows}
+    if cfg.land:
+        needs_rows = [row for row in needs_rows
+                      if infos[row["id"]].kind != "pr_open" and row["id"] not in record_ids]
+    needs = len(needs_rows) + len(record_rows) + (len(cases) if cases else 0)
+
+    banner = _land_banner(snapshot, fetched_at, now) if cfg.land else ""
     content = f"""<div class="page-head">
   <h1 class="lede">{esc(_sentence(rows, running, needs, ready, waiting))}</h1>
   {_tally(running, needs, ready, waiting, merged, held, spent)}
 </div>
-{notice(job)}"""
+{banner}{notice(job)}"""
     if not rows:
         content += ('<p class="fine">Load your plans with factory sync.</p>\n'
                     + action_form("sync", token, "/", "Load plans", "factory sync") + "\n")
 
     needs_html = "".join(_needs_row(db, row, infos[row["id"]], token) for row in needs_rows)
+    if cfg.land:
+        case_html = "".join(_land_case_row(case, list(snapshot.instances.values()), now) for case in cases)
+        task_html = [(row["id"], _land_needs_row(db, row, infos[row["id"]], records[row["id"]], token, now))
+                     for row in record_rows]
+        task_html += [(row["id"], _needs_row(db, row, infos[row["id"]], token)) for row in needs_rows]
+        task_html.sort(key=lambda item: item[0])
+        needs_html = case_html + "".join(item[1] for item in task_html)
     if not needs_html:
         needs_html = '<p class="empty">Nothing needs you right now.</p>'
     else:
@@ -627,6 +797,23 @@ def board(db: DB, cfg: Config, home: Path, port: int | None, token: str = "",
 </section>
 """
 
+    if cfg.land:
+        landing_rows = [row for row in rows
+                        if row["status"] == "pr_open" and row["pr_url"] and row["id"] not in record_ids]
+        landing = "".join(_landing_row(db, row, infos[row["id"]], records.get(row["id"]))
+                          for row in landing_rows)
+        landing = landing or '<p class="empty">No pull requests are landing.</p>'
+        if landing_rows:
+            landing = f'<ul class="rows">{landing}</ul>'
+        content += f"""<section class="block" aria-labelledby="h-landing">
+  <h2 id="h-landing">Landing <span class="count">{esc(len(landing_rows))}</span></h2>
+  {landing}
+</section>
+"""
+
+    if worker := observe.worker_line(db, home):
+        content += f'<p class="worker">{esc(worker)}</p>\n'
+
     groups = observe.plan_groups(db, rows)
     live, remaining, finished = [], [], []
     for name, rs in groups:
@@ -636,14 +823,14 @@ def board(db: DB, cfg: Config, home: Path, port: int | None, token: str = "",
             finished.append((name, rs))
         else:
             remaining.append((name, rs))
-    plans = "".join(_plan(db, cfg, name, rs, True, plan_links) for name, rs in live)
+    plans = "".join(_plan(db, cfg, name, rs, False, plan_links) for name, rs in live)
     plans += "".join(_plan(db, cfg, name, rs, False, plan_links) for name, rs in remaining)
     if finished:
         finished_plans = "".join(_plan(db, cfg, name, rs, False, plan_links) for name, rs in finished)
         label = "1 finished plan" if len(finished) == 1 else f"{len(finished)} finished plans"
         plans += f'<details class="finished" id="finished"><summary>{esc(label)}</summary>{finished_plans}</details>'
     content += f"""<section class="block" aria-labelledby="h-plans">
-  <h2 id="h-plans">Plans <span class="count">{esc(len(groups))}</span> <span class="aside">One square per task, in the order they run.</span></h2>
+  <h2 id="h-plans">Plans <span class="count">{esc(len(groups))}</span> <a href="/plans">Search plans</a> <span class="aside">One square per task, in the order they run.</span></h2>
   {plans}
 </section>
 """
@@ -652,9 +839,11 @@ def board(db: DB, cfg: Config, home: Path, port: int | None, token: str = "",
     return _page("Board", cfg.name, home, port, content, refresh=2, current="board", top_end=top_end)
 
 
-def _next_step(db: DB, row, info: Status, contract, actions: str = "") -> str:
+def _next_step(db: DB, row, info: Status, contract, actions: str = "",
+               record: handoff.Handoff | None = None) -> str:
     kind = info.kind
     note = ""
+    extra = ""
     if kind in NEEDS_ORDER:
         heading, detail = _needs_next(db, row, info)
         explanations = {
@@ -695,12 +884,25 @@ def _next_step(db: DB, row, info: Status, contract, actions: str = "") -> str:
     else:
         heading = info.word
         paragraph = esc(observe.detail(db, row))
+    if record is not None:
+        if record.state == "you" and record.next_step:
+            heading = record.next_step
+        paragraph = esc(record.reason)
+        if record.blocks:
+            links = ", ".join(f'<a href="/tasks/{quote(task_id, safe="")}">{esc(task_id)}</a>'
+                              for task_id in record.blocks)
+            extra += f'<p class="land-blocks">Blocks {links}</p>'
+        url = safe_url(row["pr_url"])
+        if url:
+            extra += f'<p class="land-pr"><a href="{esc(url)}">Open pull request</a></p>'
+        note = ""
+    extra = f"    {extra}\n" if extra else ""
     actions_html = f'<div class="acts">{actions}</div>' if actions else ""
     return f"""<section class="next-step" aria-labelledby="h-next">
   <div>
     <h2 id="h-next">{esc(heading)}</h2>
     <p>{paragraph}</p>
-  </div>
+{extra}  </div>
   {actions_html}
   {note}
 </section>"""
@@ -1076,11 +1278,16 @@ def _log_block(home: Path, task_id: str) -> str:
 
 
 def task(db: DB, home: Path, project: str, port: int | None, task_id: str, token: str = "",
-         job: jobs.Job | None = None, plan_links: dict[str, str] | None = None) -> str:
+         job: jobs.Job | None = None, plan_links: dict[str, str] | None = None,
+         cfg: Config | None = None) -> str:
     plan_links = plan_links or {}
     row = db.task(task_id)
     info = status(db, row)
     contract = db.contract(task_id)
+    record = None
+    if cfg and cfg.land and row["pr_url"]:
+        snapshot, _ = landstate.cached(db)
+        record = landstate.current(db, snapshot).get(task_id)
     task_href = f"/tasks/{quote(task_id, safe='')}"
     running = row["status"] in ACTIVE and pid_alive(row["pid"])
     actions = []
@@ -1127,7 +1334,7 @@ def task(db: DB, home: Path, project: str, port: int | None, task_id: str, token
   <h1 class="task-goal">{esc(contract.goal)}</h1>
   <dl class="facts">{facts_html}</dl>
 </div>
-{notice(job)}{_next_step(db, row, info, contract, "".join(actions))}
+{notice(job)}{_next_step(db, row, info, contract, "".join(actions), record=record)}
 <div class="cols">
   {_contract_block(db, contract, needed_by, plan_links)}
   {_runs_block(runs, task_id)}

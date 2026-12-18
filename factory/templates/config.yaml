@@ -41,23 +41,33 @@ guidance: ["AGENTS.md", "CLAUDE.md"]
 # max_steps: {build: 150}
 
 # Agent flows: named step lists, chosen with `flow:` or per run with `factory run --flow NAME`.
-# The built-in `default` is plan, build, review, gates, verify. Steps follow
-# [plan]? [test]? build+ (review | gates)* [verify]?; a gates step goes after the last review when omitted.
+# Without `flows:`, the factory runs the fallback: build, review and the gates.
+# Once `flows:` is set, `flow:` is required. Steps follow [plan]? [test]? build+ (review | gates)* [verify]?; a
+# gates step goes after the last review when omitted. The default and strict flows are written out below,
+# beside three examples. `default` and `strict` are ordinary names.
+# A build step with candidates (2 to 5) builds and gates them one after another on the first attempt; later attempts build one.
 # flow: default
-# strict: test step, resumed builds, gates first, a proving review.
-# A build step can build several candidates (2 to 5): the first attempt builds them one after
-# another and the gates judge each; later attempts and reworks build one change.
 # flows:
-#   candidate-flow:
+#   default:
+#     - plan
+#     - build
+#     - review
+#     - gates
+#     - verify
+#   strict:                   # test, resumed build, gates first, then a proving review
+#     - {kind: test, loop: [map, trim, nudge]}
+#     - {kind: build, loop: [map, trim, nudge, resume]}
+#     - gates
+#     - {kind: review, prove: true, loop: [trim]}
+#     - verify
+#   gates-first: [plan, build, gates, review, verify]   # reviewers only see changes that pass the gates
+#   lean: [build, review]                  # no planner and no verifier report; the gates still decide
+#   candidate-flow:            # candidates are built and gated one after another on the first attempt
 #     - plan
 #     - {kind: build, candidates: 3}
 #     - gates
 #     - review
 #     - verify
-# flow: strict
-# flows:
-#   gates-first: [plan, build, gates, review, verify]   # reviewers only see changes that pass the gates
-#   lean: [build, review]                  # no planner and no verifier report; the gates still decide
 
 # Extra regexes the agents' `run` tool refuses (git push/commit, sudo, gh, terraform apply… are built in).
 # A contract whose verification runs one is done by hand: `factory run` refuses it.

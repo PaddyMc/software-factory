@@ -236,7 +236,7 @@ class App:
                 valid_attempts = False
             if not valid_attempts:
                 errors["max_attempts"] = "Enter a whole number from 1 to 5."
-            if flow not in self.config.flows:
+            if flow not in self.config.flows and flow != "fix":
                 errors["flow"] = "Pick a flow from the list."
             if errors:
                 page = views.run_page(db, self.config, self.home, self.root, self.port, self.token,
@@ -342,8 +342,9 @@ class App:
             if path == "/plans":
                 db = open_db(self.home, readonly=True)
                 try:
+                    query = self._field(self._query(request_path), "q").strip()
                     page = plans.plans_page(db, docs, self.config, self.home, self.port,
-                                            self.token).encode()
+                                            self.token, query=query).encode()
                 finally:
                     db.close()
                 return self._response(200, "text/html; charset=utf-8", page)
@@ -437,7 +438,7 @@ class App:
                     return self._error(404, "Page not found.", f"{task_id} isn't on this board")
                 page = views.task(db, self.home, self.project, self.port, task_id, self.token,
                                   self._notice_job(request_path),
-                                  plan_links=self._plan_links()).encode()
+                                  plan_links=self._plan_links(), cfg=self.config).encode()
             finally:
                 db.close()
             return self._response(200, "text/html; charset=utf-8", page)

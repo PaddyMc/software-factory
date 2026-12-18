@@ -1,4 +1,5 @@
 import multiprocessing as mp
+import datetime as dt
 import os
 import sqlite3
 import time
@@ -89,6 +90,59 @@ def test_old_database_is_migrated(tmp_path):
     assert db.task("demo-t01")["reviews_addressed"] is None
     db.update("demo-t01", status="changes_requested", reviews_addressed=7)
     assert db.task("demo-t01")["reviews_addressed"] == 7
+
+
+def _message_columns(conn):
+    """The messages table as PRAGMA sees it: column name -> (type, notnull, pk)."""
+    return {r[1]: (r[2], r[3], r[5]) for r in conn.execute("PRAGMA table_info(messages)")}
+
+
+def _assert_the_messages_table(conn):
+    """Every board opened with open_db has a messages table (steer-t01): id INTEGER PRIMARY KEY,
+    task_id/run_started/text/sent_at TEXT NOT NULL, and the nullable run_id/before_step INTEGER
+    and delivered_at/dropped_at TEXT that no message has set yet."""
+    cols = _message_columns(conn)
+    assert set(cols) == {"id", "task_id", "run_started", "text", "sent_at",
+                         "run_id", "before_step", "delivered_at", "dropped_at"}
+    assert cols["id"][0] == "INTEGER" and cols["id"][2] == 1
+    for name in ("task_id", "run_started", "text", "sent_at"):
+        assert cols[name] == ("TEXT", 1, 0), name
+    for name in ("run_id", "before_step"):
+        assert cols[name] == ("INTEGER", 0, 0), name
+    for name in ("delivered_at", "dropped_at"):
+        assert cols[name] == ("TEXT", 0, 0), name
+
+
+def test_every_board_opened_has_a_messages_table(tmp_path):
+    db = open_db(tmp_path)
+    try:
+        _assert_the_messages_table(db.conn)
+    finally:
+        db.close()
+
+
+def test_a_board_created_before_the_messages_change_gets_the_table_and_keeps_its_own(tmp_path):
+    old = sqlite3.connect(tmp_path / "factory.db")
+    old.executescript("""
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, plan TEXT NOT NULL, contract TEXT NOT NULL, status TEXT NOT NULL,
+            branch TEXT, base_ref TEXT, base_sha TEXT, candidate_sha TEXT, pr_url TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0, note TEXT, updated_at TEXT NOT NULL);
+        CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, role TEXT NOT NULL,
+            attempt INTEGER NOT NULL, model TEXT, started_at TEXT NOT NULL, ended_at TEXT, outcome TEXT,
+            sha TEXT, report TEXT);""")
+    before = {t: {(r[1], r[2], r[3], r[5]) for r in old.execute(f"PRAGMA table_info({t})")}
+              for t in ("tasks", "runs")}
+    old.close()
+
+    db = open_db(tmp_path)
+    try:
+        _assert_the_messages_table(db.conn)
+        after = {t: {(r[1], r[2], r[3], r[5]) for r in db.conn.execute(f"PRAGMA table_info({t})")}
+                 for t in ("tasks", "runs")}
+        for table in ("tasks", "runs"):    # no existing table changed: its columns are as they were
+            assert before[table] <= after[table], table
+    finally:
+        db.close()
 
 
 def _hammer_writer(path, task_id, run_id, number, seconds, results):
@@ -295,3 +349,26 @@ def test_a_locked_heartbeat_is_skipped_and_the_run_carries_on(tmp_path):
                      "board busy: skipped a progress update", "[stage] still here"):
         assert expected in text
     assert heartbeat_at is not None
+
+
+def test_spent_today_sums_the_boards_runs_since_utc_midnight(db):
+    """DB.spent_today(): every run on the board that started since 00:00 UTC today, whoever ran
+    it, counting a run without a cost as 0; runs from yesterday don't count."""
+    for t in _tasks().values():
+        db.upsert_task(t)
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def run(cost=None, when=None, task="demo-t01"):
+        rid = db.start_run(task, "build", 1, model="m")
+        db.conn.execute("UPDATE runs SET started_at=?, cost_usd=? WHERE id=?",
+                        ((when or now).isoformat(timespec="seconds"), cost, rid))
+        db.conn.commit()
+        return rid
+
+    assert db.spent_today() == 0.0                        # a fresh board has spent nothing today
+    run(cost=100.0, when=now - dt.timedelta(days=1))      # yesterday: not today's spend
+    run(cost=1.5)
+    run()                                                 # a run without a cost counts 0
+    run(cost=0.25, task="demo-t02")                       # another task's run, whoever ran it
+    assert db.spent_today() == pytest.approx(1.75)
+    chapter_02_acceptance()   # factory-spec-t01: docs/spec/02-spec.txt meets its acceptance criteria

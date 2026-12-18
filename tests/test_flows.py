@@ -1,45 +1,157 @@
 """Named agent flows: the `flow` and `flows` keys of .factory/config.yaml."""
 
+import dataclasses
+import re
+from pathlib import Path
+
 import pytest
+import yaml
 from langchain_core.messages import AIMessage
 
 from factory import agents
 from factory import config as C
 from factory import flows as F
+from factory import pipeline as P
 from factory.cli import main
 from factory.contracts import parse_text
 from factory.tools import ToolLog
 from conftest import plan_text
 from fake_model import ScriptedModel
 
+REPO = Path(__file__).resolve().parent.parent
+TEMPLATE = Path(F.__file__).parent / "templates" / "config.yaml"
 
-def test_without_flows_the_default_flow_is_todays_pipeline():
+# The `default` and `strict` this repository's config and the template write out, step for step as
+# the code built them in before every flow moved into the config.
+WRITTEN_DEFAULT = F.Flow("default", (
+    F.Step("plan", "plan"),
+    F.Step("build", "build"),
+    F.Step("review", "review"),
+    F.Step("gates", "gates"),
+    F.Step("verify", "verify"),
+))
+WRITTEN_STRICT = F.Flow("strict", (
+    F.Step("test", "test", loop=("map", "trim", "nudge")),
+    F.Step("build", "build", loop=("map", "trim", "nudge", "resume")),
+    F.Step("gates", "gates"),
+    F.Step("review", "review", prove=True, loop=("trim",)),
+    F.Step("verify", "verify"),
+))
+
+
+def test_without_flows_the_fallback_is_build_then_review():
+    """A config with no `flows:` gets exactly one flow, `flows.FALLBACK` — named `default`, a build
+    step, a review step and the gates step after them — and a `C.Config()` made without a file has
+    the same single flow. `flow:` may be unset or `default`; any other name is refused, listing
+    `default`. flows.py has no DEFAULT or STRICT any more, `pipeline.Options` falls back to
+    FALLBACK, and nothing in factory/ refers to a built-in default or strict flow."""
     cfg = C.parse({})
-    assert cfg.flow == "default" and cfg.flows == {"default": F.DEFAULT, "strict": F.STRICT}
-    assert [s.kind for s in F.DEFAULT.steps] == ["plan", "build", "review", "gates", "verify"]
-    assert all(s.name == s.kind and s.model is None and s.max_steps is None for s in F.DEFAULT.steps)
+    assert cfg.flow == "default" and set(cfg.flows) == {"default"}
+    assert cfg.flows["default"] == F.FALLBACK
+    assert F.FALLBACK.name == "default"
+    assert [(s.name, s.kind) for s in F.FALLBACK.steps] == \
+        [("build", "build"), ("review", "review"), ("gates", "gates")]
+    assert all(s.model is None and s.max_steps is None and not s.prove and s.candidates == 1
+               for s in F.FALLBACK.steps)
+    assert C.Config().flow == "default" and C.Config().flows == cfg.flows
+    assert C.parse({"flow": "default"}).flow == "default"          # `flow:` may name the fallback
+    with pytest.raises(C.ConfigError) as e:                       # any other name is refused
+        C.parse({"flow": "strict"})
+    assert "strict" in str(e.value) and "default" in str(e.value)
+
+    assert not hasattr(F, "DEFAULT") and not hasattr(F, "STRICT")  # nothing is built in any more
+    flow_field = next(f for f in dataclasses.fields(P.Options) if f.name == "flow")
+    assert flow_field.default == F.FALLBACK
+    for path in sorted(REPO.joinpath("factory").rglob("*.py")):
+        assert not re.search(r"\.(?:DEFAULT|STRICT)\b", path.read_text()), \
+            f"{path} still refers to a built-in default or strict flow"
 
 
-def test_strict_is_built_in_and_cannot_be_redefined():
-    cfg = C.parse({})
-    assert cfg.flow == "default"                                     # strict is opt-in
-    assert cfg.flows["default"] is F.DEFAULT and cfg.flows["strict"] is F.STRICT
-    assert F.STRICT.name == "strict"
-    assert F.STRICT.steps == (
-        F.Step("test", "test", loop=("map", "trim", "nudge")),
-        F.Step("build", "build", loop=("map", "trim", "nudge", "resume")),
-        F.Step("gates", "gates"),
-        F.Step("review", "review", prove=True, loop=("trim",)),
-        F.Step("verify", "verify"),
-    )
-    assert all(s.name == s.kind and s.model is None and s.max_steps is None for s in F.STRICT.steps)
-    assert all(s.kind != "plan" for s in F.STRICT.steps)
-    with pytest.raises(C.ConfigError, match="strict"):
-        C.parse({"flows": {"strict": ["build", "review"]}})
+def test_default_and_strict_are_ordinary_flow_names():
+    """`default` and `strict` are ordinary flow names: a config may define them with any valid
+    steps, change them or leave them out, and Config.flows holds exactly the configured flows. No
+    flow name is refused for being built in, and a `flow:` naming an undefined flow is refused
+    listing only the configured flows."""
+    cfg = C.parse({"flow": "default", "flows": {
+        "default": ["plan", "build", "review", "verify"],
+        "strict": [{"kind": "build", "loop": ["trim"]}, "review"]}})
+    assert [s.kind for s in cfg.flows["default"].steps] == \
+        ["plan", "build", "review", "gates", "verify"]              # the config's default wins
+    assert [s.kind for s in cfg.flows["strict"].steps] == ["build", "review", "gates"]
+    assert cfg.flows["strict"].steps[0].loop == ("trim",)
+    assert set(cfg.flows) == {"default", "strict"}                  # exactly the configured flows
+    cfg = C.parse({"flow": "lean", "flows": {"lean": ["build", "review"]}})
+    assert set(cfg.flows) == {"lean"}                               # both may be left out entirely
+    assert "default" not in cfg.flows and "strict" not in cfg.flows
+    cfg = C.parse({"flow": "fix", "flows": {"fix": ["build", "review"]}})   # no name is refused
+    assert set(cfg.flows) == {"fix"}
+    with pytest.raises(C.ConfigError) as e:
+        C.parse({"flow": "default", "flows": {"lean": ["build", "review"]}})
+    assert str(e.value) == "flow: unknown flow default (flows: lean)"
+
+
+def test_flows_without_flow_are_refused():
+    """A config that sets `flows:` must also set `flow:`: loading fails naming the `flow` key and
+    listing the flows the config defines."""
+    with pytest.raises(C.ConfigError) as e:
+        C.parse({"flows": {"lean": ["build", "review"]}})
+    assert "flow" in str(e.value) and "lean" in str(e.value)
+    with pytest.raises(C.ConfigError) as e:
+        C.parse({"flows": {"alpha": ["build", "review"], "beta": ["build", "review", "verify"]}})
+    assert "flow" in str(e.value) and "alpha" in str(e.value) and "beta" in str(e.value)
+
+
+def test_this_repository_writes_out_todays_default_and_strict():
+    """This repository keeps `flow: strict` and writes the `default` and `strict` the code used to
+    build in under `flows:`, step for step, beside its gates-first and lean flows, so its runs, its
+    bench baselines and `--flow default` / `--flow strict` don't change."""
+    cfg = C.parse(yaml.safe_load((REPO / ".factory/config.yaml").read_text()))
+    assert cfg.flow == "strict"
+    assert set(cfg.flows) == {"default", "strict", "gates-first", "lean"}   # only what it configures
+    assert cfg.flows["default"] == WRITTEN_DEFAULT
+    assert cfg.flows["strict"] == WRITTEN_STRICT
+    assert [s.kind for s in cfg.flows["gates-first"].steps] == \
+        ["plan", "build", "gates", "review", "verify"]
+    assert [s.kind for s in cfg.flows["lean"].steps] == ["build", "review", "gates"]
+
+
+def _uncomment_flows(text):
+    """The template's flow lines, uncommented: every commented line naming `flow:` or `flows:`, and
+    every commented entry indented under a `flows:` line, loses its `#`."""
+    out, in_flows = [], False
+    for line in text.splitlines():
+        m = re.match(r"^(\s*)#\s?(.*)$", line)
+        if m is None:                                               # not a comment: any open block ends
+            in_flows = False
+            out.append(line)
+        elif m.group(2).startswith(("flow:", "flows:")):
+            out.append(m.group(1) + m.group(2))
+            in_flows = m.group(2).startswith("flows:")
+        elif in_flows and re.match(r"\s*(?:-|[a-z][a-z0-9-]*:)", m.group(2)):   # an entry under a flows: line
+            out.append(m.group(1) + m.group(2))
+        else:
+            in_flows = False
+            out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def test_the_template_flows_parse_when_uncommented():
+    """The template keeps its flow lines commented, but says that without `flows:` the factory runs
+    build, review and the gates, and that `flow:` is required once `flows:` is set, and offers
+    `default` and `strict` written out: uncommented, they parse to the flows this repository runs."""
+    text = TEMPLATE.read_text()
+    assert not re.search(r"^flow:", text, re.M) and not re.search(r"^flows:", text, re.M)
+    assert any(all(word in line for word in ("build", "review", "gates")) for line in text.splitlines()), \
+        "the template doesn't say the fallback runs build, review and the gates"
+    assert any("flow" in line and "flows" in line and "required" in line for line in text.splitlines()), \
+        "the template doesn't say `flow:` is required once `flows:` is set"
+    cfg = C.parse(yaml.safe_load(_uncomment_flows(text)))
+    assert cfg.flows["default"] == WRITTEN_DEFAULT
+    assert cfg.flows["strict"] == WRITTEN_STRICT
 
 
 def test_a_flow_is_a_list_of_steps_with_kinds_models_and_step_limits():
-    cfg = C.parse({"flows": {"careful": [
+    cfg = C.parse({"flow": "careful", "flows": {"careful": [
         "plan", "build",
         {"name": "second-review", "kind": "review", "model": "anthropic:claude-opus-5-5", "max_steps": 30},
         "verify",
@@ -49,29 +161,29 @@ def test_a_flow_is_a_list_of_steps_with_kinds_models_and_step_limits():
     assert [s.name for s in flow.steps] == ["plan", "build", "second-review", "gates", "verify"]
     assert flow.steps[0] == F.Step("plan", "plan")                       # a string is the kind shorthand
     assert flow.steps[2] == F.Step("second-review", "review", model="anthropic:claude-opus-5-5", max_steps=30)
-    assert cfg.flows["default"] is F.DEFAULT
+    assert set(cfg.flows) == {"careful"}                                 # exactly the configured flows
     with pytest.raises(C.ConfigError, match="unknown key"):
-        C.parse({"flows": {"f": ["build", {"kind": "review", "colour": "red"}]}})
+        C.parse({"flow": "f", "flows": {"f": ["build", {"kind": "review", "colour": "red"}]}})
     with pytest.raises(C.ConfigError, match="max_steps must be a positive integer"):
-        C.parse({"flows": {"f": ["build", {"kind": "review", "max_steps": 0}]}})
+        C.parse({"flow": "f", "flows": {"f": ["build", {"kind": "review", "max_steps": 0}]}})
 
 
 def test_candidates_is_a_build_step_option(repo, monkeypatch, capsys):
-    flow = C.parse({"flows": {"many": [{"kind": "build", "candidates": 3}]}}).flows["many"]
+    flow = C.parse({"flow": "many", "flows": {"many": [{"kind": "build", "candidates": 3}]}}).flows["many"]
     assert flow.steps[0] == F.Step("build", "build", candidates=3)
-    assert all(step.candidates == 1 for step in (*F.DEFAULT.steps, *F.STRICT.steps))
+    assert all(step.candidates == 1 for step in F.FALLBACK.steps)
     assert F.parse_flow("plain", ["build", "review"]).steps[0].candidates == 1
 
     with pytest.raises(C.ConfigError) as e:
-        C.parse({"flows": {"broken": [{"name": "audit", "kind": "review", "candidates": 2}, "build"]}})
+        C.parse({"flow": "broken", "flows": {"broken": [{"name": "audit", "kind": "review", "candidates": 2}, "build"]}})
     assert "flows.broken.audit" in str(e.value) and "only valid on build steps" in str(e.value)
     for value in (1, 6, 0, "3", 2.5, True, None):
         with pytest.raises(C.ConfigError) as e:
-            C.parse({"flows": {"broken": [{"kind": "build", "candidates": value}]}})
+            C.parse({"flow": "broken", "flows": {"broken": [{"kind": "build", "candidates": value}]}})
         assert "flows.broken.build" in str(e.value) and "integer from 2 to 5" in str(e.value)
 
     (repo / ".factory/config.yaml").write_text(
-        "flows:\n  many:\n    - {kind: build, candidates: 3}\n    - gates\n")
+        "flow: many\nflows:\n  many:\n    - {kind: build, candidates: 3}\n    - gates\n")
     monkeypatch.chdir(repo)
     assert main(["config"]) == 0
     assert "candidates: 3" in capsys.readouterr().out
@@ -94,7 +206,7 @@ def test_candidates_needs_one_build_step_followed_by_the_gates():
     )
     for steps in bad_flows:
         with pytest.raises(C.ConfigError) as e:
-            C.parse({"flows": {"broken": steps}})
+            C.parse({"flow": "broken", "flows": {"broken": steps}})
         assert "flows.broken.build" in str(e.value)
         assert "needs one build step followed by the gates" in str(e.value)
 
@@ -108,7 +220,7 @@ def test_gates_go_after_the_last_review_unless_placed():
     assert kinds(bare) == ["build", "gates"]                             # no review: after the last build
     first = F.parse_flow("gates-first", ["plan", "build", "gates", "review", "verify"])
     assert kinds(first) == ["plan", "build", "gates", "review", "verify"]   # an explicit place is kept
-    for flow in (lean, bare, first, F.DEFAULT):
+    for flow in (lean, bare, first, F.FALLBACK):
         assert sum(s.kind == "gates" for s in flow.steps) == 1           # every flow holds exactly one
         assert flow.steps[kinds(flow).index("gates")].name == "gates"
 
@@ -124,14 +236,14 @@ def test_gates_go_after_the_last_review_unless_placed():
 ])
 def test_flow_order_rules_are_enforced(steps, bad):
     with pytest.raises(C.ConfigError) as e:
-        C.parse({"flows": {"myflow": steps}})
+        C.parse({"flow": "myflow", "flows": {"myflow": steps}})
     assert "myflow" in str(e.value) and bad in str(e.value)
 
 
 def test_step_names_are_unique_and_not_reserved():
     def error(steps, name="myflow"):
         with pytest.raises(C.ConfigError) as e:
-            C.parse({"flows": {name: steps}})
+            C.parse({"flow": name, "flows": {name: steps}})
         return str(e.value)
     msg = error([{"name": "x", "kind": "build"}, {"name": "x", "kind": "review"}])
     assert "myflow" in msg and "x" in msg and "duplicate" in msg
@@ -146,15 +258,14 @@ def test_step_names_are_unique_and_not_reserved():
     assert "myflow" in msg and "gates" in msg
 
 
-def test_default_cannot_be_redefined_and_flow_must_name_a_flow():
-    with pytest.raises(C.ConfigError, match="default"):
-        C.parse({"flows": {"default": ["build", "review"]}})
+def test_flow_must_name_a_defined_flow():
     with pytest.raises(C.ConfigError, match="unknown flow nope"):
-        C.parse({"flow": "nope"})
-    with pytest.raises(C.ConfigError, match="unknown flow nope"):
+        C.parse({"flow": "nope"})                                  # without `flows:`, only the fallback
+    with pytest.raises(C.ConfigError) as e:
         C.parse({"flow": "nope", "flows": {"lean": ["build", "review"]}})
+    assert str(e.value) == "flow: unknown flow nope (flows: lean)"   # listing only the configured flows
     cfg = C.parse({"flow": "lean", "flows": {"lean": ["build", "review"]}})
-    assert cfg.flow == "lean" and set(cfg.flows) == {"lean", "default", "strict"}
+    assert cfg.flow == "lean" and set(cfg.flows) == {"lean"}
 
 
 def test_factory_config_prints_the_flows(repo, monkeypatch, capsys):
@@ -170,10 +281,17 @@ def test_factory_config_prints_the_flows(repo, monkeypatch, capsys):
     assert main(["config"]) == 0
     out = capsys.readouterr().out
     assert "flow: careful" in out and "flows:" in out
-    assert "default:" in out and "careful:" in out                       # the built-in flow is always printed
+    assert "careful:" in out and "default:" not in out       # every flow in effect, and nothing built in
     for kind in ("plan", "build", "review", "gates", "verify"):
         assert f"kind: {kind}" in out
     assert "second-review" in out and "model: anthropic:claude-opus-5-5" in out and "max_steps: 30" in out
+
+    (repo / ".factory/config.yaml").write_text("name: demo\n")          # no `flows:`: the fallback runs
+    assert main(["config"]) == 0
+    out = capsys.readouterr().out
+    assert "flow: default" in out                            # `factory config` prints the flow in effect
+    for kind in ("build", "review", "gates"):
+        assert f"kind: {kind}" in out                         # the fallback, printed like any other flow
 
 
 def _ctx(tmp_path, events, **kw):
@@ -308,7 +426,9 @@ def test_a_review_prompt_without_a_verdict_line_is_warned_about(tmp_path, monkey
 
 def test_factory_prompt_prints_a_flow_step(repo, monkeypatch, capsys):
     (repo / ".factory/config.yaml").write_text(
+        "flow: plain\n"                        # the config's flow has no second-review step
         "flows:\n"
+        "  plain: [plan, build, review, verify]\n"
         "  careful:\n"
         "    - plan\n"
         "    - build\n"
@@ -329,5 +449,5 @@ def test_factory_prompt_prints_a_flow_step(repo, monkeypatch, capsys):
     assert "every review will count as CHANGES" in captured.err                  # no VERDICT: line: warned
     assert main(["prompt", "reviewer"]) == 0                                     # a role name works as before
     assert "reviewer.md" in capsys.readouterr().out
-    assert main(["prompt", "second-review"]) == 2                                # no such step in the default flow
+    assert main(["prompt", "second-review"]) == 2                                # no such step in the config's flow
     assert main(["prompt", "nope", "--flow", "careful"]) == 2

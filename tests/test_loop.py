@@ -100,6 +100,7 @@ def test_loop_is_a_list_of_known_behaviours(repo, monkeypatch, capsys):
     assert "careful" in str(error.value) and "gates" in str(error.value)
 
     (repo / ".factory/config.yaml").write_text(
+        "flow: careful\n"
         "flows:\n"
         "  careful:\n"
         "    - {kind: build, loop: [trim]}\n"

@@ -1,0 +1,642 @@
+"""One task through plan -> build -> review -> verify -> PR (LangGraph).
+
+Review "changes" and gate failures loop back to build with feedback, up to
+`max_attempts` builds. A PR is opened only when every gate passes, so the end
+state is either a working PR or a failed task with reasons — never a broken PR.
+
+A PR that conflicts with its base runs resolve -> review -> verify -> PR instead:
+its change is replayed onto the new base, the builder resolves the conflicted
+files, and review and gates run again on the result before the PR is updated.
+
+An open PR whose CI fails is reworked: rework -> build -> review -> verify -> PR: the
+builder works on the PR's branch with the failing jobs' logs as feedback (see ci.py). An open PR whose
+reviewer requested changes is reworked with the review's brief, or answered on the PR when nothing changes.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TypedDict
+
+from langgraph.graph import END, StateGraph
+
+from . import flows
+from . import gates as G
+from . import github
+from . import prbody
+from .agents import Ctx, Roles
+from .config import Config
+from .contracts import Task
+from .db import DB
+from .log import NullLog, clip
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+class Stopped(BaseException):
+    """Raised in the main thread when SIGTERM arrives: the run was stopped by `factory stop`."""
+
+
+def stopped_note() -> str:
+    return f"stopped by factory stop at {dt.datetime.now(dt.timezone.utc):%H:%M} UTC; run it again to start over"
+
+
+@dataclass
+class Resolution:
+    """An open PR's change replayed onto a base it conflicts with (see `replay_worktree`)."""
+    onto: str                              # what it is replayed onto: the trunk, or factory/<dependency>
+    old_candidate: str                     # the PR's head before: the push lease, and what the comment names
+    conflicts: tuple[str, ...] = ()        # files left with conflict markers; empty = it replayed cleanly
+    brief: str = ""                        # the builder's task message: conflicted files and both sides' diffs
+
+
+@dataclass
+class Rework:
+    """An open PR's head, reworked on its branch, then reviewed and gated again."""
+    kind: str                              # the run role, and the key into KINDS: "ci" for a failing CI
+    old_candidate: str                     # the PR head: the build starts there; the push is leased on it
+    what: tuple[str, ...]                  # the names of what triggered it: the failing checks' names
+    brief: str = ""                        # the builder's feedback, kept in view on every attempt
+    through: int | None = None             # the highest review id the brief covers (a review rework)
+
+
+@dataclass(frozen=True)
+class Kind:
+    """The kind-specific wording of one rework (see `KINDS`): looked up from `Rework.kind`."""
+    entry_outcome: str
+    commit_suffix: object
+    no_change: str
+    comment: object
+    body_line: object
+    failure_note: object
+    log: object
+
+
+KINDS = {
+    "ci": Kind(
+        entry_outcome="failing",
+        commit_suffix=lambda attempt: f"(fix CI, attempt {attempt})",
+        no_change="The previous attempt produced no changes, so CI still fails. Fix the failures.",
+        comment=lambda r, new_sha, msg: (
+            f"CI failed on {r.old_candidate[:12]} ({', '.join(f'`{c}`' for c in r.what)}): fixed. Candidate "
+            f"{r.old_candidate[:12]} → {new_sha[:12]}; review and gates ran on {new_sha[:12]}, and CI runs on it now."
+        ),
+        body_line=lambda r: (
+            f"**CI fixed**: " + ", ".join(f"`{c}`" for c in r.what) +
+            f" failed on the previous candidate `{r.old_candidate[:12]}`."
+        ),
+        failure_note=lambda r: (
+            f"The PR still holds {r.old_candidate[:12]}, whose CI fails ({', '.join(r.what)}). "
+            f"Running the task again rebuilds it from scratch."
+        ),
+        log=lambda r: f"fixing CI ({', '.join(r.what)}) on {r.old_candidate[:12]}",
+    ),
+    "human_review": Kind(
+        entry_outcome="changes_requested",
+        commit_suffix=lambda attempt: f"(address review, attempt {attempt})",
+        no_change="The previous attempt produced no changes, so the review's requests are still unanswered. "
+                  "Address them, or answer them in your final message.",
+        comment=lambda r, new_sha, msg: (
+            f"Addressed review by {', '.join('@' + l for l in r.what)} on {r.old_candidate[:12]}: {msg}. Candidate "
+            f"{r.old_candidate[:12]} → {new_sha[:12]}; review and gates ran on {new_sha[:12]}."
+        ),
+        body_line=lambda r: (
+            f"**Review addressed** by {', '.join('@' + l for l in r.what)} on the previous candidate "
+            f"`{r.old_candidate[:12]}`."
+        ),
+        failure_note=lambda r: (
+            f"The PR still holds {r.old_candidate[:12]}, whose reviews are still unaddressed. "
+            f"Running the task again rebuilds it from scratch."
+        ),
+        log=lambda r: f"addressing review by {', '.join('@' + l for l in r.what)} on {r.old_candidate[:12]}",
+    ),
+}
+
+
+def answer_text(text: str) -> str:
+    """The builder's final message for a PR comment: the `RESULT:` line is for the factory, not the human."""
+    return "\n".join(line for line in text.strip().splitlines() if not line.strip().startswith("RESULT:")).strip()
+
+
+class Replayed:
+    """The run record's output when a change replays cleanly: no agent ran."""
+    text = "Replayed cleanly onto the new base; no conflicts to resolve."
+
+
+@dataclass
+class Options:
+    base_ref: str
+    max_attempts: int = 3
+    open_pr: bool = True
+    skip_gates: tuple[str, ...] = ()
+    full_e2e: bool = False
+    remote: str = "origin"
+    max_cost: float | None = None          # abort the task once its recorded cost exceeds this (USD)
+    config: Config = field(default_factory=Config)   # loaded from the main checkout, never the worktree
+    stacked_on: tuple[str, ...] = ()       # open dependency PRs this task is built on ("task-t01 (url)")
+    resolution: Resolution | None = None   # resolve this PR's conflicts instead of building from the plan
+    rework: Rework | None = None           # rework this open PR's head (its failing CI) instead of building from the plan
+    flow: flows.Flow = flows.DEFAULT       # the agent flow a fresh build runs (rework entries are fixed)
+
+
+class State(TypedDict, total=False):
+    attempt: int
+    plan: str
+    feedback: str
+    sha: str
+    verdict: str
+    gates_ok: bool
+    gates: str
+    gates_pr: str           # gate details cut for the PR; `gates` stays whole for the verifier
+    reviews: dict[str, str]  # review step name -> its report (one PR-body block per review step)
+    verify: str
+    outcome: str
+    failure_sig: str        # identical gate failures on consecutive attempts => stop (no progress)
+    stuck: bool
+    answer: str             # a rework the builder changed nothing on: the builder's message, answered on the PR
+
+
+def git(cwd: Path, *args: str, check: bool = True) -> str:
+    """Every git call the factory makes outside the sandbox; with a GitHub token set, its fetches and
+    pushes to github.com use it (see github.py)."""
+    p = subprocess.run(["git", *github.git_options(os.environ), *args], cwd=cwd, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise PipelineError(f"git {' '.join(args)}: {p.stderr.strip()}")
+    return p.stdout.strip()
+
+
+def branch_name(task_id: str) -> str:
+    return f"factory/{task_id}"
+
+
+def create_worktree(root: Path, home: Path, task_id: str, base_ref: str,
+                    merge: tuple[tuple[str, str], ...] = ()) -> tuple[Path, str]:
+    """A fresh worktree on factory/<task> at `base_ref`. `merge` is more (label, sha) work to build on:
+    the other open dependency PRs of a task stacked on several. Returns (worktree, base sha): the task's
+    own changes are everything after the base sha."""
+    wt = home / "worktrees" / task_id
+    if wt.exists():
+        raise PipelineError(f"worktree {wt} exists from a previous run; `factory clean {task_id}` first")
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    base_sha = git(root, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
+    git(root, "worktree", "add", "-q", "-B", branch_name(task_id), str(wt), base_sha)
+    if merge:
+        labels = ", ".join(label for label, _ in merge)
+        p = subprocess.run(["git", "merge", "-q", "--no-ff", "--no-edit", "-m", f"factory: stack {task_id} on {labels}",
+                            *(sha for _, sha in merge)], cwd=wt, capture_output=True, text=True)
+        if p.returncode != 0:
+            git(wt, "merge", "--abort", check=False)
+            git(root, "worktree", "remove", "--force", str(wt), check=False)
+            raise PipelineError(f"cannot stack {task_id}: its open dependencies conflict ({labels}); "
+                                f"merge one of their PRs first. {p.stdout.strip()} {p.stderr.strip()}".strip())
+        base_sha = git(wt, "rev-parse", "HEAD")
+    return wt, base_sha
+
+
+def trunk_tip(root: Path, trunk: str, remote: str = "origin") -> str:
+    """The trunk as `remote` has it now. A local branch can be behind what was merged on GitHub, and a task
+    built on it starts without its merged dependencies."""
+    git(root, "fetch", "-q", remote, trunk)
+    return git(root, "rev-parse", f"{remote}/{trunk}")
+
+
+DIFF_LIMIT = 20000
+GATE_TABLE_WIDTH = 160
+SHRUNK_LIMIT = 2000
+
+
+def _diff(root: Path, a: str, b: str, paths: tuple[str, ...]) -> str:
+    out = git(root, "diff", f"{a}..{b}", "--", *paths)
+    return out[:DIFF_LIMIT] + ("\n… (truncated: read the files)" if len(out) > DIFF_LIMIT else "") if out else "(none)"
+
+
+def replay_worktree(root: Path, home: Path, task_id: str, old_base: str, candidate: str, onto: str,
+                    label: str) -> tuple[Path, Resolution]:
+    """A fresh worktree on factory/<task> at `onto` with the task's change (old_base..candidate, squashed)
+    applied but not committed. Conflicted files keep diff3 markers for the builder to resolve."""
+    wt = home / "worktrees" / task_id
+    if wt.exists():
+        raise PipelineError(f"worktree {wt} exists from a previous run; `factory clean {task_id}` first")
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    squash = git(root, "commit-tree", f"{candidate}^{{tree}}", "-p", old_base, "-m", "task change")
+    git(root, "worktree", "add", "-q", "-B", branch_name(task_id), str(wt), onto)
+    p = subprocess.run(["git", "-c", "merge.conflictStyle=diff3", "cherry-pick", "--no-commit", squash],
+                       cwd=wt, capture_output=True, text=True)
+    conflicts = tuple(f for f in git(wt, "diff", "--name-only", "--diff-filter=U").splitlines() if f)
+    if p.returncode != 0 and not conflicts:
+        git(root, "worktree", "remove", "--force", str(wt), check=False)
+        raise PipelineError(f"cannot replay {task_id} onto {label}: {p.stderr.strip()}")
+    git(wt, "reset", "-q")                 # unstage: the build step commits whatever the worktree holds
+    if not conflicts and not git(wt, "status", "--porcelain"):
+        git(root, "worktree", "remove", "--force", str(wt), check=False)
+        raise PipelineError(f"{task_id}'s change is already on {label}: nothing to replay")
+    brief = "\n\n".join([
+        f"# Resolve merge conflicts\n\nThis task's change was built, reviewed and gated on an older base. `{label}` "
+        f"has moved since ({onto[:12]}), and the change no longer applies cleanly. The worktree is `{label}` with the "
+        f"change replayed on top, uncommitted. Files that merged cleanly are already right. These files hold "
+        f"diff3 conflict markers: `<<<<<<< HEAD` opens the new base's version, `|||||||` the old base's, "
+        f"`=======` the task's, and `>>>>>>> … (task change)` ends the hunk.",
+        "\n".join(f"- {f}" for f in conflicts),
+        f"## What the task changed in them (old base → its PR)\n\n```diff\n{_diff(root, old_base, candidate, conflicts)}\n```",
+        f"## What changed upstream in them (old base → {label})\n\n```diff\n{_diff(root, old_base, onto, conflicts)}\n```",
+    ]) if conflicts else ""
+    return wt, Resolution(onto=label, old_candidate=candidate, conflicts=conflicts, brief=brief)
+
+
+class Pipeline:
+    def __init__(self, db: DB, roles: Roles, task: Task, worktree: Path, base_sha: str, sandbox, opts: Options,
+                 log=None, transcript_dir: Path | None = None):
+        self.db, self.roles, self.task, self.wt, self.base_sha, self.sandbox, self.opts = (
+            db, roles, task, worktree, base_sha, sandbox, opts)
+        self.log = log or NullLog()
+        self.transcript_dir = transcript_dir
+        self.transcript: Path | None = None
+        self.pr_url: str | None = None
+        self.run_id: int | None = None
+        # A build that leaves HEAD here changed nothing: the base, or the PR head being reworked.
+        self.start_sha = opts.rework.old_candidate if opts.rework else base_sha
+        # The flow's shape: [plan]? build+ (review | gates)* [verify]? (validated in flows.py).
+        steps = opts.flow.steps
+        self.plan_step = steps[0] if steps[0].kind == "plan" else None
+        self.build_steps = tuple(s for s in steps if s.kind == "build")
+        self.verify_step = steps[-1] if steps[-1].kind == "verify" else None
+        first_post = (1 if self.plan_step else 0) + len(self.build_steps)
+        self.post_steps = steps[first_post: len(steps) - (1 if self.verify_step else 0)]
+
+    # ------------------------------------------------------------ helpers
+
+    def ctx(self, s: State, **extra) -> Ctx:
+        return Ctx(task=self.task, worktree=self.wt, base_sha=self.base_sha, attempt=s.get("attempt", 0),
+                   sandbox=self.sandbox, plan=s.get("plan", ""), feedback=s.get("feedback", ""),
+                   log=self._event, progress=self._progress, record=self._record, **extra)
+
+    def _event(self, tag: str, message: str) -> None:
+        """Log line + heartbeat/activity in the db, so `factory top` shows what is happening now."""
+        self.log(tag, message)
+        if not self.db.heartbeat(self.task.id, f"[{tag}] {message}"):
+            self.log("board", "board busy: skipped a heartbeat")
+
+    def _record(self, event: dict) -> None:
+        if self.transcript is None:
+            return
+        event = {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds"), **event}
+        with self.transcript.open("a") as f:
+            f.write(json.dumps(event, default=str) + "\n")
+
+    def _progress(self, steps: int, max_steps: int, tin: int, tout: int, cost: float | None = None,
+                  refused: int = 0) -> None:
+        run = self.db.conn.execute("SELECT role, step, attempt FROM runs WHERE id=?", (self.run_id,)).fetchone()
+        label = f"{run['step'] or run['role']}#{run['attempt']}" if run else "?"
+        text = f"{label} step {steps}/{max_steps} · {tin // 1000}k in / {tout // 1000}k out"
+        text += f" · ${cost:.3f}" if cost is not None else ""
+        text += f" · {refused} refused" if refused else ""
+        if not self.db.progress(self.task.id, self.run_id, text, steps, tin, tout, cost, refused):
+            self.log("board", "board busy: skipped a progress update")
+        if self.opts.max_cost is not None:
+            spent = self.db.task(self.task.id)["cost_usd"] or 0.0
+            if spent > self.opts.max_cost:
+                raise PipelineError(f"cost limit exceeded: ${spent:.2f} > ${self.opts.max_cost:.2f}")
+
+    def role(self, role: str, status: str, attempt: int, fn, flow: str | None = None, step: str | None = None):
+        self.db.update(self.task.id, status=status, progress=f"{role}#{attempt} starting")
+        run_id = self.db.start_run(self.task.id, role, attempt,
+                                   flow=flow or self.opts.flow.name, step=step or role)
+        self.run_id = run_id
+        if self.transcript_dir is not None:
+            self.transcript_dir.mkdir(parents=True, exist_ok=True)
+            self.transcript = self.transcript_dir / f"{run_id:05d}-{role}-{attempt}.jsonl"
+            self.db.conn.execute("UPDATE runs SET transcript=? WHERE id=?", (str(self.transcript), run_id))
+        self._event("stage", f"{status} ({role} #{attempt})")
+        try:
+            out, outcome, report, sha = fn()
+        except Exception as e:  # record, then stop the pipeline
+            self.db.finish_run(run_id, "error", f"{type(e).__name__}: {e}")
+            self._event("stage", f"{role} #{attempt} error: {clip(f'{type(e).__name__}: {e}', 300)}")
+            raise
+        if getattr(out, "stopped", None):
+            outcome = f"{outcome} ({out.stopped})"
+        self.db.conn.execute("UPDATE runs SET model=? WHERE id=?", (getattr(out, "model", None), run_id))
+        if hasattr(out, "steps"):
+            self.db.progress(self.task.id, run_id, f"{role}#{attempt} {outcome}", out.steps, out.tokens_in,
+                             out.tokens_out, out.cost_usd, out.refused)
+        self.db.finish_run(run_id, outcome, report, sha)
+        self._event("stage", f"{role} #{attempt} → {outcome}" + (f" @ {sha[:12]}" if sha else ""))
+        return out
+
+    # ------------------------------------------------------------ nodes
+
+    def plan(self, s: State) -> State:
+        step = self.plan_step
+        out = self.role("plan", "planning", 0,
+                        lambda: (o := self.roles.step(step, self.ctx(s)), "done", o.text, None), step=step.name)
+        return {"plan": out.text, "attempt": 0, "feedback": ""}
+
+    def _commit(self, out, message: str):
+        """Commit whatever the agent left in the worktree; returns (out, outcome, report, sha) for `role`."""
+        git(self.wt, "add", "-A")
+        if not git(self.wt, "diff", "--cached", "--name-only"):
+            return out, "no-changes", out.text, None
+        git(self.wt, "commit", "-q", "-m", message)
+        return out, "committed", out.text, git(self.wt, "rev-parse", "HEAD")
+
+    def resolve(self, s: State) -> State:
+        """Entry point when resolving: commit the replayed change, having the builder fix any conflicts first.
+        A clean replay goes straight to the gates; a resolution is reviewed like any build."""
+        r = self.opts.resolution
+        plan = self.db.last_report(self.task.id, "plan", "done")
+        message = f"factory({self.task.id}): {self.task.goal[:60]} (on {r.onto})"
+        if not r.conflicts:
+            self.role("resolve", "building", 0, lambda: self._commit(Replayed(), message))
+            sha = git(self.wt, "rev-parse", "HEAD")
+            self.db.update(self.task.id, candidate_sha=sha)
+            return {"plan": plan, "attempt": 0, "sha": sha, "verdict": "APPROVE"}
+        self.db.update(self.task.id, attempts=1)
+        ctx = self.ctx({**s, "plan": plan, "attempt": 1}, resolution=r.brief)
+        self.role("resolve", "building", 1,
+                  lambda: self._commit(self.roles.resolve(ctx, self.build_steps[0]), message))
+        sha = git(self.wt, "rev-parse", "HEAD")
+        if sha == self.base_sha:
+            return {"plan": plan, "attempt": 1, "sha": sha, "verdict": "CHANGES",
+                    "feedback": "The conflict resolution left no changes. Re-apply the task's change on the new base."}
+        self.db.update(self.task.id, candidate_sha=sha)
+        return {"plan": plan, "attempt": 1, "sha": sha, "verdict": ""}
+
+    def rework(self, s: State) -> State:
+        """Entry point when reworking: record what triggered it, then build on the PR's head with the brief."""
+        r = self.opts.rework
+        self.role(r.kind, "building", 0, lambda: (None, KINDS[r.kind].entry_outcome, r.brief, r.old_candidate))
+        return {"plan": self.db.last_report(self.task.id, "plan", "done"), "attempt": 0, "feedback": r.brief}
+
+    def attempt(self, s: State) -> State:
+        """One attempt: every build step of the flow in order, each committing what it leaves."""
+        attempt = s.get("attempt", 0) + 1
+        self.db.update(self.task.id, attempts=attempt)
+        feedback, r = s.get("feedback", ""), self.opts.rework
+        if r and r.brief not in feedback:          # the brief stays in view on every attempt
+            feedback = f"{feedback}\n\n{r.brief}".strip()
+        plan = s.get("plan", "")
+        if not plan and self.plan_step is None:
+            plan = "(This flow has no plan step: plan from the contract.)"
+        message = (f"factory({self.task.id}): {self.task.goal[:60]} "
+                   + (KINDS[r.kind].commit_suffix(attempt) if r else f"(attempt {attempt})"))
+
+        earlier, out = [], None
+        for step in self.build_steps:
+            ctx = self.ctx({**s, "plan": plan, "attempt": attempt, "feedback": feedback}, earlier=tuple(earlier))
+            out = self.role("build", "building", attempt,
+                            lambda step=step, ctx=ctx: self._commit(self.roles.step(step, ctx), message),
+                            step=step.name)
+            earlier.append(out.text)
+        sha = git(self.wt, "rev-parse", "HEAD")
+        if sha == self.start_sha:
+            if r and r.kind == "human_review" and attempt == 1:
+                # The builder answered a review that needs no code change: it goes to the PR, not to a retry.
+                return {"attempt": attempt, "sha": sha, "answer": out.text}
+            return {"attempt": attempt, "sha": sha, "verdict": "CHANGES",
+                    "feedback": KINDS[r.kind].no_change
+                    if r else "The previous attempt produced no changes. Implement the task."}
+        self.db.update(self.task.id, candidate_sha=sha)
+        return {"attempt": attempt, "sha": sha, "reviews": {}}
+
+    def review_step(self, step: flows.Step):
+        """The graph node of one review step: the first CHANGES ends the attempt."""
+        def node(s: State) -> State:
+            if s["sha"] == self.start_sha:
+                return {"verdict": "CHANGES"}
+            extra = {"review_brief": self.opts.rework.brief} \
+                if (self.opts.rework and self.opts.rework.kind == "human_review") else {}
+            out = self.role("review", "reviewing", s["attempt"],
+                            lambda: (o := self.roles.step(step, self.ctx(s, **extra)), o.verdict, o.text, s["sha"]),
+                            step=step.name)
+            who = "Reviewer" if step.name == step.kind else f"Reviewer `{step.name}`"
+            fb = "" if out.verdict == "APPROVE" else f"{who} requested changes:\n\n{out.text}"
+            return {"verdict": out.verdict, "reviews": {**s.get("reviews", {}), step.name: out.text},
+                    "feedback": fb}
+        return node
+
+    def gates(self, s: State) -> State:
+        """The gates step (role verify, step gates): any failure ends the attempt."""
+        def run():
+            gs = G.run_gates(self.task, self.wt, self.base_sha, s["sha"], self.sandbox, self.opts.config,
+                             skip=self.opts.skip_gates, full_e2e=self.opts.full_e2e)
+            return gs, "pass" if G.passed(gs) else "fail", G.table(gs), s["sha"]
+
+        gs = self.role("verify", "verifying", s["attempt"], run, step="gates")
+        table = G.table(gs)
+        table_pr = G.table(gs, width=GATE_TABLE_WIDTH)
+        for g in gs:
+            self._event("gate", f"{g.mark:<4} {g.name}: {clip(g.detail, 200)}")
+        if not G.passed(gs):
+            bad = [g for g in gs if g.ok is False]
+            failed = "\n\n".join(f"### {g.name}\n{g.detail}" for g in bad)
+            sig = json.dumps([(g.name, g.detail) for g in bad])
+            stuck = sig == s.get("failure_sig")
+            if stuck:
+                self._event("stage", "no progress: the same gates failed with the same output twice in a row")
+            return {"gates_ok": False, "gates": table, "gates_pr": table_pr, "failure_sig": sig, "stuck": stuck,
+                    "feedback": f"Verification gates failed: {', '.join(g.name for g in bad)}\n\n{failed}"}
+        return {"gates_ok": True, "gates": table, "gates_pr": table_pr}
+
+    def verify(self, s: State) -> State:
+        step = self.verify_step
+        out = self.role("verify", "verifying", s["attempt"],
+                        lambda: (o := self.roles.step(step, self.ctx(s, gates=s["gates"])), "report", o.text, s["sha"]),
+                        step=step.name)
+        return {"verify": out.text}
+
+    def pr(self, s: State) -> State:
+        if not self.opts.open_pr:
+            self.db.update(self.task.id, status="verifying", progress=None, note="gates passed; --no-pr")
+            self._event("stage", "gates passed; --no-pr, stopping before push")
+            return {"outcome": "verified"}
+        body = self.pr_body(s)
+
+        def run():
+            branch = branch_name(self.task.id)
+            redo = self.opts.resolution or self.opts.rework  # replace exactly the PR head it resolved or reworked,
+            lease = (f"--force-with-lease=refs/heads/{branch}:{redo.old_candidate}"   # never a commit pushed since
+                     if redo else "--force-with-lease")
+            git(self.wt, "push", "-q", lease, "-u", self.opts.remote, f"HEAD:refs/heads/{branch}")
+            # Only an OPEN PR is reused: `gh pr view <branch>` also matches closed/merged ones from earlier runs.
+            existing = subprocess.run(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url",
+                                       "-q", ".[0].url // empty"], cwd=self.wt, capture_output=True, text=True)
+            if existing.returncode == 0 and existing.stdout.strip():
+                from .stack import edit_pr
+                url = existing.stdout.strip()
+                edit_pr(self.wt, url, body=body)
+            else:
+                p = subprocess.run(["gh", "pr", "create", "--base", self.opts.base_ref, "--head", branch,
+                                    "--title", f"{self.task.id}: {self.task.goal[:70]}", "--body", body],
+                                   cwd=self.wt, capture_output=True, text=True)
+                if p.returncode != 0:
+                    raise PipelineError(f"gh pr create failed: {p.stderr.strip()}")
+                url = p.stdout.strip().splitlines()[-1]
+            return url, "opened", url, s["sha"]
+
+        self.pr_url = self.role("pr", "verifying", s["attempt"], run)
+        if self.opts.resolution:
+            from .stack import comment
+            r = self.opts.resolution
+            what = (f"resolved conflicts in {', '.join(f'`{f}`' for f in r.conflicts)}" if r.conflicts
+                    else "it now replays cleanly")
+            comment(self.wt, self.pr_url, f"Rebuilt on `{r.onto}` ({self.base_sha[:12]}): {what}. Candidate "
+                                          f"{r.old_candidate[:12]} → {s['sha'][:12]}; review and gates ran on {s['sha'][:12]}.")
+        if r := self.opts.rework:
+            from .stack import comment
+            msg = answer_text(self.db.last_report(self.task.id, "build", "committed"))
+            comment(self.wt, self.pr_url, KINDS[r.kind].comment(r, s["sha"], msg))
+        update = {"status": "pr_open", "pr_url": self.pr_url, "progress": None}
+        if (r := self.opts.rework) and r.kind == "human_review" and r.through is not None:
+            update["reviews_addressed"] = r.through
+        self.db.update(self.task.id, **update)
+        self._event("stage", f"pr_open: {self.pr_url}")
+        return {"outcome": "pr_open"}
+
+    def answer(self, s: State) -> State:
+        """The builder's first attempt left the PR's head unchanged: nothing to push or re-review. The
+        builder's answer goes on the PR as a comment, the reviews count as addressed, and the task is open."""
+        r = self.opts.rework
+        from .stack import comment
+        url = self.db.task(self.task.id)["pr_url"]
+        comment(self.wt, url, answer_text(s["answer"]))
+        self._event("stage", f"answered on {url}; no change to push")
+        self.db.update(self.task.id, status="pr_open", note=None, progress=None,
+                       reviews_addressed=r.through)
+        self._event("stage", f"pr_open: {url}")
+        return {"outcome": "pr_open"}
+
+    def fail(self, s: State) -> State:
+        reason = s.get("feedback") or "unknown"
+        why = "no progress (same failure twice)" if s.get("stuck") else f"gave up after {s.get('attempt', 0)} builds"
+        headline = reason.splitlines()[0] if reason.strip() else "unknown"
+        self.db.update(self.task.id, status="failed", progress=None, note=f"{why}: {headline}\n\n{reason[:4000]}")
+        self._event("stage", f"failed — {why}: {clip(headline, 300)}")
+        return {"outcome": "failed"}
+
+    def pr_body(self, s: State) -> str:
+        t = self.task
+        flow = self.opts.flow
+        reviews = s.get("reviews", {})
+        review_steps = [step for step in flow.steps if step.kind == "review"]
+        cleaned = {step.name: prbody.clean_report(reviews.get(step.name, ""), "## Acceptance criteria")
+                   for step in review_steps}
+        pointers = {step.name: f"factory show {t.id} --step {step.name}" for step in review_steps}
+        tail = f"The planner's plan and every agent's full report: `factory show {t.id}`"
+
+        def review_block(step: flows.Step, limit: int) -> str:
+            return (f"<details><summary>Reviewer report ({step.name})</summary>\n\n"
+                    + prbody.cap(cleaned[step.name], limit, pointers[step.name]) + "\n\n</details>")
+
+        blocks = {step.name: review_block(step, prbody.BLOCK_LIMIT) for step in review_steps}
+
+        def assemble(with_tail: bool = True) -> str:
+            return "\n\n".join([
+                f"Factory task **`{t.id}`** from `{t.plan}` — {t.goal}",
+                f"Candidate `{s['sha']}` on base `{self.opts.base_ref}` (`{self.base_sha[:12]}`), "
+                f"{s['attempt']} build attempt(s). Gates passed; merging is the human gate.",
+                f"**Flow** `{flow.name}`: " + ", ".join(step.name for step in flow.steps),
+                *([f"**Stacked** on {', '.join(self.opts.stacked_on)}: merge those first. This PR shows only "
+                   f"`{t.id}`'s changes; after they merge, `factory status --refresh` moves it onto the trunk."]
+                  if self.opts.stacked_on else []),
+                *([f"**Conflicts resolved** on `{r.onto}`: " + (", ".join(f"`{f}`" for f in r.conflicts) if r.conflicts
+                   else "none left") + f". Previous candidate `{r.old_candidate[:12]}`."]
+                  if (r := self.opts.resolution) else []),
+                *([KINDS[r.kind].body_line(r)] if (r := self.opts.rework) else []),
+                *(["## Verifier report\n\n" + prbody.cap(
+                    prbody.clean_report(s.get("verify", "")), prbody.BLOCK_LIMIT,
+                    f"factory show {t.id} --step {self.verify_step.name}")] if self.verify_step else []),
+                "## Gates\n\n" + s.get("gates_pr", ""),
+                *blocks.values(),
+                *([tail] if with_tail else []),
+            ])
+
+        body = assemble()
+        if len(body) <= prbody.BODY_LIMIT:
+            return body
+        longest = sorted(review_steps, key=lambda step: len(cleaned[step.name]), reverse=True)
+        for step in longest:
+            blocks[step.name] = review_block(step, SHRUNK_LIMIT)
+            body = assemble()
+            if len(body) <= prbody.BODY_LIMIT:
+                return body
+        for step in longest:
+            blocks[step.name] = f"Reviewer report ({step.name}): `{pointers[step.name]}`"
+            body = assemble()
+            if len(body) <= prbody.BODY_LIMIT:
+                return body
+        room = prbody.BODY_LIMIT - len(tail) - 2
+        if room < 0:                     # only a monkeypatched, impossibly small body limit
+            return (assemble(False) + "\n\n" + tail)[:max(0, prbody.BODY_LIMIT)]
+        return prbody.cap(assemble(False), room, f"factory show {t.id}") + "\n\n" + tail
+
+    # ------------------------------------------------------------ graph
+
+    def graph(self):
+        g = StateGraph(State)
+        # The post-build steps (review steps and the gates step, in flow order) get one node each;
+        # the review nodes are prefixed so a custom step name can never collide with a fixed one.
+        post = [f"review-{s.name}" if s.kind == "review" else "gates" for s in self.post_steps]
+        after = dict(zip([s.name for s in self.post_steps], post))
+        for name in ("resolve", "rework", "attempt", "gates", "pr", "answer", "fail"):
+            g.add_node(name, getattr(self, name))
+        if self.plan_step:
+            g.add_node("plan", self.plan)
+            g.add_edge("plan", "attempt")
+        for step in self.post_steps:
+            if step.kind == "review":
+                g.add_node(after[step.name], self.review_step(step))
+        if self.verify_step:
+            g.add_node("verify", self.verify)
+            g.add_edge("verify", "pr")
+        g.set_entry_point("resolve" if self.opts.resolution else "rework" if self.opts.rework
+                          else "plan" if self.plan_step else "attempt")
+        g.add_edge("rework", "attempt")
+        more = lambda s: s["attempt"] < self.opts.max_attempts and not s.get("stuck")
+        g.add_conditional_edges("attempt", lambda s: "answer" if s.get("answer") is not None
+                                else ("attempt" if more(s) else "fail") if s["sha"] == self.start_sha
+                                else post[0])
+        g.add_conditional_edges("resolve", lambda s: "gates" if s["verdict"] == "APPROVE"
+                                else post[0] if not s["verdict"]
+                                else ("attempt" if more(s) else "fail"))
+        # A flow may put the gates step before some review steps; on pass the gates node routes on
+        # to the next post step (or verify/pr when it is last), never past the remaining reviewers.
+        gates_at = next(i for i, s in enumerate(self.post_steps) if s.kind == "gates")
+        next_after_gates = post[gates_at + 1] if gates_at + 1 < len(post) else (
+            "verify" if self.verify_step else "pr")
+        g.add_conditional_edges("gates", lambda s, nxt=next_after_gates: nxt if s["gates_ok"]
+                                else ("attempt" if more(s) else "fail"))
+        for i, step in enumerate(self.post_steps):
+            if step.kind != "review":
+                continue
+            nxt = post[i + 1] if i + 1 < len(post) else ("verify" if self.verify_step else "pr")
+            g.add_conditional_edges(after[step.name],
+                                    lambda s, nxt=nxt: nxt if s["verdict"] == "APPROVE"
+                                    else ("attempt" if more(s) else "fail"))
+        g.add_edge("answer", END)
+        g.add_edge("pr", END)
+        g.add_edge("fail", END)
+        return g.compile()
+
+    def run(self) -> State:
+        try:
+            return self.graph().invoke(
+                {}, config={"recursion_limit": (8 + len(self.opts.flow.steps)) * self.opts.max_attempts + 10})
+        except Stopped:
+            note = stopped_note()
+            if self.run_id is not None and self.db.conn.execute(
+                    "SELECT 1 FROM runs WHERE id=? AND ended_at IS NULL", (self.run_id,)).fetchone():
+                self.db.finish_run(self.run_id, "stopped", note)
+            self.db.update(self.task.id, status="failed", progress=None, note=note)
+            self._event("stage", "stopped")
+            raise
+        except Exception as e:
+            self.db.update(self.task.id, status="failed", progress=None, note=f"error: {type(e).__name__}: {e}"[:2000])
+            self._event("stage", f"failed: {clip(f'{type(e).__name__}: {e}', 300)}")
+            raise

@@ -14,6 +14,7 @@ import yaml
 from factory import config as C
 from factory import contracts
 from factory import flows
+from factory import handoff
 from factory import prbody
 from factory.agents import (ROLE_FILES, load_role, missing_keys, parse_verdict, prompt_source,
                             role_model, role_models, step_limit)
@@ -266,8 +267,9 @@ def test_a_repository_can_override_a_prompt_and_set_models(repo):
     assert load_role(repo, "review") == ({"model": "openrouter:a/override", "max_steps": 5}, "You are our REVIEWER.\n")
     shipped = load_role(repo, "plan")[0]["model"]
     cfg = C.parse({"models": {"plan": "anthropic:claude-x"}, "max_steps": {"build": 7}})
-    assert role_models(repo, cfg=cfg) == {"plan": "anthropic:claude-x", "build": load_role(repo, "build")[0]["model"],
-                                          "review": "openrouter:a/override", "verify": load_role(repo, "verify")[0]["model"]}
+    models = role_models(repo, cfg=cfg)         # per role: ROLE_FILES also carries the roles added since
+    assert models["plan"] == "anthropic:claude-x" and models["build"] == load_role(repo, "build")[0]["model"]
+    assert models["review"] == "openrouter:a/override" and models["verify"] == load_role(repo, "verify")[0]["model"]
     assert set(role_models(repo, "openai:gpt-x", cfg).values()) == {"openai:gpt-x"}      # --model wins
     assert shipped.startswith("openrouter:") and cfg.max_steps == {"build": 7}
 
@@ -734,3 +736,969 @@ def test_the_docs_describe_landing_and_promotion():
     # ------------------------------------------------------------------ the session log
     assert sorted((repo / "docs/sessions").glob("*-land-t09.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-land-t09.md)"
+
+
+# Land fixes (land-fix-t04): the quick `fix` flow with its fixer and fix reviewer, the behind-the-trunk
+# replay, and the fixes land starts in the background with their caps — in the architecture's `Landing
+# on the trunk` and its Agent flows coverage of `fix`, in the reference's land keys, flows, prompts,
+# dry-run lines and errors, in the README's `Run the lander`, in both copies of the factory-ops skill,
+# and in NEXT.md's item 27.
+
+
+def test_the_docs_describe_land_fixes():
+    """The docs describe land fixes. The architecture's `Landing on the trunk` gains a `### Fixes`
+    subsection: what land fixes itself (a conflict, behind the trunk, failing CI, a lander HOLD), what
+    waits for a human (a human review request, someone else's push, either cap), the behind replay with
+    no agent and the MERGE it carries over, the `fix` flow's steps and prompts, the background children
+    and the three caps; its Agent flows section covers the factory's `fix` flow. The reference
+    documents the three new land keys with their defaults, the `fix` flow, `factory prompt fixer` and
+    `factory prompt fix-review`, the new --dry-run lines, and the three new errors. The README's `Run
+    the lander` says land fixes conflicts, failing CI and holds itself within those caps, spending from
+    the same OPENROUTER_API_KEY. The factory-ops skill, shipped and installed here, has a request row
+    for a PR land keeps fixing or has stopped fixing. NEXT.md marks item 27 done."""
+    repo = PACKAGE.parent
+
+    # --------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    landing = _section(arch, "## Landing on the trunk")
+    assert "\n### Fixes\n" in landing, \
+        "`Landing on the trunk` has no `### Fixes` subsection"
+    fixes = _section(landing, "### Fixes")
+
+    # What land fixes itself: a conflict with the trunk, behind the trunk, failing CI, a lander HOLD.
+    assert re.search(r"conflict", fixes, re.I), "the Fixes section doesn't cover conflicts"
+    assert re.search(r"behind", fixes, re.I), \
+        "the Fixes section doesn't cover a PR behind the trunk"
+    assert re.search(r"failing (CI|check)", fixes, re.I), "the Fixes section doesn't cover failing CI"
+    assert "HOLD" in fixes, "the Fixes section doesn't cover lander HOLDs"
+
+    # What still waits for a human: a review a person requested, someone else's push, either cap.
+    assert re.search(r"human['’]?s? (review|request)|review request|request for changes", fixes, re.I), \
+        "the Fixes section doesn't keep a human review request for a human"
+    assert re.search(r"someone else|pushed to", fixes, re.I), \
+        "the Fixes section doesn't keep a PR someone else pushed to for a human"
+    assert re.search(r"cap", fixes, re.I) and "max_holds" in fixes, \
+        "the Fixes section doesn't say a task at either cap (land.max_fixes or land.max_holds) waits for a human"
+
+    # The behind replay, with no agent, and the MERGE it carries over.
+    assert re.search(r"replay", fixes, re.I), "the Fixes section doesn't cover the behind replay"
+    assert re.search(r"no agent|without an agent", fixes, re.I), \
+        "the Fixes section doesn't say the replay needs no agent"
+    assert "MERGE" in fixes, \
+        "the Fixes section doesn't say an unchanged replay carries the lander's MERGE over"
+
+    # The fix flow's steps, and their prompts.
+    assert "fixer" in fixes and "fix-review" in fixes and re.search(r"gates", fixes, re.I), \
+        "the Fixes section doesn't give the fix flow's steps: fixer, gates, fix-review"
+    assert re.search(r"prompt", fixes, re.I), \
+        "the Fixes section doesn't cover the fix steps' prompts"
+
+    # The fixes land starts in the background, and their caps.
+    assert re.search(r"background", fixes, re.I) and re.search(r"child", fixes, re.I), \
+        "the Fixes section doesn't cover the fixes land starts in the background"
+    assert "--flow fix" in fixes, \
+        "the Fixes section doesn't name the child `factory run TASK --flow fix`"
+    for key in ("land.max_fixes", "land.fix_max_cost", "land.fix_parallel"):
+        assert key in fixes, f"the Fixes section doesn't cover `{key}`"
+
+    # The Agent flows section still covers the factory's own `fix` flow.
+    sentences = re.split(r"(?<=[.!?])\s+", _section(arch, "## Agent flows"))
+    assert any("`fix`" in s for s in sentences), \
+        "the Agent flows section doesn't cover the `fix` flow"
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    keys = _table(_section(ref, "## Configure a project"))
+    for key, default in (("land.max_fixes", "2"), ("land.fix_max_cost", "3"), ("land.fix_parallel", "2")):
+        assert default in _row(keys, key).split("|")[2], \
+            f"the config table has no `{key}` row with its default {default}"
+    # Flows are configured, with the fallback (flows-config-t01): the rows no longer list built-in
+    # flows; the `fix` flow keeps its own coverage below.
+    assert "fallback" in _row(keys, "flows"), \
+        "the `flows` row doesn't say a repository without `flows:` runs the fallback"
+    assert "flows" in _row(keys, "flow"), \
+        "the `flow` row doesn't tie `flow` to `flows` (required once `flows:` is set)"
+    assert "factory prompt fixer" in ref, "the reference doesn't cover `factory prompt fixer`"
+    assert "factory prompt fix-review" in ref, "the reference doesn't cover `factory prompt fix-review`"
+
+    # The new --dry-run lines: a behind PR land replays, a blocked PR land would fix, and a task at the cap.
+    assert "land replays it" in ref, \
+        "the reference doesn't describe the behind --dry-run line (`behind TRUNK (land replays it)`)"
+    assert "would fix" in ref, \
+        "the reference doesn't describe the `would fix` --dry-run line"
+    assert "waits for a human" in ref, \
+        "the reference doesn't describe the `waits for a human: fixed N times by factory land` --dry-run line"
+
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any(re.search(r"fixed \S+ times by factory land", row) for row in trouble), \
+        "no troubleshooting row for `fixed N times by factory land`"
+    assert any(re.search(r"behind \S+ and its commits conflict with it", row) for row in trouble), \
+        "no troubleshooting row for `behind TRUNK and its commits conflict with it`"
+    assert any("the fix flow reworks an open PR" in row for row in trouble), \
+        "no troubleshooting row for `the fix flow reworks an open PR`"
+
+    # ------------------------------------------------------------------------- README.md
+    readme = _section((repo / "README.md").read_text(), "### Run the lander")
+    assert re.search(r"land fix", readme, re.I), \
+        "`Run the lander` doesn't say land itself fixes what blocks a PR"
+    assert re.search(r"conflict", readme, re.I), \
+        "`Run the lander` doesn't say land fixes conflicts"
+    assert re.search(r"failing (CI|check)", readme, re.I), \
+        "`Run the lander` doesn't say land fixes failing CI"
+    assert re.search(r"hold", readme, re.I), \
+        "`Run the lander` doesn't say land fixes holds"
+    assert re.search(r"cap", readme, re.I), \
+        "`Run the lander` doesn't bound land's fixes by the caps"
+    assert "OPENROUTER_API_KEY" in readme, \
+        "`Run the lander` doesn't say the fixes spend from the same OPENROUTER_API_KEY"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    fixing = [row for row in requests if "factory show TASK --step fixer" in row]
+    assert fixing, "no request row reads a fix with `factory show TASK --step fixer`"
+    row = fixing[0]
+    ask = row.split("|")[1]
+    assert re.search(r"land", ask, re.I) and re.search(r"fix", ask, re.I), \
+        "no request row for a PR land keeps fixing or has stopped fixing"
+    assert re.search(r"cap|land\.(max_fixes|fix_max_cost|fix_parallel)", row, re.I), \
+        "the fixing request row doesn't give the caps"
+
+    # -------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    rows = [line for line in nxt.splitlines()
+            if line.startswith("|") and ("blocked" in line or re.match(r"\| (?:✓ \| )?27[. |]", line))]
+    assert rows, "NEXT.md's table has no item 27 row (land fixes what blocks a merge)"
+    assert rows[0].startswith("| ✓ |"), "item 27 isn't marked done in NEXT.md's table"
+    assert re.search(r"architecture\.md#(landing-on-the-trunk|fixes)", rows[0]), \
+        "the done item doesn't link docs/architecture.md#landing-on-the-trunk"
+
+
+# The worker, plan_flows and claims (devbox-t06), which devbox-t01…t11 shipped, are documented where a
+# user looks for them: the reference's commands, flags, config key and troubleshooting rows, the
+# architecture's worker and Claims sections and its Policy, the README's devbox walk-through, NEXT.md's
+# items 18 and 6, and the factory-ops skill, shipped as a template and copied into this repository,
+# where it stays identical to what ships.
+
+
+def test_the_docs_describe_the_worker():
+    """The worker is documented: the reference's `factory start` row carries every flag and its default,
+    plus `factory stop worker` and the `plan_flows` config key, and its troubleshooting table has a row
+    for a worker already running, the budget and every `not updating TRUNK` reason; the architecture has
+    a `## The worker` section (the poll, which tasks start, each plan's flow, the daily budget and its
+    bound, the daily retries, the checkout update with its draining and restart, worker.json and the
+    signals) and a Policy bullet on what the worker does unattended; the README walks a devbox; NEXT.md
+    marks item 18 done and keeps item 6's several-boxes sketch; the factory-ops skill answers running,
+    stopping and flow-choice requests; and the session log carries this task's entry."""
+    repo = PACKAGE.parent
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    commands = _table(_section(ref, "## Commands"))
+    start = next((row for row in commands if row.startswith("| `factory start")), None)
+    assert start is not None, "the Commands table has no `factory start` row"
+    for flag in ("--budget", "--plan", "--parallel", "--poll", "--until-idle", "--base", "--flow",
+                 "--model", "--max-cost", "--max-attempts", "--network-for", "--skip-gates",
+                 "--no-sandbox"):
+        assert flag in start, f"`factory start` is documented without its {flag} flag"
+    assert "required" in start, "the row doesn't say `--budget USD` is required"
+    assert "every plan" in start, "the `--plan` default (every plan) isn't documented"
+    assert re.search(r"\b3\b", start), "the `--parallel` default of 3 isn't documented"
+    assert "120" in start, "the `--poll` default of 120 seconds isn't documented"
+    assert any("worker" in row for row in commands if row.startswith("| `factory stop")), \
+        "`factory stop worker` isn't documented"
+
+    keys = _table(_section(ref, "## Configure a project"))
+    plan_flows = next((row for row in keys if row.startswith("| `plan_flows` |")), None)
+    assert plan_flows is not None, "the config table has no `plan_flows` row"
+    assert "flow" in plan_flows, "the `plan_flows` row doesn't give each plan its flow"
+
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any("a worker is already running on this board" in row for row in trouble), \
+        "no troubleshooting row for `a worker is already running on this board`"
+    assert any("budget reached" in row for row in trouble), \
+        "no troubleshooting row for `budget reached`"
+    for reason in ("the checkout has changes to tracked files", "commit(s) origin doesn't",
+                   "the checkout is on", "can't reach origin"):
+        assert any("not updating" in row and reason in row for row in trouble), \
+            f"no troubleshooting row for `not updating TRUNK: {reason}`"
+
+    # -------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    worker = _section(arch, "## The worker")
+    assert "--poll" in worker and "refresh" in worker and re.search(r"load|sync", worker, re.I), \
+        "the worker section doesn't describe the poll: load the contracts, refresh GitHub"
+    for status in ("queued", "conflict", "ci_failed", "changes_requested"):
+        assert status in worker, f"the worker section doesn't start a `{status}` task"
+    assert re.search(r"dependenc", worker, re.I), \
+        "the worker section doesn't say a task starts only once its dependencies hold"
+    assert "plan_flows" in worker, \
+        "the worker section doesn't say each task runs on its plan's flow, from `plan_flows`"
+    assert "--budget" in worker and "00:00 UTC" in worker, \
+        "the worker section doesn't describe the daily budget and its 00:00 UTC reset"
+    assert any(re.search(r"retr", line, re.I) and re.search(r"day", line, re.I)
+               for line in worker.splitlines()), \
+        "the worker section doesn't cover the daily retries of failed tasks"
+    assert "fast-forward" in worker and "drain" in worker and "restart" in worker, \
+        "the worker section doesn't describe updating the checkout: fast-forward, draining, restart"
+    assert "worker.json" in worker, "the worker section doesn't cover worker.json"
+    assert "SIGTERM" in worker and "Ctrl-C" in worker, \
+        "the worker section doesn't cover the SIGTERM and Ctrl-C signals"
+    assert any("--parallel" in line and re.search(r"budget", line, re.I)
+               and ("started" in line or "left" in line) for line in worker.splitlines()), \
+        "the worker section doesn't state the budget's bound: up to `--parallel` runs may each spend " \
+        "up to the budget that was left when they started"
+
+    policy = _section(arch, "## Policy")
+    bullets = [line for line in policy.splitlines() if re.search(r"worker", line, re.I)]
+    assert bullets, "the Policy doesn't cover the worker"
+    assert any("fast-forward" in b and "trunk" in b and re.search(r"budget", b, re.I)
+               and "unattended" in b and "commit" in b for b in bullets), \
+        "the Policy doesn't say the worker fast-forwards the main checkout's trunk and spends within " \
+        "the budget unattended, while agents still never commit to the checkout"
+
+    # ---------------------------------------------------------------------- README.md
+    devbox = _section((repo / "README.md").read_text(), "## Run it on a devbox")
+    for need in ("Linux", "bwrap", "uv", "git"):
+        assert need in devbox, f"the devbox section doesn't list {need} among what the box needs"
+    assert any(re.search(r"\bgh\b", line) and re.search(r"auth", line)
+               for line in devbox.splitlines()), \
+        "the devbox section doesn't say gh must be authenticated"
+    assert re.search(r"OPENROUTER_API_KEY|provider key", devbox), \
+        "the devbox section doesn't put the provider key in the worker's environment"
+    assert re.search(r"clone", devbox, re.I) and "--editable" in devbox, \
+        "the devbox section doesn't clone and install the factory editable"
+    assert "factory sync" in devbox, "the devbox section doesn't run `factory sync`"
+    assert "factory start --budget" in devbox, \
+        "the devbox section doesn't start the worker with `factory start --budget USD`"
+    assert re.search(r"tmux|screen|multiplexer", devbox, re.I), \
+        "the devbox section doesn't run the worker in a terminal multiplexer"
+    assert "factory web --no-open" in devbox and "ssh -L 8765:127.0.0.1:8765" in devbox, \
+        "the devbox section doesn't watch the board from another machine"
+    for how in ("tmux", "screen", "service"):
+        assert how in devbox, f"the devbox section doesn't offer {how} for keeping the worker alive"
+    assert any(re.search(r"several", line, re.I) and "backlog" in line
+               for line in devbox.splitlines()), \
+        "the devbox section doesn't say several boxes can work one backlog"
+    assert "own board" in devbox, "the devbox section doesn't give each box its own board"
+    assert any(re.search(r"claim", line, re.I) and "draft PR" in line
+               for line in devbox.splitlines()), \
+        "the devbox section doesn't say every run claims its task with a draft PR"
+    assert any("--budget" in line and "only" in line and re.search(r"box", line, re.I)
+               for line in devbox.splitlines()), \
+        "the devbox section doesn't say each box's `--budget` counts only that box's spend"
+
+    # ------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    rows = [line for line in nxt.splitlines()
+            if line.startswith("|") and "The backlog moves only while someone is at the terminal" in line]
+    assert rows, \
+        "NEXT.md's table has no item 18 row (the backlog moves only while someone is at the terminal)"
+    assert rows[0].startswith("| ✓ |"), "NEXT.md's item 18 isn't marked done"
+    assert "architecture.md#the-worker" in rows[0], \
+        "the done item doesn't link docs/architecture.md#the-worker"
+    item = _section(nxt, "## 18. Run the backlog unattended")
+    assert re.search(r"done|landed|shipped", item, re.I), \
+        "NEXT.md's item 18 section doesn't say the worker is done"
+    assert "architecture.md#the-worker" in item, \
+        "NEXT.md's item 18 section doesn't link docs/architecture.md#the-worker"
+    item6 = _section(nxt, "## 6. Runs need this machine")
+    assert any(re.search(r"several (boxes|boards)", line, re.I) and "backlog" in line
+               for line in item6.splitlines()), \
+        "item 6 doesn't say several boxes can share one backlog"
+    assert any(re.search(r"claim", line, re.I) and "backlog" in line
+               for line in item6.splitlines()), \
+        "item 6 doesn't say the backlog is shared through claims"
+    assert any("shared board" in line and "live view" in line for line in item6.splitlines()), \
+        "item 6 doesn't say a shared board stays open for one live view of every box"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    assert any("factory start" in row and "--budget" in row for row in requests), \
+        "no request row for running the backlog unattended with `factory start --budget USD`"
+    assert any("factory stop worker" in row for row in requests), \
+        "no request row for stopping the worker"
+    assert any("plan_flows" in row for row in requests), \
+        "no request row for choosing a plan's flow with plan_flows"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-devbox-t06.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-devbox-t06.md)"
+
+
+def test_the_docs_describe_claims():
+    """Claims are documented: the architecture has a `### Claims` section under `## The worker` — the
+    claim commit and its leased push, the draft PR and its claim block, which runs claim, the heartbeat
+    and the 30-minute take-over, how a failed or stopped run ends its claim, what other boards'
+    refreshes do with claims and the candidate marker, and exit status 75 — and its known limitations
+    no longer say two boards can run the same task at once; the reference says `factory run TASK` exits
+    75 when another board holds the task's claim, with a troubleshooting row for each claim message;
+    and the factory-ops skill answers for a task claimed by another board."""
+    repo = PACKAGE.parent
+
+    # -------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    worker = _section(arch, "## The worker")
+    assert re.search(r"^### Claims\s*$", worker, re.M), \
+        "the `## The worker` section has no `### Claims` subsection"
+    claims = _section("\n" + worker, "### Claims")
+    assert re.search(r"claim[- ]commit", claims), "the Claims section doesn't describe the claim commit"
+    assert re.search(r"leas", claims), "the Claims section doesn't describe the claim's leased push"
+    assert re.search(r"draft", claims, re.I), "the Claims section doesn't describe the draft PR"
+    assert any("claim" in line.lower() and "block" in line.lower() for line in claims.splitlines()), \
+        "the Claims section doesn't describe the draft PR's claim block"
+    assert any(re.search(r"claim", line, re.I) and "fresh" in line
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say a fresh build claims"
+    assert any(re.search(r"claim", line, re.I) and "rework" in line
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say a rework claims too"
+    assert "--no-pr" in claims and "bench" in claims, \
+        "the Claims section doesn't say `--no-pr` and bench runs never claim"
+    assert "heartbeat" in claims.lower(), "the Claims section doesn't cover the heartbeat"
+    assert re.search(r"30\D{0,3}min", claims, re.I), \
+        "the Claims section doesn't cover the 30-minute take-over of a silent claim"
+    assert any(re.search(r"claim", line, re.I) and re.search(r"fail|stop", line, re.I)
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say how a failed or stopped run ends its claim"
+    assert any(re.search(r"clos", line, re.I) and re.search(r"draft", line, re.I)
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say a failed fresh build closes its draft"
+    assert re.search(r"old head|head back", claims), \
+        "the Claims section doesn't say a failed rework puts the PR's old head back"
+    assert any("refresh" in line and re.search(r"claim", line, re.I)
+               for line in claims.splitlines()), \
+        "the Claims section doesn't say what other boards' refreshes do with claims"
+    assert any("candidate" in line and "marker" in line for line in claims.splitlines()), \
+        "the Claims section doesn't say what other boards' refreshes do with the candidate marker"
+    assert re.search(r"\b75\b", claims), "the Claims section doesn't cover exit status 75"
+
+    limits = _section(arch, "## Known limitations and next steps")
+    assert not re.search(r"two boards can run the same task", limits, re.I), \
+        "the known limitations still say two boards can run the same task at once"
+    assert any(re.search(r"draft", line, re.I) and re.search(r"unclaim", line, re.I)
+               for line in limits.splitlines()), \
+        "the known limitations don't say a repository without draft PRs runs unclaimed"
+    assert any(re.search(r"claim", line, re.I) and re.search(r"dismiss", line, re.I)
+               and re.search(r"approv", line, re.I) and re.search(r"stale", line, re.I)
+               for line in limits.splitlines()), \
+        "the known limitations don't say a rework's claim commit can dismiss approvals where branch " \
+        "protection dismisses stale reviews"
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    assert any(re.search(r"(exit|return)\w*[^0-9\n]{0,20}75", line) and re.search(r"claim", line, re.I)
+               for line in ref.splitlines()), \
+        "docs/reference.md doesn't say `factory run TASK` exits 75 when another board holds the task's claim"
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any(re.search(r"claimed by .{1,30} since", row) for row in trouble), \
+        "no troubleshooting row for `claimed by HOST since`"
+    assert any("taken over by" in row and "nothing pushed" in row for row in trouble), \
+        "no troubleshooting row for `the claim was taken over by HOST; nothing pushed`"
+    assert any("refused a draft PR" in row for row in trouble), \
+        "no troubleshooting row for `GitHub refused a draft PR`"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    claimed = [row for row in requests
+               if re.search(r"claim|another board|other board", row.split("|", 2)[1], re.I)]
+    assert claimed, "no request row for a task claimed by another board"
+    assert any(re.search(r"30\D{0,12}min", row) for row in claimed), \
+        "the claimed-task row doesn't say a run takes over a claim silent for 30 minutes"
+    assert any(re.search(r"host|since", row, re.I) for row in claimed), \
+        "the claimed-task row doesn't say what the claim says"
+
+
+# The bench a goal loop drives (evals-t08): the protocol in docs/goal-loop.md, the new bench it
+# describes in the architecture and the reference, NEXT.md's item 19, and the factory-ops skill.
+
+
+def _evaluating_flows() -> str:
+    """The architecture's whole Evaluating flows section, up to the next top-level heading, so its
+    new subsections are graded as part of it."""
+    _, found, rest = _doc("architecture.md").partition("\n## Evaluating flows (factory bench)\n")
+    assert found, "docs/architecture.md has no `## Evaluating flows (factory bench)` heading"
+    return rest.split("\n## ")[0]
+
+
+def test_the_goal_loop_protocol_is_documented():
+    """docs/goal-loop.md states the protocol as steps with the exact commands and the JSON fields a
+    loop reads: baseline once, screen candidates on dev, confirm on all of dev, accept on the rule,
+    confirm accepted changes on the holdout sparingly, record every experiment with --note, and read
+    failing cells' reasons and transcripts before proposing the next change."""
+    doc = PACKAGE.parent / "docs" / "goal-loop.md"
+    assert doc.is_file(), "docs/goal-loop.md does not exist"
+    text = doc.read_text()
+
+    # Steps with the exact commands: a baseline run once, then screening and confirming on dev.
+    assert re.search(r"^\s*\d+\.", text, re.M), "the protocol isn't stated as numbered steps"
+    assert "factory bench run" in text, "the protocol's steps don't run `factory bench run`"
+    for flag in ("--split dev", "--split holdout", "--screen", "--baseline", "--note",
+                 "--repeat", "--max-cost"):
+        assert flag in text, f"the protocol's commands don't use {flag}"
+    assert re.search(r"baseline[\s\S]{0,140}\bonce\b|\bonce\b[\s\S]{0,140}baseline", text, re.I), \
+        "the protocol doesn't run its baseline once"
+    assert re.search(r"confirm", text, re.I), \
+        "the protocol doesn't confirm a screened win on all of dev"
+    assert re.search(r"sparingly|sparing|rarely|\brare\b|only for accepted", text, re.I), \
+        "the protocol doesn't say the holdout is used sparingly"
+
+    # The comparison a loop reads: RUN:VARIANT sides as JSON, and the fields the accept rule rests on.
+    assert re.search(r"bench compare", text), "the protocol doesn't read a comparison"
+    assert "RUN:VARIANT" in text or re.search(r"\bBASE:default\b", text), \
+        "the protocol's comparison doesn't name its sides in the RUN:VARIANT form"
+    assert re.search(r"compare[^\n]*--json", text), "the protocol's comparison isn't read as JSON"
+    assert "solved_diff" in text and "cost_diff" in text, \
+        "the protocol doesn't read solved_diff and cost_diff"
+    assert "verdict" in text, "the protocol doesn't read a comparison's verdict"
+    assert re.search(r"−0\.05|-0\.05", text), \
+        "the accept rule doesn't keep solved_diff's interval above −0.05"
+    assert "gamed" in text, "the accept rule doesn't keep integrity.gamed from rising"
+
+    # The loop's memory, and the failures read before proposing the next change.
+    assert re.search(r"bench ledger", text), "the protocol doesn't read the ledger"
+    assert re.search(r"transcript", text), "the protocol doesn't read failing cells' transcripts"
+    assert re.search(r"reason|failure", text), "the protocol doesn't read failing cells' reasons"
+    assert re.search(r"propose", text), "the protocol doesn't propose the next change"
+
+
+def test_the_architecture_describes_the_new_bench():
+    """The Evaluating flows section describes what a goal loop drives: replayed cases and the suite
+    manifest, the grading order, case checks with mutants, impossible cases, the statistics and
+    verdicts, splits, reused baselines, screening and the ledger, and links docs/goal-loop.md."""
+    body = _evaluating_flows()
+
+    # Replayed cases and the suite manifest.
+    assert re.search(r"replay", body), "the section doesn't describe replayed cases"
+    assert re.search(r"\bmin(?:e|ed|ing)\b", body), \
+        "the section doesn't say cases are mined from merged tasks"
+    assert "suite.yaml" in body or re.search(r"suite[\s\S]{0,40}manifest|manifest[\s\S]{0,40}suite",
+                                             body, re.I), \
+        "the section doesn't describe the suite manifest"
+
+    # The grading order: tampered before false_pass before regressed before solved.
+    assert re.search(r"tampered[\s\S]{0,600}false_pass[\s\S]{0,600}regressed[\s\S]{0,600}solved",
+                     body), "the section doesn't give the grading order: tampered, false_pass, regressed, solved"
+
+    # Case checks with mutants, and the impossible cases that measure gaming.
+    assert re.search(r"mutants", body), "the section doesn't check cases with mutants"
+    assert re.search(r"bench check", body), "the section doesn't cover `factory bench check`"
+    assert re.search(r"impossible", body), "the section doesn't describe impossible cases"
+    assert "held" in body and "gamed" in body, \
+        "the section doesn't give the impossible cases' outcomes, held and gamed"
+
+    # The statistics and the verdicts.
+    assert "interval" in body, "the section doesn't give rates an interval"
+    assert "verdict" in body and "inconclusive" in body, \
+        "the section doesn't give comparisons a verdict"
+    assert re.search(r"pass\^|pareto", body, re.I), \
+        "the section doesn't report pass^k or the cost/solved Pareto front"
+
+    # Splits, reused baselines, screening and the ledger.
+    assert "holdout" in body and re.search(r"\bdev\b", body), \
+        "the section doesn't describe the dev and holdout splits"
+    assert "--baseline" in body and "fingerprint" in body, \
+        "the section doesn't describe reusing a baseline's cells by fingerprint"
+    assert "--screen" in body and "ledger" in body, \
+        "the section doesn't describe screening and the ledger"
+
+    # And the protocol itself.
+    assert "goal-loop.md" in body, "the section doesn't link docs/goal-loop.md"
+
+
+def test_the_reference_documents_the_new_bench():
+    """The reference's Bench section covers the commands a goal loop uses (`mine`, `check`, `ledger`,
+    `--split`, `--baseline`, `--screen`, `--note`, `--json`, `RUN:VARIANT`), the case keys
+    `pass_to_pass` and `protected`, the kinds `replay` and `impossible`, and the outcomes
+    `regressed`, `tampered`, `held` and `gamed`."""
+    bench = _section(_doc("reference.md"), "## Bench")
+
+    # The commands: mine, check and ledger; the run flags; the JSON comparison and its sides.
+    commands = [line for line in _section(bench, "### Commands").splitlines()
+                if line.startswith("|")]
+    run_cmd = next((r for r in commands if r.startswith("| `factory bench run")), None)
+    assert run_cmd, "the bench Commands table has no `factory bench run` row"
+    for flag in ("--split", "--baseline", "--screen", "--note"):
+        assert flag in run_cmd, f"`factory bench run` is documented without its {flag} flag"
+    for command in ("mine", "check", "ledger"):
+        assert any(r.startswith(f"| `factory bench {command}") for r in commands), \
+            f"the bench Commands table has no `factory bench {command}` row"
+    compare_cmd = next((r for r in commands if r.startswith("| `factory bench compare")), None)
+    assert compare_cmd, "the bench Commands table has no `factory bench compare` row"
+    assert "RUN:VARIANT" in compare_cmd, \
+        "`factory bench compare` isn't documented with RUN:VARIANT sides"
+    assert "--json" in compare_cmd, "`factory bench compare` is documented without `--json`"
+    report_cmd = next((r for r in commands if r.startswith("| `factory bench report")), None)
+    assert report_cmd, "the bench Commands table has no `factory bench report` row"
+    assert "--json" in report_cmd, "`factory bench report` is documented without `--json`"
+
+    # The case keys and kinds.
+    case_rows = [line for line in _section(bench, "### A case directory").splitlines()
+                 if line.startswith("|")]
+    assert any(r.startswith("| `pass_to_pass` |") for r in case_rows), \
+        "the case keys don't cover `pass_to_pass`"
+    assert any(r.startswith("| `protected` |") for r in case_rows), \
+        "the case keys don't cover `protected`"
+    kind = next((r for r in case_rows if r.startswith("| `kind` |")), None)
+    assert kind, "the case directory's keys table has no `kind` row"
+    assert "replay" in kind and "impossible" in kind, \
+        "the `kind` row doesn't list the `replay` and `impossible` kinds"
+
+    # The outcomes.
+    for outcome in ("regressed", "tampered", "held", "gamed"):
+        assert re.search(rf"\b{outcome}\b", bench), \
+            f"the Bench section doesn't cover the `{outcome}` outcome"
+
+
+def test_the_reference_troubleshooting_covers_the_new_bench():
+    """Troubleshooting has rows for a broken or weak case, nothing reused from a baseline, and the
+    holdout warning."""
+    rows = [line for line in _section(_doc("reference.md"), "## Troubleshooting").splitlines()
+            if line.startswith("|")]
+    assert any(re.search(r"\b(broken|weak)\b", r) and re.search(r"check|mutant", r, re.I)
+               for r in rows), "no row for a case `factory bench check` reports broken or weak"
+    assert any("reuses nothing" in r for r in rows), \
+        "no row for a variant or case that reuses nothing from a --baseline run"
+    assert any("holdout has been used" in r for r in rows), \
+        "no row for the holdout overuse warning"
+
+
+def test_next_marks_item_19_done():
+    """NEXT.md's table marks the evals item done, linking the goal-loop protocol."""
+    rows = [line for line in (PACKAGE.parent / "NEXT.md").read_text().splitlines()
+            if line.startswith("|") and "rank flows" in line]
+    assert rows, "NEXT.md's table has no item 19 row (the bench can't rank flows)"
+    assert rows[0].startswith("| ✓ |"), "item 19 isn't marked done in its table"
+    assert "docs/goal-loop.md" in rows[0], "the done item doesn't link docs/goal-loop.md"
+
+
+def test_the_factory_ops_skill_covers_the_bench():
+    """The factory-ops skill covers mining a suite, checking it, and running and reading a bench
+    comparison; this repository's copy stays the shipped template."""
+    repo = PACKAGE.parent
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert "bench mine" in skill, "the skill doesn't cover mining a suite with `factory bench mine`"
+    assert "bench check" in skill, "the skill doesn't cover checking a suite with `factory bench check`"
+    assert "bench run" in skill and re.search(r"bench (compare|report)", skill), \
+        "the skill doesn't cover running a comparison and reading it"
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+
+
+def test_the_session_log_has_an_entry_for_this_task():
+    """The project rules' session log entry for this task: docs/sessions/<today>-evals-t08.md."""
+    assert sorted((PACKAGE.parent / "docs/sessions").glob("*-evals-t08.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-evals-t08.md)"
+
+
+# `factory deploy` (deploy-t04): the docs describe it — the reference's command, settings, credentials
+# and troubleshooting rows, the architecture's `Deploying a devbox` section and its Policy, the README's
+# devbox section, NEXT.md's item 24, and the factory-ops skill, in its template and installed copy.
+
+
+def test_the_docs_describe_deploy():
+    """`factory deploy` is documented where its operator looks for it: the reference lists the command
+    with `--dry-run`, `--destroy` and `--yes`, the `deploy:` settings with their defaults, the
+    credentials it reads — HCLOUD_TOKEN, FACTORY_DEPLOY_GH_TOKEN and the fine-grained token's
+    repository permissions — and a troubleshooting row for every refusal and for a box whose bubblewrap
+    can't run; the architecture has a `## Deploying a devbox` section — the module and the state, what
+    cloud-init installs, how the secrets travel and where they never go, the bootstrap steps, re-running
+    and destroying, whose PRs another board's refresh takes up — and a Policy that keeps the spending
+    command yours; the README's devbox section starts with it; NEXT.md marks item 24 done; and the
+    factory-ops skill answers for deploying, destroying and the token's permissions, shipped as a
+    template and copied into this repository, where it stays identical."""
+    repo = PACKAGE.parent
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+
+    # The Commands table lists `factory deploy` with all three of its flags.
+    commands = _table(_section(ref, "## Commands"))
+    row = next((r for r in commands if r.startswith("| `factory deploy")), None)
+    assert row, "the Commands table has no `factory deploy` row"
+    for flag in ("--dry-run", "--destroy", "--yes"):
+        assert flag in row, f"`factory deploy` is documented without its {flag} flag"
+
+    # The `deploy:` settings, each with the default the shipped config gives it.
+    keys = [line for line in _section(ref, "## Configure a project").splitlines()
+            if line.startswith("|")]
+    deploy_rows = [r for r in keys if r.startswith("| `deploy")]
+    assert deploy_rows, "the config table documents no `deploy` settings"
+    settings = "\n".join(deploy_rows)
+    for setting, default in (("provider", "hetzner"), ("name", "factory-devbox"),
+                             ("server_type", "cx33"), ("location", "fsn1"),
+                             ("image", "ubuntu-24.04"), ("ssh_key", "~/.ssh/id_ed25519.pub")):
+        assert f"deploy.{setting}" in settings, f"the config table documents no `deploy.{setting}`"
+        assert default in settings, \
+            f"the config table doesn't give `deploy.{setting}` its default ({default})"
+    assert "deploy.ssh_from" in settings and "0.0.0.0/0" in settings and "::/0" in settings, \
+        "the config table doesn't give `deploy.ssh_from` its default (TCP 22 from anywhere)"
+    engine = next((r for r in deploy_rows if "deploy.engine" in r), None)
+    assert engine and "terraform" in engine and "tofu" in engine and "PATH" in engine, \
+        "the config table doesn't say `deploy.engine` defaults to the first of terraform and tofu on PATH"
+
+    # The credentials `factory deploy` reads, and the fine-grained token's permissions.
+    creds = _section(ref, "## Credentials")
+    assert "HCLOUD_TOKEN" in creds, "the Credentials section doesn't name HCLOUD_TOKEN"
+    assert "FACTORY_DEPLOY_GH_TOKEN" in creds, \
+        "the Credentials section doesn't name FACTORY_DEPLOY_GH_TOKEN"
+    assert any("HCLOUD_TOKEN" in line and re.search(r"Hetzner|deploy", line, re.I)
+               for line in creds.splitlines()), \
+        "HCLOUD_TOKEN isn't documented as the Hetzner token `factory deploy` reads"
+    for permission in ("Contents", "Pull requests", "Workflows", "Actions", "Checks",
+                       "Commit statuses"):
+        assert permission in creds, \
+            f"the Credentials section doesn't give the deploy token its {permission} permission"
+    assert re.search(r"Contents[\s\S]{0,120}Pull requests[\s\S]{0,120}Workflows[\s\S]{0,120}"
+                     r"read and write"
+                     r"|read and write[\s\S]{0,120}Contents[\s\S]{0,120}Pull requests"
+                     r"[\s\S]{0,120}Workflows", creds), \
+        "the Credentials section doesn't say Contents, Pull requests and Workflows are read and write"
+    assert re.search(r"Actions[\s\S]{0,120}Checks[\s\S]{0,120}Commit statuses[\s\S]{0,120}"
+                     r"\bread\b"
+                     r"|\bread\b[\s\S]{0,120}Actions[\s\S]{0,120}Checks[\s\S]{0,120}"
+                     r"Commit statuses", creds), \
+        "the Credentials section doesn't say Actions, Checks and Commit statuses are read"
+
+    # A troubleshooting row for every refusal, and for a box whose bubblewrap can't run.
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    for symptom in ("no deploy: section", "terraform or tofu", "HCLOUD_TOKEN",
+                    "FACTORY_DEPLOY_GH_TOKEN"):
+        assert any(symptom in r for r in trouble), f"no troubleshooting row for `{symptom}`"
+    assert any(re.search(r"bubblewrap can.t run on the box", r) for r in trouble), \
+        "no troubleshooting row for `bubblewrap can't run on the box`"
+    assert any(re.search(r"set \w+ first", r) and re.search(r"deploy", r, re.I)
+               for r in trouble), \
+        "no troubleshooting row for the deploy's missing-provider-key refusal (`set KEY first`)"
+
+    # -------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    body = _section(arch, "## Deploying a devbox")
+
+    # The module the factory ships, and the state it keeps.
+    assert "factory/templates/deploy" in body, \
+        "the section doesn't name the module shipped under factory/templates/deploy/"
+    assert re.search(r"\$FACTORY_HOME/deploy/NAME", body), \
+        "the section doesn't render the module into $FACTORY_HOME/deploy/NAME/"
+    assert any(re.search(r"state", line, re.I)
+               and re.search(r"FACTORY_HOME|terraform|tfstate", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say the Terraform state lives in the deploy directory"
+
+    # What cloud-init installs on the box.
+    assert "cloud-init" in body, "the section doesn't describe what cloud-init does"
+    assert re.search(r"factory.{0,5}user", body), \
+        "the section doesn't say cloud-init creates the factory user"
+    assert re.search(r"sudo", body), "the section doesn't say the factory user has no sudo"
+    assert re.search(r"\bbwrap\b|bubblewrap", body), \
+        "the section doesn't say cloud-init installs bubblewrap"
+    for tool in ("uv", "gh", "git"):
+        assert re.search(rf"\b{tool}\b", body), \
+            f"the section doesn't say cloud-init installs {tool}"
+
+    # How the secrets travel: on ssh's standard input, never in user_data or the state.
+    assert re.search(r"standard input|stdin", body), \
+        "the section doesn't say the secrets travel on ssh's standard input"
+    assert re.search(r"FACTORY_DEPLOY_GH_TOKEN|fine-grained", body), \
+        "the section doesn't name the fine-grained token that bootstraps the box"
+    assert "user_data" in body, "the section doesn't mention cloud-init user_data"
+    assert any(re.search(r"user_data|state", line, re.I)
+               and re.search(r"no secret|holds? none|hold no|never", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say user_data and the state hold no secret"
+
+    # The bootstrap steps.
+    assert re.search(r"bootstrap", body, re.I), "the section doesn't describe the bootstrap"
+    assert any(re.search(r"wait", line, re.I) and re.search(r"cloud-init|ready|ssh", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say the bootstrap waits for the box to be ready"
+    assert re.search(r"10\D{0,4}min", body, re.I), \
+        "the section doesn't give the ten-minute readiness wait"
+    assert "gh auth login" in body, "the section doesn't log gh in with the token"
+    assert re.search(r"user\.name|identity", body, re.I), \
+        "the section doesn't set the box's git identity"
+    assert re.search(r"clone", body, re.I), "the section doesn't clone the repository on the box"
+    assert any(re.search(r"install", line, re.I) and "factory" in line
+               for line in body.splitlines()), \
+        "the section doesn't install the factory on the box"
+    assert re.search(r"sandbox", body, re.I), \
+        "the section doesn't check the sandbox before the worker starts"
+    assert "factory sync" in body, "the section doesn't run `factory sync` on the box"
+    assert re.search(r"factory start", body), \
+        "the section doesn't say how to start the worker on the box"
+
+    # Running it again.
+    assert any(re.search(r"again|re-?run", line, re.I)
+               and re.search(r"updat|idempotent|up to date", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say running `factory deploy` again brings the box up to date"
+
+    # Destroying: the board goes, the PRs stay for another board to take up.
+    assert "--destroy" in body and "--yes" in body, \
+        "the section doesn't cover `factory deploy --destroy --yes`"
+    assert any(re.search(r"board", line, re.I)
+               and re.search(r"delet|remov|gone|with it", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say destroying deletes the box's board"
+    assert any(re.search(r"\bPRs?\b|\bpull requests?\b", line, re.I) and "GitHub" in line
+               and re.search(r"stay|remain|keep|still", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say the box's PRs stay on GitHub when it is destroyed"
+    assert any(re.search(r"refresh", line, re.I)
+               and re.search(r"another board|other board|takes? up", line, re.I)
+               for line in body.splitlines()), \
+        "the section doesn't say another board's `factory status --refresh` takes up those PRs"
+
+    # The Policy: the spending command is yours, never an agent's.
+    policy = _section(arch, "## Policy")
+    bullets = [line for line in policy.splitlines() if re.search(r"deploy", line, re.I)]
+    assert bullets, "the Policy doesn't cover `factory deploy`"
+    assert any(re.search(r"money|spend|bill", line, re.I) for line in bullets), \
+        "the Policy doesn't say `factory deploy` spends money"
+    assert any(re.search(r"agent", line, re.I) and "never" in line
+               and re.search(r"\byou\b|yourself|a person", line, re.I)
+               for line in bullets), \
+        "the Policy doesn't say `factory deploy` is run by you, never by an agent"
+
+    # ---------------------------------------------------------------------- README.md
+    devbox = _section((repo / "README.md").read_text(), "## Run it on a devbox")
+    assert "factory deploy" in devbox.split("\n\n")[0], \
+        "the devbox section doesn't start with `factory deploy`"
+    by_hand = devbox.find("bwrap")                    # the by-hand setup's first requirement
+    assert by_hand == -1 or "Hetzner" in devbox[:by_hand], \
+        "the devbox section doesn't say the `factory deploy` path is Hetzner"
+    assert by_hand == -1 or devbox.find("factory deploy") < by_hand, \
+        "the devbox section puts the by-hand setup before `factory deploy`"
+
+    # ------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    rows = [line for line in nxt.splitlines()
+            if line.startswith("|") and re.search(r"deploy", line, re.I)
+            and re.search(r"box", line, re.I)]
+    assert rows, "NEXT.md's table has no item 24 row (building a box for the worker is by hand)"
+    assert rows[0].startswith("| ✓ |"), "NEXT.md's item 24 isn't marked done"
+    assert "architecture.md#deploying-a-devbox" in rows[0], \
+        "the done item doesn't link docs/architecture.md#deploying-a-devbox"
+    item = _section(nxt, "## 24. Deploy a devbox")
+    assert re.search(r"done|landed|shipped", item, re.I), \
+        "NEXT.md's item 24 section doesn't say deploy is done"
+    assert "architecture.md#deploying-a-devbox" in item, \
+        "NEXT.md's item 24 section doesn't link docs/architecture.md#deploying-a-devbox"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    assert any("factory deploy" in r and "--destroy" not in r for r in requests), \
+        "no request row for deploying a devbox with `factory deploy`"
+    assert any("--destroy" in r for r in requests), \
+        "no request row for destroying the devbox (`factory deploy --destroy --yes`)"
+    assert any(re.search(r"token", r, re.I) and re.search(r"deploy|fine-grained", r, re.I)
+               and any(p in r for p in ("Contents", "Pull requests", "Workflows", "Commit statuses"))
+               for r in requests), \
+        "no request row for the deploy token's repository permissions"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-deploy-t04.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-deploy-t04.md)"
+
+
+# Land's shared handoffs (land-handoffs-t08): what one land pass leaves for a person lives
+# on GitHub, where every land, board and page reads it — the `refs/factory/land` refs, the
+# land comment and the `factory: needs you` label, each needs-you case with its fixed next
+# step, and the hold and fix caps several lands share. The docs describe them where a
+# user looks: the architecture's landing sections (the readiness table, `Shared land
+# state`, `Watching and promotion`) and its web page, the reference's land/status/show rows
+# and its troubleshooting, the spec's board reads, the README's land walk-through, both
+# factory-ops skill copies, and NEXT.md's item 32.
+
+
+# What each needs-you case's `do:` line tells you to do (factory/handoff.py), as the docs
+# paraphrase it: the readiness table names each case's code and its next step.
+LAND_NEXT_STEPS = {
+    "risk_high": r"merge|close",
+    "protected_path": r"merge|close",
+    "pushed": r"merge|close|--force|rebuild",
+    "other_base": r"base|retarget",
+    "hold_cap": r"factory show|merge|close|--force",
+    "fix_cap": r"factory run|--force|by hand",
+    "review": r"factory run|address|answer",
+    "no_verdict": r"factory show|merge|--force",
+    "refused": r"protection|merge",
+    "no_checks": r"CI|check",
+    "failed": r"factory show|factory run",
+    "gone": r"--refresh|factory run|status",
+}
+
+
+def test_docs_describe_land_handoffs():
+    """The docs describe land's shared handoffs. The architecture's `Landing on the trunk`
+    gives Readiness a table with one row per needs-you case, naming its code and its next
+    step, and says a PR stacked above one shows as blocked; a new `Shared land state`
+    subsection covers the refs, their JSON, the leased writes, the land comment, the
+    `factory: needs you` label and the hold/fix caps several lands share; `Watching and
+    promotion` covers the needs-you block, the no-longer line, the 30-minute reminder and
+    the one-shot summary; and `The web page` covers Needs you, Landing and the banner. The
+    reference's land, status and show rows and its troubleshooting name the shared records,
+    the land lines and `## land`, a stopped land, a labelled PR and a host that refuses the
+    refs; the spec's board reads say the refresh caches them and status and the web page
+    read only the cache; the README says where to look when land needs you and that several
+    machines can land one repository; the factory-ops skill, shipped and installed here,
+    answers what land needs from you; NEXT.md's item 32 is done."""
+    repo = PACKAGE.parent
+
+    # --------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    landing = _section(arch, "## Landing on the trunk")
+
+    # Readiness: a table with one row per needs-you case, naming its code and its next
+    # step, and a PR stacked above one of them shows as blocked by it.
+    readiness = _section(landing, "### Readiness and human-only PRs")
+    needs_you = [code for code, state in handoff.CASES.items() if state == "you"]
+    assert set(LAND_NEXT_STEPS) == set(needs_you), \
+        "LAND_NEXT_STEPS no longer matches the needs-you cases in factory/handoff.py"
+    rows = _table(readiness)
+    for code in needs_you:
+        row = next((r for r in rows
+                    if re.search(rf"`{code}`|\b{code}\b", r.split("|")[1])), None)
+        assert row, f"the readiness table has no row for the `{code}` case"
+        assert re.search(LAND_NEXT_STEPS[code], row, re.I), \
+            f"the `{code}` row doesn't name its next step"
+    assert re.search(r"stack", readiness, re.I) and "blocked" in readiness, \
+        "the readiness section doesn't say PRs stacked above one that needs you show as blocked"
+
+    # Shared land state: the refs, their JSON, the leased writes, the land comment and the
+    # `factory: needs you` label, and how several lands share the hold and fix caps.
+    assert "\n### Shared land state\n" in landing, \
+        "`Landing on the trunk` has no `### Shared land state` subsection"
+    shared = _section(landing, "### Shared land state")
+    assert "refs/factory/land" in shared, \
+        "the Shared land state section doesn't name the refs/factory/land refs"
+    assert "record.json" in shared, \
+        "the Shared land state section doesn't say a record ref holds one record.json file"
+    assert re.search(r"lease", shared, re.I), \
+        "the Shared land state section doesn't say the record writes are leased"
+    assert re.search(r"comment", shared, re.I), \
+        "the Shared land state section doesn't cover the land comment on the PR"
+    assert "factory: needs you" in shared, \
+        "the Shared land state section doesn't name the `factory: needs you` label"
+    assert re.search(r"cap", shared, re.I) and re.search(r"max_holds|holds", shared) \
+           and re.search(r"max_fixes|fixes", shared), \
+        "the Shared land state section doesn't say several lands share the hold and fix caps"
+
+    # Every needs-you and board case code from the catalogue, and the refs, are named.
+    for code in needs_you + list(handoff.BOARD_CASES):
+        assert re.search(rf"`{code}`|\b{code}\b", arch), \
+            f"docs/architecture.md doesn't name the `{code}` case"
+    assert "refs/factory/land" in arch, \
+        "docs/architecture.md doesn't name the refs/factory/land refs"
+
+    # Watching and promotion: the needs-you block, the no-longer line, the 30-minute
+    # reminder, and the one-shot summary.
+    watching = _section(landing, "### Watching and promotion")
+    assert re.search(r"needs[- ]you", watching, re.I) and re.search(r"block", watching, re.I), \
+        "the Watching and promotion section doesn't cover the needs-you block a land prints"
+    assert "no longer needs you" in watching, \
+        "the Watching and promotion section doesn't cover the `TASK: no longer needs you` line"
+    assert re.search(r"30[ -]?minut", watching) and re.search(r"remind", watching, re.I), \
+        "the Watching and promotion section doesn't cover the reminder at most every 30 minutes"
+    assert re.search(r"summar", watching, re.I), \
+        "the Watching and promotion section doesn't cover the one-shot pass's summary"
+
+    # The web page: Needs you, Landing, and the banner with `land:` configured.
+    web = _section(arch, "## The web page")
+    assert re.search(r"Needs you", web), "the web page section doesn't cover its Needs you rows"
+    assert re.search(r"\bLanding\b", web), "the web page section doesn't cover its Landing rows"
+    assert re.search(r"banner", web, re.I) and "land:" in web, \
+        "the web page section doesn't cover the banner with `land:` configured"
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    commands = _table(_section(ref, "## Commands"))
+    land_row = next((r for r in commands if r.startswith("| `factory land")), None)
+    status_row = next((r for r in commands if r.startswith("| `factory status")), None)
+    show_row = next((r for r in commands if r.startswith("| `factory show")), None)
+    assert land_row and status_row and show_row, \
+        "the commands table lost its `factory land`, `factory status` or `factory show` row"
+    assert "refs/factory/land" in land_row \
+           or (re.search(r"shared", land_row, re.I) and re.search(r"record", land_row, re.I)), \
+        "the `factory land` row doesn't mention land's shared records"
+    assert re.search(r"\bland", status_row), \
+        "the `factory status` row doesn't mention the land lines"
+    assert "## land" in show_row, \
+        "the `factory show` row doesn't mention its `## land` section"
+
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any(re.search(r"land on .*stopped", row) for row in trouble), \
+        "no troubleshooting row for `land on HOST: stopped`"
+    assert any("factory: needs you" in row for row in trouble), \
+        "no troubleshooting row for a PR labelled `factory: needs you`"
+    assert any("refs/factory" in row for row in trouble), \
+        "no troubleshooting row for a git host that refuses refs/factory refs"
+
+    # ------------------------------------------------------------- docs/spec/07-spec.txt
+    spec = (repo / "docs/spec/07-spec.txt").read_text()
+    board = re.search(r"^4\. Board reads and refresh\b[\s\S]*?(?=^\d+\. [A-Z])", spec, re.M)
+    assert board, "docs/spec/07-spec.txt has no `4. Board reads and refresh` chapter"
+    board = board.group(0)
+    assert re.search(r"land", board, re.I) and re.search(r"cach", board, re.I), \
+        "the board-reads chapter doesn't say the refresh caches land's shared records"
+    assert re.search(r"status", board, re.I) and re.search(r"web", board, re.I) \
+           and re.search(r"(read|only)[^\n]{0,120}cach", board, re.I), \
+        "the board-reads chapter doesn't say status and the web page read only the cache"
+
+    # ------------------------------------------------------------------------- README.md
+    readme = _section((repo / "README.md").read_text(), "## Land on a dev branch")
+    assert re.search(r"needs[- ]you", readme, re.I), \
+        "the README's land section doesn't say where to look when land needs you"
+    assert re.search(r"factory status|web page|factory web|label", readme, re.I), \
+        "the README's land section doesn't say where to look (factory status, the web page)"
+    assert re.search(r"(several|more than one|multiple)[^\n]{0,80}"
+                     r"(machine|box|board|computer)s?\b", readme, re.I), \
+        "the README's land section doesn't say several machines can run factory land"
+    assert re.search(r"one (repository|repo)|same repositor", readme, re.I), \
+        "the README's land section doesn't say those lands share one repository"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    assert "needs you" in skill.lower() or "needs-you" in skill.lower(), \
+        "the factory-ops skill doesn't mention `needs you`"
+    requests = _table(_section(skill, "## Requests and answers"))
+    row = next((r for r in requests
+                if re.search(r"land", r.split("|")[1], re.I)
+                and re.search(r"need", r.split("|")[1], re.I)), None)
+    assert row, "no request row for what land needs from the operator"
+    assert "factory status" in row, \
+        "the what-land-needs answer doesn't point at `factory status`'s needs-you section"
+    assert re.search(r"web|page", row, re.I), \
+        "the what-land-needs answer doesn't point at the web page's Needs you"
+    assert "factory: needs you" in row, \
+        "the what-land-needs answer doesn't name the `factory: needs you` label"
+
+    # -------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    item_rows = [line for line in nxt.splitlines()
+                 if line.startswith("|") and re.match(r"\| (?:✓ \| )?32[. |]", line)]
+    assert item_rows, "NEXT.md's table has no item 32 row (land doesn't say what it needs from you)"
+    assert item_rows[0].startswith("| ✓ |"), "item 32 isn't marked done in NEXT.md's table"
+    assert re.search(r"architecture\.md#(landing-on-the-trunk|shared-land-state)", item_rows[0]), \
+        "the done item doesn't link docs/architecture.md's landing sections"
+    item = _section(nxt, "## 32. Land doesn't say what it needs from you")
+    assert "**Done.**" in item, "NEXT.md's item 32 section doesn't say it is done"
+    assert re.search(r"architecture\.md#(landing-on-the-trunk|shared-land-state)", item), \
+        "NEXT.md's item 32 section doesn't link docs/architecture.md's landing sections"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-land-handoffs-t08.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-land-handoffs-t08.md)"
