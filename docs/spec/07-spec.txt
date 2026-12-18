@@ -112,6 +112,15 @@ selected row as JSON and no worker, plan, task, done or hidden text lines.
 4. mark conflicts, failing CI and requested changes; and
 5. update the stored candidate/base/stack metadata needed by later runs.
 
+On a board with `land:` configured, that refresh also fetches land's shared
+records under `refs/factory/land` and caches every task and instance record,
+with the fetch time, after the reconciliation above. A failed fetch warns and
+leaves the previous cache unchanged. Plain `factory status`, `factory show`
+and the web page read only the cache for land state: status's land lines,
+needs-you section, task-line suffixes and JSON land objects, show's `## land`
+section, and the web page's banner, Needs you and Landing rows never trigger a
+git fetch or GitHub call of their own.
+
 `--json` changes presentation, not refresh semantics. An optional plan limits
 the displayed board rows; refresh reconciles the board before that display filter. The dead-process distinction is covered by
 `tests/test_observe.py::test_dead_run_is_flagged_and_refresh_fails_it`; merge

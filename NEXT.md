@@ -36,7 +36,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
 | ✓ | 30 | Find active work and search plans in [compact-status](docs/plans/compact-status.md). Done: [the web page](docs/architecture.md#the-web-page) starts every plan closed with progress and actions visible and links to searchable Plans; [factory status](docs/reference.md#commands) is compact by default, with `-v` or a named plan for the full listing. | small | 10, 17, 18 (shipped) |
 | 31 | Nothing checks a release end to end with real models before it is tagged: CI's end-to-end test is scripted, and the live smoke builds one function by hand and never lands or promotes. Planned: [tag-gate](docs/plans/tag-gate.md) | medium | 23 (shipped) |
-| 32 | Land doesn't say what it needs from you: a PR it leaves to a person gets one terse line in its terminal, `factory status`, the web page and other machines' lands never see it, and each machine counts holds and fixes on its own. Planned: [land-handoffs](docs/plans/land-handoffs.md) | medium | 18, 23, 27 (shipped), 30 |
+| ✓ | 32 | Land doesn't say what it needs from you. Done: [Shared land state](docs/architecture.md#shared-land-state) records each handoff and its next step for the terminal, web page and every machine running land ([plan](docs/plans/land-handoffs.md)) | — | — |
 
 ## 1. Act on human PR review comments
 
@@ -400,7 +400,7 @@ The [compact-status plan](docs/plans/compact-status.md) builds on the shipped we
 
 **Gap.** When `factory land` can't move a PR without a person, it prints one line such as `evals-t05: human: changes .github/workflows/ci.yml`, once, with no link, no next step and nothing about the PRs stacked behind it. Several other cases read as plain waiting or leave no trace: a reviewer's change request, a lander with no verdict, a refused merge, missing CI, and land crashing. Nothing is shared. `factory status` shows such a PR as `pr_open`, the web page asks you to merge every open PR, and another machine's land knows nothing of it. Each board also counts holds and fixes on its own, so two lands can each spend the full fix cap on one PR.
 
-**Plan.** [docs/plans/land-handoffs.md](docs/plans/land-handoffs.md) (planned 2026-12-14, tasks `land-handoffs-t01`…`t09`; t01 is ready now):
+**Done.** [Shared land state](docs/architecture.md#shared-land-state) documents the records and handoffs delivered by [docs/plans/land-handoffs.md](docs/plans/land-handoffs.md) (planned 2026-12-14, tasks `land-handoffs-t01`…`t09`):
 - Every case where land stops for a person gets a fixed reason and next step.
 - Land shares each open PR's record on GitHub, with its hold and fix counts, under `refs/factory/land/tasks/`, along with each land instance's state under `refs/factory/land/boards/`. Leased pushes keep concurrent lands from losing an update, so the caps hold across machines.
 - A PR that needs you gets one land comment, edited in place, and the `factory: needs you` label. Land prints a "needs you" block (PR, why, what to do, what it blocks) and a reminder at most every 30 minutes.

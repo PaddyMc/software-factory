@@ -450,9 +450,54 @@ An open `pr_open` PR is **ready** only when all of these hold:
 - its contract is not `risk: high` and it changes no `.factory/` or `.github/` file and none of the configured `guidance` files; and
 - its lander holds have not exceeded `land.max_holds`.
 
-A dry run, or a watch event when the reason changes, explains why a PR is not ready. **Waits** means the factory can make progress later: the PR is stacked, GitHub has not computed mergeability, it conflicts with the trunk, its CI is running or failed, its head has no required checks, it is behind the trunk, or its board status is not `pr_open`. Land starts fixes for conflicts, failed CI and its own HOLDs as described below. **Human** means a person must decide: the PR targets another branch, someone else pushed its head, or either automatic-rework cap has been reached. A human review request also stays with a person — its board status is reported under **Waits**, and land starts no fix for it.
+Each land judgement has a stable `code`, a fixed reason and, when a person must act, a fixed next step. The following records have state `you`; `risk_high` and `protected_path` are the human-only PRs that land never merges.
+
+| Code | Why land needs you | Next step |
+|---|---|---|
+| `risk_high` | The contract is `risk: high`. | Review the PR and merge it on GitHub, or close it. |
+| `protected_path` | It changes `.factory/`, `.github/` or a guidance file. | Review the protected change and merge the PR yourself, or close it. |
+| `pushed` | Someone pushed a head land did not review. | Merge or close the PR yourself, or rebuild it with `factory run TASK --force` (which replaces the pushed commits). |
+| `other_base` | The PR targets a branch other than the configured trunk. | Retarget the PR's base to the trunk on GitHub, or merge it yourself. |
+| `hold_cap` | The lander has held the task `land.max_holds` times. | Read the last hold with `factory show TASK --role land --step review`, then merge or close the PR, or use `factory run TASK --force`. |
+| `fix_cap` | Land has started `land.max_fixes` fixes and the task is still blocked. | Fix `factory/TASK` by hand and run `factory run TASK`, or rebuild with `factory run TASK --force`. |
+| `review` | A reviewer with write access requested changes. | Run `factory run TASK` to address the review, or answer it on the PR. |
+| `no_verdict` | The lander gave no verdict twice at the same head. | Read `factory show TASK --role land --step review`, then merge the PR yourself or use `factory run TASK --force` for a new head. |
+| `refused` | GitHub refused to merge the same head twice. | Check the PR and the trunk's branch protection, then merge it yourself once GitHub allows it. Land keeps retrying in the meantime. |
+| `no_checks` | No PR checks appeared for ten minutes while `land.require_checks` is on. | Make CI run on pull requests into the trunk, or re-run CI on the PR. |
+| `failed` | The task's last factory run failed. | Read `factory show TASK`, then run `factory run TASK`. |
+| `gone` | The process for an active PR task is gone. | Run `factory status --refresh`, then `factory run TASK`. |
+
+The other task states do not ask for immediate help: `ready` means the next pass can review and merge while the trunk is green, `waits` carries the ordinary readiness reason, and `fixing` names the blocker and fix attempt. A PR stacked on a task that needs you has code `blocked`; every PR stacked above it shows as **blocked by TASK_ID**, and the handoff names the PRs it blocks. Neither the hold cap nor the fix cap starts another build: rework is an ordinary pipeline run, so its records, costs and session log appear like any other task's.
+
+A dry run, or a watch event when the reason changes, explains why a PR is not ready. **Waits** means the factory can make progress later: the PR is stacked, GitHub has not computed mergeability, it conflicts with the trunk, its CI is running or failed, its head has no required checks, it is behind the trunk, or its board status is not `pr_open`. Land starts fixes for conflicts, failed CI and its own HOLDs as described below. A human review request stays with a person, and land starts no fix for it.
 
 `risk: high` contracts and PRs changing `.factory/`, `.github/` or a `guidance` file are **human-only**. The lander still reviews the head and posts its report, but the factory never merges the PR. A human merges or closes it. Other factory PRs are ready for the lander only after the readiness checks above.
+
+### Shared land state
+
+Land's handoffs live on the git host, not in one machine's board. Every ref under `refs/factory/land` points to a commit with no parent containing exactly one `record.json` file; writing these refs never touches a branch, the index or the working tree.
+
+| Ref | JSON record |
+|---|---|
+| `refs/factory/land/tasks/<task id>` | The latest judgement for one open factory PR: `task_id`, `head`, `state`, `code`, `reason`, `next_step`, `link`, `blocks`, `blocked_by`, `since`, `board`, `checked_at`, and a `counts` object holding `holds`, `fixes`, `no_verdict` and `refused`. Land deletes the ref when the PR closes. |
+| `refs/factory/land/boards/<board id>` | One land instance's `board`, `host`, `pid`, watch and poll settings, start/check/stop times and stop reason; its trunk head, state, failed-check links and the commit that turned it red; and the open `promotion_url` with its `promotion_tasks` count. |
+
+Every `factory land` pass fetches the whole namespace before judging. Task writes use a **leased push**: a writer re-fetches and reapplies its update if another land won the lease, and fetches the winning record back afterwards. An instance replaces only its own board ref. This lets several lands on several machines share one repository without overwriting each other's conclusions. The carried high-water counts make `land.max_holds` and `land.max_fixes` shared caps, rather than a separate allowance on each board; the no-verdict and refused-merge counts are shared too.
+
+A task whose state becomes `you` gets one PR comment headed `## factory land: needs you`, with the reason, next step and blocked PRs. Its hidden first line contains the complete JSON record. A later judgement for the same task updates that comment instead of posting another, and the PR carries the **`factory: needs you`** label while its state is `you`. When the state recovers, the comment changes to `no longer needs you` and the label is removed.
+
+Board-level needs-you cases come from the instance records as well as PR records:
+
+| Code | What it means | Next step |
+|---|---|---|
+| `trunk_red` | The trunk is red; the reason links its failed checks and names the commit that turned it red. | Fix the trunk or re-run flaky failed checks. Land merges nothing until it is green. |
+| `trunk_no_checks` | The trunk head has had no checks for ten minutes. | Make CI run on pushes to the trunk. |
+| `land_stopped` | A land instance recorded a stop time and reason. | Start it again with `factory land --watch` on the named host. |
+| `land_not_running` | Factory PRs are open but no land instance is live. | Start `factory land --watch`. |
+
+`factory status --refresh` and the worker's refresh also fetch every shared record and cache the snapshot on the local board after their other reconciliation. A failed fetch warns and leaves the previous cache intact. Plain `factory status`, `factory show` and the web page read only that cache; they do not fetch refs or call GitHub for land state. A land pass updates its own board's cache after publishing too.
+
+The record's `checked_at` says when land judged it, while `since` says how long the same task/head/case has applied. The cache has its own fetch time: status's **`land on HOST`** lines report the last pass, trunk state and `fetched … ago`, and show instances from the last 24 hours. Its needs-you section lists board cases and current PR records, and open-PR task lines end with their record's state. `factory show TASK` puts the current record's reason, next step, counts, writer and timestamps in a **`## land`** section; `factory status --json` adds the same record as a `land` object. Records for an old candidate head or a closed task are not presented as current.
 
 ### A green trunk
 
@@ -503,7 +548,15 @@ Fix children start detached in their own sessions. The one-shot command starts t
 
 `factory land` makes one pass by default. `factory land --watch` repeats passes every `--poll` seconds (default **120**), logging new waits and landings until Ctrl-C or SIGTERM. `--dry-run` reports what a pass would do from the board as it stands, without refreshing it, running agents or merging. A board-local pid lock permits only **one `factory land` process per board**, one-shot or watching; a dry run takes no lock.
 
-Every `factory land` pass that merges a task runs `factory promote`, including a pass restricted by `--plan`. You can also run `factory promote` by hand. The plan filter selects which tasks to land. The promotion PR covers every commit on the trunk that the release branch lacks, listing landed tasks by plan followed by other commits.
+After each pass, the watcher announces changes from the shared snapshot, including records written by another machine:
+
+- a new or changed `you` record prints a **needs-you block**: `NEEDS YOU TASK PR`, followed by `why:`, `do:` and, when applicable, `blocks:`;
+- recovery prints `TASK: no longer needs you (STATE)`, or `TASK: no longer needs you (merged)` when the record disappeared because the PR merged;
+- while anything still needs you, a `still needs you: …: factory status lists them` reminder includes how long each case has waited and is rate-limited to once every **30 minutes**.
+
+A one-shot pass instead ends with a **summary** of every selected task that needs you, with the same reason and next-step block, or prints `nothing needs you`. The shared records make these messages agree across watch passes and land instances without repeating an unchanged alert.
+
+Every `factory land` pass that merges a task runs `factory promote`, including a pass restricted by `--plan`. You can also run `factory promote` by hand. The plan filter selects which tasks to land. The promotion PR covers every commit on the trunk that the release branch lacks, listing landed tasks by plan followed by other commits. Each instance's shared JSON records the open promotion PR and how many landed tasks its body lists, so the board and web banner can link it.
 
 If the release branch has a non-merge commit missing from the trunk, promotion prints a warning. When there are trunk commits to promote, the factory opens or updates the ordinary trunk-to-release PR and puts the warning at the top of its body. With nothing to promote, the command reports that the release branch has everything on the trunk. After the checks and live smoke pass at the PR head, a human merges the promotion with a merge commit.
 
@@ -525,6 +578,8 @@ Before a promotion is merged, the maintainer also runs the **live smoke** by han
 - `/activity` — commands from the page with their output, and every task's log merged;
 - `/run?plan=…` and `/run?task=…` — what will run, the required cost cap and other limits, the exact command and the cost warning;
 - `/confirm` — the consequences of Stop or Remove worktree before the command is run.
+
+With **`land:` configured**, the board adds a land banner and a **Landing** section and puts land's handoffs in **Needs you**. Needs you combines board cases such as a red trunk or stopped land with PR records, showing each reason, next step, age and blocked PRs. Landing lists the other open factory PRs with their current land reason, a blocked-by link for a stacked PR, or `factory land hasn't judged this head yet`. The banner has one `land on HOST` line per instance with its running or stopped state, the trunk state and head, a link to the open promotion PR and its landed-task count, and `Records fetched … ago`. Before the first shared snapshot it says that no land has shared its state. All of these rows and the banner read only the board's cached shared records; refreshing the page does not fetch from the git host.
 
 **Plan pages read only discovered plan docs and render their text safely.** The `plans` globs find plan docs in the checkout, the same files `factory sync` loads. `/plans/NAME` looks NAME up among those docs' file stems, never treating a path in the URL as a file to read. `factory/web/markdown.py` renders a built-in Markdown subset; raw HTML is escaped and shown as text. Contract blocks become task rows with board statuses, while task ids and links to other discovered plans become links. A plan page doesn't refresh itself: it is read rather than watched, and reloading updates its statuses. When the checkout's plan and the board disagree, a notice explains the difference and Load plans runs `factory sync` to bring the board up to date with the changed plan.
 
