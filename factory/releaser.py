@@ -122,12 +122,14 @@ def _pr_url(selection: promote.Selection) -> str | None:
 
 
 def review(root: Path, home: Path | DB | None = None, db: DB | Config | None = None,
-           model: str | None = None, cfg: Config | None = None) -> Review:
+           model: str | None = None, cfg: Config | None = None,
+           selection: promote.Selection | None = None) -> Review:
     """Review the current promotion and record its outcome on its exact trunk head.
 
     The usual call is ``review(root, home, db)``. ``review(root, db=db, cfg=cfg)`` is also accepted
     for the factory's older callers; in either form the board and configuration are explicit and
-    the worktree always lives below the factory home.
+    the worktree always lives below the factory home. A caller that already selected the promotion
+    can pass that selection so the brief and PR describe the same head.
     """
     root = Path(root)
     # The pre-release API used review(root, db, cfg). Keep it harmlessly compatible while the
@@ -140,10 +142,11 @@ def review(root: Path, home: Path | DB | None = None, db: DB | Config | None = N
     cfg = cfg or Config.load(root)
     home_path = Path(home) if home is not None else db.path.parent
 
-    # An empty board has no task PRs to resolve. Avoid a needless GitHub call in that case; a real
-    # selection with merged board tasks still uses exactly promote's PR listing and matching rules.
-    has_task_prs = any(row["status"] == "merged" and row["pr_url"] for row in db.tasks())
-    selection = promote.select(root, cfg, db, prs=None if has_task_prs else [])
+    if selection is None:
+        # An empty board has no task PRs to resolve. Avoid a needless GitHub call in that case; a real
+        # selection with merged board tasks still uses exactly promote's PR listing and matching rules.
+        has_task_prs = any(row["status"] == "merged" and row["pr_url"] for row in db.tasks())
+        selection = promote.select(root, cfg, db, prs=None if has_task_prs else [])
     if selection.nothing:
         return Review(None, "", "")
 
