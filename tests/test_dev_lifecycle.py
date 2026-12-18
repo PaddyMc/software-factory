@@ -355,7 +355,7 @@ def test_a_plan_reaches_the_release_branch_through_dev(
         git(human, "push", "-q", "origin", f"HEAD:refs/heads/{RELEASE}")
 
     # factory promote: nothing left to promote, and no warning about commits main has
-    assert main(["promote"]) == 0
+    assert main(["promote", "--no-review"]) == 0
     out = capsys.readouterr()
     assert "nothing to promote" in out.out + out.err
     assert not re.search(r"WARNING|lacks", out.out + out.err), out
