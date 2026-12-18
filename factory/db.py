@@ -55,6 +55,27 @@ CREATE TABLE IF NOT EXISTS runs (
     tokens_out INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id, id);
+CREATE TABLE IF NOT EXISTS release_reviews (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    trunk         TEXT NOT NULL,
+    release       TEXT NOT NULL,
+    head          TEXT NOT NULL,
+    base          TEXT NOT NULL,
+    pr_url        TEXT,
+    model         TEXT,
+    prompt_version TEXT,
+    outcome       TEXT,
+    notes         TEXT NOT NULL DEFAULT '',
+    report        TEXT NOT NULL DEFAULT '',
+    steps         INTEGER NOT NULL DEFAULT 0,
+    tokens_in     INTEGER NOT NULL DEFAULT 0,
+    tokens_out    INTEGER NOT NULL DEFAULT 0,
+    cost_usd      REAL,
+    started_at    TEXT NOT NULL,
+    ended_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS release_reviews_head ON release_reviews(head, id);
+CREATE INDEX IF NOT EXISTS release_reviews_promotion ON release_reviews(trunk, release, id);
 CREATE TABLE IF NOT EXISTS messages (
     id           INTEGER PRIMARY KEY,
     task_id      TEXT NOT NULL,
@@ -174,6 +195,45 @@ class DB:
     def ready(self, task_id: str) -> bool:
         """Every dependency is merged or has an open PR to build on."""
         return not self.deps(self.contract(task_id))[1]
+
+    # ------------------------------------------------------------ release reviews
+
+    def record_release_review(self, trunk: str, release: str, head: str, base: str, outcome: str,
+                              notes: str = "", report: str = "", model: str | None = None,
+                              prompt_version: str | None = None, pr_url: str | None = None,
+                              steps: int = 0, tokens_in: int = 0, tokens_out: int = 0,
+                              cost_usd: float | None = None, started_at: str | None = None,
+                              ended_at: str | None = None) -> int:
+        """Store one completed (or interrupted) review of a promotion head."""
+        cur = self.conn.execute(
+            "INSERT INTO release_reviews "
+            "(trunk, release, head, base, pr_url, model, prompt_version, outcome, notes, report, "
+            "steps, tokens_in, tokens_out, cost_usd, started_at, ended_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (trunk, release, head, base, pr_url, model, prompt_version, outcome, notes, report,
+             steps, tokens_in, tokens_out, cost_usd, started_at or now(), ended_at or now()))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def last_release_review(self, trunk: str, release: str) -> sqlite3.Row | None:
+        """The newest review for this trunk/release pair, regardless of outcome."""
+        return self.conn.execute(
+            "SELECT * FROM release_reviews WHERE trunk=? AND release=? ORDER BY id DESC LIMIT 1",
+            (trunk, release)).fetchone()
+
+    def latest_release_review(self, trunk: str, release: str) -> sqlite3.Row | None:
+        return self.last_release_review(trunk, release)
+
+    def release_review(self, trunk: str, release: str) -> sqlite3.Row | None:
+        return self.last_release_review(trunk, release)
+
+    def release_review_at(self, head: str) -> sqlite3.Row | None:
+        """The newest review recorded for one exact trunk head."""
+        return self.conn.execute(
+            "SELECT * FROM release_reviews WHERE head=? ORDER BY id DESC LIMIT 1", (head,)).fetchone()
+
+    def release_review_of_head(self, head: str) -> sqlite3.Row | None:
+        return self.release_review_at(head)
 
     # ------------------------------------------------------------ messages
 

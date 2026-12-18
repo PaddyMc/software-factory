@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import subprocess
@@ -25,6 +25,31 @@ class Promotion:
     url: str | None = None
     warning: str | None = None
     nothing: bool = False
+
+
+@dataclass(frozen=True)
+class Selection:
+    """The promotion selection shared by the PR writer and the release reviewer."""
+
+    trunk: str
+    release: str
+    head: str
+    base: str
+    commits: list[tuple[str, str]]
+    tasks: list[tuple[dict, dict]]
+    merge_shas: set[str]
+    prs: list[dict]
+    warning: str | None
+    nothing: bool = False
+    brief_tasks: list[dict] = field(default_factory=list)
+
+    @property
+    def other_commits(self) -> list[str]:
+        return [subject for sha, subject in self.commits if sha not in self.merge_shas]
+
+    @property
+    def other(self) -> list[str]:
+        return self.other_commits
 
 
 class PromoteError(RuntimeError):
@@ -94,29 +119,51 @@ def _body(db: DB, tasks: list[tuple[dict, dict]], commits: list[tuple[str, str]]
     return "\n\n".join(sections)
 
 
-def run(root: Path, cfg: Config, db: DB, dry_run: bool = False) -> Promotion:
-    """Open or update the single trunk-to-release PR, without merging either branch."""
+def _brief_task(db: DB, row: dict, pr: dict) -> dict:
+    """The contract and arrival details the release brief needs for one selected task."""
+    task = db.contract(row["id"])
+    landed = db.conn.execute(
+        "SELECT 1 FROM runs WHERE task_id=? AND role='land' AND outcome='merged' LIMIT 1",
+        (row["id"],)).fetchone() is not None
+    merge = db.conn.execute(
+        "SELECT outcome FROM runs WHERE task_id=? AND role='merge' ORDER BY id DESC LIMIT 1",
+        (row["id"],)).fetchone()
+    return dict(id=row["id"], plan=Path(row["plan"]).stem, goal=task.goal, risk=task.risk,
+                non_goals=list(task.non_goals), pr_url=row["pr_url"], landed=landed,
+                edited=merge is not None and merge["outcome"] == "edited")
+
+
+def select(root: Path, cfg: Config, db: DB, prs: list[dict] | None = None) -> Selection:
+    """Select a promotion without opening or updating its PR.
+
+    This is the selection ``run`` has always made: fetch both refs, take the trunk commits outside
+    the release branch, and match merged board tasks to the merge commits in that set. The release
+    reviewer uses the same result so its brief cannot describe a different promotion.
+    """
     if cfg.land is None or cfg.trunk is None:
         raise PromoteError("land: is not configured in .factory/config.yaml")
     trunk, release = cfg.trunk, cfg.land.release
     git(root, "fetch", "origin", trunk, release)
     commits = _commits(root, trunk, release)
+    head = git(root, "rev-parse", f"origin/{trunk}")
+    base = git(root, "merge-base", f"origin/{trunk}", f"origin/{release}")
     count = int(git(root, "rev-list", "--count", "--no-merges",
                     f"origin/{trunk}..origin/{release}") or "0")
     warning = (f"{release} has {count} commits {trunk} lacks: merge {release} into {trunk} "
                "so the promotion stays a clean merge") if count else None
     if not commits:
-        return Promotion(warning=warning, nothing=True)
+        return Selection(trunk, release, head, base, [], [], set(), [], warning, nothing=True)
 
     # One list supplies both the board's merge commits and any existing promotion PR.
-    try:
-        prs = json.loads(_gh(
-            root, "pr", "list", "--state", "all", "--limit", "1000", "--json",
-            "headRefName,url,state,baseRefName,mergedAt,mergeCommit"))
-    except json.JSONDecodeError as e:
-        raise PromoteError(f"gh pr list returned invalid JSON: {e}") from e
-    if not isinstance(prs, list):
-        raise PromoteError("gh pr list did not return a list")
+    if prs is None:
+        try:
+            prs = json.loads(_gh(
+                root, "pr", "list", "--state", "all", "--limit", "1000", "--json",
+                "headRefName,url,state,baseRefName,mergedAt,mergeCommit"))
+        except json.JSONDecodeError as e:
+            raise PromoteError(f"gh pr list returned invalid JSON: {e}") from e
+        if not isinstance(prs, list):
+            raise PromoteError("gh pr list did not return a list")
     by_url = {pr["url"]: pr for pr in prs}
     pending_shas = {sha for sha, _ in commits}
     tasks: list[tuple[dict, dict]] = []
@@ -134,20 +181,32 @@ def run(root: Path, cfg: Config, db: DB, dry_run: bool = False) -> Promotion:
         if sha in pending_shas:
             tasks.append((row, pr))
     tasks.sort(key=lambda item: (item[1].get("mergedAt") or "", item[0]["id"]))
+    brief_tasks = [_brief_task(db, row, pr) for row, pr in tasks]
+    return Selection(trunk, release, head, base, commits, tasks, merge_shas, prs, warning,
+                     brief_tasks=brief_tasks)
 
-    title = f"Promote {trunk} to {release}: {len(tasks)} tasks"
-    body = _body(db, tasks, commits, merge_shas, trunk, release, warning)
+
+def run(root: Path, cfg: Config, db: DB, dry_run: bool = False) -> Promotion:
+    """Open or update the single trunk-to-release PR, without merging either branch."""
+    selection = select(root, cfg, db)
+    if selection.nothing:
+        return Promotion(warning=selection.warning, nothing=True)
+
+    title = f"Promote {selection.trunk} to {selection.release}: {len(selection.tasks)} tasks"
+    body = _body(db, selection.tasks, selection.commits, selection.merge_shas,
+                 selection.trunk, selection.release, selection.warning)
     if dry_run:
-        return Promotion(title=title, body=body, warning=warning)
+        return Promotion(title=title, body=body, warning=selection.warning)
 
-    existing = next((pr for pr in prs if pr.get("state") == "OPEN"
-                     and pr.get("headRefName") == trunk and pr.get("baseRefName") == release), None)
+    existing = next((pr for pr in selection.prs if pr.get("state") == "OPEN"
+                     and pr.get("headRefName") == selection.trunk
+                     and pr.get("baseRefName") == selection.release), None)
     if existing is None:
-        url = _gh(root, "pr", "create", "--base", release, "--head", trunk,
+        url = _gh(root, "pr", "create", "--base", selection.release, "--head", selection.trunk,
                   "--title", title, "--body", body)
     else:
         url = existing["url"]
         number = url.rstrip("/").rsplit("/", 1)[-1]
         _gh(root, "api", "-X", "PATCH", f"repos/{{owner}}/{{repo}}/pulls/{number}",
             "-f", "title=", "-f", "body=", "-f", f"title={title}", "-f", f"body={body}")
-    return Promotion(title=title, body=body, url=url, warning=warning)
+    return Promotion(title=title, body=body, url=url, warning=selection.warning)
