@@ -1,8 +1,14 @@
-"""Credential-shaped strings in the added lines of a unified diff."""
+"""Credential scanning and guarded-path policy for a candidate change."""
 
 from __future__ import annotations
 
 import re
+
+from .config import Config
+from .contracts import Task
+
+
+GUARDED = (".github/**", ".gitlab-ci.yml", ".factory/**", ".claude/**", ".agents/**")
 
 
 SECRET_PATTERNS = (
@@ -17,6 +23,20 @@ SECRET_PATTERNS = (
     ("slack-token", re.compile(r"(?<![A-Za-z0-9_])xox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])")),
     ("google-api-key", re.compile(r"(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])")),
 )
+
+
+def guarded_globs(cfg: Config) -> tuple[str, ...]:
+    """The default, guidance, lockfile and configured globs, in policy order."""
+    configured = cfg.security.guarded_paths if cfg.security else ()
+    return GUARDED + cfg.guidance + tuple(f"**/{name}" for name in cfg.lockfiles) + configured
+
+
+def named_by_contract(task: Task, path: str) -> bool:
+    """Whether the goal, spec refs or acceptance name `path` or one of its directory prefixes."""
+    fields = (task.goal, *task.spec_refs, *task.acceptance)
+    prefixes = [path[:i + 1] for i, char in enumerate(path) if char == "/"]
+    return any(name in field for name in (path, *prefixes) for field in fields)
+
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 

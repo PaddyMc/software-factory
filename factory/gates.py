@@ -2,8 +2,9 @@
 
 Always: clean, diff, conflict_markers, plan_untouched, verification. A test commit adds
 acceptance_untouched. When the project configures them (`.factory/config.yaml`): secrets,
-session_log, e2e_written, unit_tests, e2e_tests. Order: clean, diff, conflict_markers, plan_untouched,
-acceptance_untouched, secrets, session_log, e2e_written, verification, unit_tests, e2e_tests.
+guarded_paths, session_log, e2e_written, unit_tests, e2e_tests. Order: clean, diff, conflict_markers,
+plan_untouched, acceptance_untouched, secrets, guarded_paths, session_log, e2e_written, verification,
+unit_tests, e2e_tests.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from pathlib import Path
 from .config import E2E, Config
 from .contracts import Task
 from .globs import matches_any
-from .security import secret_lines
+from .security import guarded_globs, named_by_contract, secret_lines
 from .tools import denied_pattern
 from .verification import PASS, classify, tests_run
 
@@ -165,6 +166,24 @@ def run_gates(task: Task, worktree: Path, base: str, sha: str, sandbox, cfg: Con
         elif not matches:
             detail.append("no credential-shaped strings in added lines")
         add(Gate("secrets", not blocked, "\n".join(detail)))
+
+        paths = git(worktree, "diff", "--name-only", "--no-renames", f"{base}..{sha}").splitlines()
+        globs = guarded_globs(cfg)
+        guarded = []
+        for path in paths:
+            pattern = next((p for p in globs if matches_any(path, [p])), None)
+            if pattern is not None:
+                guarded.append((path, pattern))
+        unnamed = [(path, pattern) for path, pattern in guarded if not named_by_contract(task, path)]
+        named = [path for path, _ in guarded if named_by_contract(task, path)]
+        if unnamed:
+            detail = [f"{path} (matches {pattern}): not named by the contract." for path, pattern in unnamed]
+            detail.append("Leave it alone, or a human names it in the plan's contract.")
+        elif named:
+            detail = ["named by the contract: " + ", ".join(named)]
+        else:
+            detail = ["no guarded paths changed"]
+        add(Gate("guarded_paths", not unnamed, "\n".join(detail)))
 
     if cfg.session_log:
         today = today or dt.date.today().isoformat()
