@@ -1077,6 +1077,52 @@ def test_trunk_state_reads_the_checks_on_the_trunk_head(checked_land, fake_gh):
         f"repos/{{owner}}/{{repo}}/commits/{head}/status"}
 
 
+def test_a_release_review_status_does_not_make_the_trunk_red(checked_land, fake_gh):
+    """Every `release review` commit status is ignored when the trunk is judged
+    (release-review-t04): however it reads — failure, pending, success — a head whose check runs
+    have all passed is green, and a head with no checks still waits for CI, as the release review
+    is not a check. Every other status counts as ever: a failing one still turns the trunk red, a
+    pending one still leaves it running."""
+    cfg = C.load(checked_land)
+    head = _tip(checked_land, "main")
+
+    # the release review holds the release: neither its failure nor its pending holds the trunk
+    _set_commit_checks(fake_gh, head, runs=[_check("tests"), _check("fmt")],
+                       statuses=[_status("release review", "failure")])
+    state = land.trunk_state(checked_land, cfg)
+    assert (state.state, state.sha) == ("green", head)
+    assert (state.failed, state.pending, state.total) == ((), 0, 2)
+
+    _set_commit_checks(fake_gh, head, runs=[_check("tests"), _check("fmt")],
+                       statuses=[_status("release review", "pending")])
+    assert land.trunk_state(checked_land, cfg).state == "green"     # the never-reviewed head
+
+    _set_commit_checks(fake_gh, head, runs=[_check("tests"), _check("fmt")],
+                       statuses=[_status("release review", "success")])
+    assert land.trunk_state(checked_land, cfg).state == "green"
+
+    # only the release review is ignored: a failing coverage status is still red, a pending live
+    # smoke still running — and the release review never counts in the totals
+    _set_commit_checks(fake_gh, head, runs=[_check("tests")],
+                       statuses=[_status("release review", "failure"), _status("coverage", "failure")])
+    state = land.trunk_state(checked_land, cfg)
+    assert (state.state, state.failed, state.pending, state.total) == ("red", ("coverage",), 0, 2)
+
+    _set_commit_checks(fake_gh, head, runs=[_check("tests")],
+                       statuses=[_status("release review", "pending"), _status("live smoke", "pending")])
+    state = land.trunk_state(checked_land, cfg)
+    assert (state.state, state.pending, state.total) == ("running", 1, 2)
+
+    # a head with no checks at all still waits for CI, release review status or not
+    _set_commit_checks(fake_gh, head, statuses=[_status("release review", "failure")])
+    assert land.trunk_state(checked_land, cfg).state == "none"
+
+    # ... and with land.require_checks false, that head is green, not running
+    (checked_land / ".factory/config.yaml").write_text(
+        "trunk: main\nland:\n  release: release\n  method: squash\n  require_checks: false\n")
+    assert land.trunk_state(checked_land, C.load(checked_land)).state == "green"
+
+
 @pytest.mark.parametrize("other_app", [10, 20])
 def test_same_named_checks_in_separate_suites_count_independently(checked_land, fake_gh, other_app):
     head = _tip(checked_land, "main")
