@@ -372,7 +372,8 @@ class Pipeline:
     def ctx(self, s: State, **extra) -> Ctx:
         kw = dict(task=self.task, worktree=self.wt, base_sha=self.base_sha, attempt=s.get("attempt", 0),
                   sandbox=self.sandbox, plan=s.get("plan", ""), feedback=s.get("feedback", ""),
-                  log=self._event, progress=self._progress, record=self._record)
+                  log=self._event, progress=self._progress, record=self._record,
+                  inbox=lambda before_step: self.db.deliver_messages(self.task.id, self.run_id, before_step))
         kw.update(extra)
         return Ctx(**kw)
 
