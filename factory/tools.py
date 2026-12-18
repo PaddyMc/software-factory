@@ -24,6 +24,11 @@ DENIED_COMMANDS = (
 )
 HIDDEN_DIRS = ("target", ".git", "node_modules", ".venv", "__pycache__")
 READ_CAP = 400
+RUN_HEAD = 50
+RUN_TAIL = 150
+RUN_CHARS = 20_000
+DIFF_CHARS = 60_000
+RUN_TIMEOUT_MAX = 1800
 
 # A line naming one of these runs text as shell commands: `bash <<EOF`, `cat x | sh`, `sh -c '…'`, `eval "…"`.
 _SCRIPT_READER = re.compile(r"(?:^|[\s/;&|(`])(?:(?:ba|da|k|z)?sh|eval|source)(?=[\s;&|)`]|$)")
@@ -221,6 +226,54 @@ class ToolLog:
     commands: list[tuple[str, int]] = field(default_factory=list)
 
 
+class OutputFiles:
+    """The numbered, complete outputs cut during one agent run. The directory opens on the first save."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.number = 0
+
+    def save(self, kind: str, output: str) -> Path:
+        self.number += 1
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / f"{kind}-{self.number:03d}.txt"
+        path.write_text(output)
+        return path
+
+
+def _output_files(outputs: Path | OutputFiles | None) -> OutputFiles | None:
+    if outputs is None or isinstance(outputs, OutputFiles):
+        return outputs
+    return OutputFiles(outputs)
+
+
+def _run_cut(output: str) -> tuple[str, str, int, int, int] | None:
+    """Head, tail, omitted lines, omitted characters and total lines, or None when output fits."""
+    lines = output.splitlines()
+    total = len(lines)
+    if total <= RUN_HEAD + RUN_TAIL and len(output) <= RUN_CHARS:
+        return None
+
+    quarter = RUN_CHARS // 4
+    if total <= RUN_HEAD + RUN_TAIL:
+        # All the lines fit, but their characters do not: cut the one output into disjoint ends.
+        whole = "\n".join(lines)
+        head, tail = whole[:quarter], whole[-(RUN_CHARS - quarter):]
+        omitted = whole[len(head):len(whole) - len(tail)]
+        omitted_lines = len(omitted.splitlines())
+    else:
+        head = "\n".join(lines[:RUN_HEAD])
+        tail = "\n".join(lines[-RUN_TAIL:])
+        omitted_lines = total - RUN_HEAD - RUN_TAIL
+        if len(head) + len(tail) > RUN_CHARS:
+            old_head, old_tail = head, tail
+            head, tail = head[:quarter], tail[-(RUN_CHARS - quarter):]
+            omitted_lines += len(old_head[len(head):].splitlines())
+            omitted_lines += len(old_tail[:len(old_tail) - len(tail)].splitlines())
+    omitted_chars = max(0, len(output) - len(head) - len(tail))
+    return head, tail, omitted_lines, omitted_chars, total
+
+
 def read_tools(root: Path, guard: PathGuard, cap: int | None = None) -> list:
     @tool
     def read_file(path: str, start: int = 1, end: int | None = None) -> str:
@@ -263,13 +316,25 @@ def read_tools(root: Path, guard: PathGuard, cap: int | None = None) -> list:
     return [read_file, list_dir, grep]
 
 
-def diff_tool(root: Path, base_sha: str) -> list:
+def diff_tool(root: Path, base_sha: str, outputs: Path | OutputFiles | None = None) -> list:
+    files = _output_files(outputs)
+
     @tool
     def git_diff(path: str = "", stat: bool = False) -> str:
-        """The change under review: `git diff <base>..HEAD`, optionally limited to a path or as --stat."""
+        """The change under review: `git diff <base>..HEAD`, optionally limited to a path or as --stat.
+        Diffs over 60,000 characters keep their start and a marker; the full diff is saved when possible."""
         cmd = ["git", "diff", "--stat" if stat else "--patch", f"{base_sha}..HEAD"] + (["--", path] if path else [])
         out = subprocess.run(cmd, capture_output=True, text=True, cwd=root).stdout
-        return out[:60000] or "(no changes)"
+        if len(out) <= DIFF_CHARS:
+            return out or "(no changes)"
+
+        kept, left_out = out[:DIFF_CHARS], out[DIFF_CHARS:]
+        saved = files.save("diff", out) if files is not None else None
+        where = (f"Full diff: {saved}. grep it or read_file a range, or" if saved is not None
+                 else "The full diff was not kept;")
+        marker = (f"… {len(left_out):,} characters ({len(left_out.splitlines()):,} lines) left out. "
+                  f"{where} narrow the diff with path= or stat=True.")
+        return kept + "\n" + marker
 
     return [git_diff]
 
@@ -311,18 +376,33 @@ def write_tools(root: Path, guard: PathGuard, log: ToolLog, allowed: tuple[str, 
     return [write_file, edit_file]
 
 
-def run_tool(sandbox, log: ToolLog, extra_denied: tuple[str, ...] = ()) -> list:
+def run_tool(sandbox, log: ToolLog, extra_denied: tuple[str, ...] = (),
+             outputs: Path | OutputFiles | None = None) -> list:
     extra_denied = tuple(extra_denied)
+    files = _output_files(outputs)
 
     @tool
     def run(command: str, timeout: int = 900) -> str:
         """Run a shell command in the sandboxed worktree (builds, tests…). No network, no secrets;
-        git commit/push and gh are refused (the factory commits for you). Returns exit code + last 200 lines."""
+        git commit/push and gh are refused (the factory commits for you). Timeout defaults to 900s and is
+        clamped to 1800s. Output over 200 lines or 20,000 characters keeps its first 50 and last 150 lines
+        around a marker; the complete output is saved when the agent run has an output directory."""
         pat = denied_pattern(command, extra_denied)
         if pat is not None:
             return f"refused: command matches denied pattern {pat!r}"
-        r = sandbox.run(command, timeout=timeout)
+        clamped = timeout > RUN_TIMEOUT_MAX
+        r = sandbox.run(command, timeout=min(timeout, RUN_TIMEOUT_MAX))
         log.commands.append((command, r.code))
-        return f"exit {r.code}\n" + "\n".join(r.output.splitlines()[-200:])
+        prefix = f"exit {r.code}\n" + ("timeout clamped to 1800s\n" if clamped else "")
+        cut = _run_cut(r.output)
+        if cut is None:
+            return prefix + "\n".join(r.output.splitlines())
+
+        head, tail, omitted_lines, omitted_chars, total = cut
+        saved = files.save("run", r.output) if files is not None else None
+        where = (f"Full output: {saved}. grep it or read_file a range." if saved is not None
+                 else "The full output was not kept.")
+        marker = (f"… {omitted_lines:,} of {total:,} lines ({omitted_chars:,} characters) left out. {where}")
+        return prefix + head + "\n" + marker + "\n" + tail
 
     return [run]

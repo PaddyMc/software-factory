@@ -565,6 +565,8 @@ sequenceDiagram
 ```
 
 - **Context grows every step by default.** Each step re-sends the entire conversation. In practice 95–98% of tokens are re-read input, and output is small. `factory trace` shows the growth step by step. A step's `loop` option can add the behaviours below; without them, the loop is unchanged.
+- **Long output keeps both ends and a complete local copy.** `run` output over 200 lines or 20,000 characters keeps the first 50 and last 150 lines around one marker with the omitted and total counts. If necessary, those ends are capped at 5,000 and 15,000 characters. The full output is saved as `run-NNN.txt` beside that run's transcript in its `.out` directory; a long `git_diff` similarly keeps 60,000 characters and saves `diff-NNN.txt`. The marker points the agent to `grep`, a `read_file` range, or a narrower diff, and says when no output directory exists. The same per-run counter numbers both kinds, and the read-only output directory is a `PathGuard` source.
+- **Agent timeouts have a ceiling.** `run` still defaults to 900 seconds, but a larger request is clamped to 1,800 seconds and reported just after `exit N`.
 - **`trim` caps reads and clears old results in batches.** `read_file` returns at most `READ_CAP` (400) lines from `start`, with a final line giving the remaining and total line counts and the next `start`. Before a model call whose conversation exceeds `TRIM_AT` (60,000 approximate tokens), every tool result except the latest `TRIM_KEEP` (8) is replaced by a one-line placeholder naming the tool and arguments and saying to call it again. Cleared results stay cleared, and another batch waits until the trimmed conversation again exceeds the threshold. The transcript keeps every result in full and records each batch as a `trim` event.
 - **`map` starts with the repository and spec references.** The first task message ends with at most `MAP_LINES` (120) lines of repository map: tracked top-level files and every tracked directory to depth 2 with its file count, plus a truncation count when needed. A following spec-reference list gives each tracked reference's line count and marks non-files. The map costs no model call, is omitted outside a git work tree, and is not sent again on a resumed attempt.
 - **`nudge` interrupts repetition without extending the limit.** One budget warning arrives before the next model call once three quarters of the step limit (rounded up) has been used, giving the calls used and allowed and asking the agent to finish, run its checks and report. On a test step, one earlier warning arrives once `NUDGE_WRITE_PERCENT` (40%) of the limit (rounded up) has been used with no file written, telling the tester to start writing the tests the commands name: testers that hit their limit had mostly written nothing until the budget warning. The first combined total of `NUDGE_EDITS` (6) successful writes to one path, and the first `NUDGE_FAILS` (3) consecutive non-zero exits of one `run` command, each produce one human message naming the path or command. Each path and command is nudged at most once in an attempt, as is the budget; nudges are transcript events, not model calls, and the step limit still ends the run.
@@ -885,7 +887,11 @@ Agent `run` calls and gate commands execute under bubblewrap (`sandbox.py`):
 - Writable: the task worktree, `$FACTORY_HOME/cache` and the `rw_binds`.
 - **No network** unless `--network` is passed (or `--network-for` in a plan run or the worker), so dependencies must already be cached.
 
-`--no-sandbox` exists for machines without bubblewrap and is unsafe.
+`--no-sandbox` exists for machines without bubblewrap and is unsafe. Complete
+outputs shortened by `run` or `git_diff` are written by the host-side file
+tools directly into the agent run's transcript `.out` directory, not through
+a new shell writable bind. Agents can inspect those files with `read_file` and
+`grep`, but the write guard refuses to change them.
 
 ---
 

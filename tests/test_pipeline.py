@@ -7,6 +7,7 @@ except the LLM (ScriptedModel) and GitHub (fake `gh` + a bare `origin`).
 import json
 import re
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -3100,3 +3101,23 @@ def test_sync_warns_about_plan_flows_that_match_no_plan(factory_repo, home, caps
     assert "warning: plan_flows names ghost, which matches no plan" in said
     assert "warning: plan_flows names missing, which matches no plan" in said
     assert "warning: plan_flows names demo" not in said          # `demo` is the plan it loaded
+
+
+def test_a_cut_run_output_is_kept_beside_the_transcript(factory_repo, home, fake_gh, monkeypatch):
+    """A cut `run` saves its complete output in an output directory beside the agent run's own
+    transcript -- not the plan run's, whose context the build steps build before it exists."""
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"].insert(4, call("run", command="seq 1 1000"))   # 1,000 lines: longer than head + tail
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    build = next(r for r in open_db(home).runs("demo-t01") if r["role"] == "build")
+    out = Path(build["transcript"]).with_suffix(".out")     # the agent run's own output directory
+    saved = out / "run-001.txt"
+    assert saved.is_file()
+    assert saved.read_text() == "".join(f"{i}\n" for i in range(1, 1001))   # the complete output, saved
+
+    events = [json.loads(line) for line in open(build["transcript"])]
+    result = next(e["content"] for e in events if e["type"] == "tool" and e["name"] == "run")
+    assert "run-001.txt" in result            # the marker the agent read names the saved file
+    assert [p.name for p in Path(build["transcript"]).parent.glob("*.out")] == [out.name]   # only this run's
