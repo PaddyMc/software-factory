@@ -35,6 +35,7 @@ def scripts(review_verdicts: list[str], greeting: str = "hello") -> dict[str, li
             AIMessage("Wrote the greeting and e2e test.\nRESULT: DONE"),
         ],
         "REVIEWER": [call("git_diff", stat=True), "VERDICT"],
+        "SECURITY": [call("git_diff", stat=True), AIMessage("## Findings\n\nNone.\n")],
         "SELECTOR": [call("list_dir", path="."), "CHOICE"],
         "VERIFIER": [call("read_file", path="src/greet.txt"), AIMessage(
             "TITLE: Adds the greeting\n\n## What changed\n- src/greet.txt says hello\n\n"
@@ -66,7 +67,7 @@ class ScriptedModel(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         system = next(m.content for m in messages if isinstance(m, SystemMessage))
         role = next(r for r in ("FIXER", "FIX REVIEWER", "PLANNER", "TESTER", "BUILDER", "SELECTOR",
-                                "REVIEWER", "VERIFIER") if f"You are the {r}" in system)
+                                "SECURITY", "REVIEWER", "VERIFIER") if f"You are the {r}" in system)
         step = sum(isinstance(m, AIMessage) for m in messages)
         script = self.plays[role]
         msg = script[min(step, len(script) - 1)]
