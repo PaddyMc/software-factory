@@ -14,6 +14,7 @@ import yaml
 from factory import config as C
 from factory import contracts
 from factory import flows
+from factory import handoff
 from factory import prbody
 from factory.agents import (ROLE_FILES, load_role, missing_keys, parse_verdict, prompt_source,
                             role_model, role_models, step_limit)
@@ -1509,3 +1510,195 @@ def test_the_docs_describe_deploy():
     # ------------------------------------------------------------------ the session log
     assert sorted((repo / "docs/sessions").glob("*-deploy-t04.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-deploy-t04.md)"
+
+
+# Land's shared handoffs (land-handoffs-t08): what one land pass leaves for a person lives
+# on GitHub, where every land, board and page reads it — the `refs/factory/land` refs, the
+# land comment and the `factory: needs you` label, each needs-you case with its fixed next
+# step, and the hold and fix caps several lands share. The docs describe them where a
+# user looks: the architecture's landing sections (the readiness table, `Shared land
+# state`, `Watching and promotion`) and its web page, the reference's land/status/show rows
+# and its troubleshooting, the spec's board reads, the README's land walk-through, both
+# factory-ops skill copies, and NEXT.md's item 32.
+
+
+# What each needs-you case's `do:` line tells you to do (factory/handoff.py), as the docs
+# paraphrase it: the readiness table names each case's code and its next step.
+LAND_NEXT_STEPS = {
+    "risk_high": r"merge|close",
+    "protected_path": r"merge|close",
+    "pushed": r"merge|close|--force|rebuild",
+    "other_base": r"base|retarget",
+    "hold_cap": r"factory show|merge|close|--force",
+    "fix_cap": r"factory run|--force|by hand",
+    "review": r"factory run|address|answer",
+    "no_verdict": r"factory show|merge|--force",
+    "refused": r"protection|merge",
+    "no_checks": r"CI|check",
+    "failed": r"factory show|factory run",
+    "gone": r"--refresh|factory run|status",
+}
+
+
+def test_docs_describe_land_handoffs():
+    """The docs describe land's shared handoffs. The architecture's `Landing on the trunk`
+    gives Readiness a table with one row per needs-you case, naming its code and its next
+    step, and says a PR stacked above one shows as blocked; a new `Shared land state`
+    subsection covers the refs, their JSON, the leased writes, the land comment, the
+    `factory: needs you` label and the hold/fix caps several lands share; `Watching and
+    promotion` covers the needs-you block, the no-longer line, the 30-minute reminder and
+    the one-shot summary; and `The web page` covers Needs you, Landing and the banner. The
+    reference's land, status and show rows and its troubleshooting name the shared records,
+    the land lines and `## land`, a stopped land, a labelled PR and a host that refuses the
+    refs; the spec's board reads say the refresh caches them and status and the web page
+    read only the cache; the README says where to look when land needs you and that several
+    machines can land one repository; the factory-ops skill, shipped and installed here,
+    answers what land needs from you; NEXT.md's item 32 is done."""
+    repo = PACKAGE.parent
+
+    # --------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    landing = _section(arch, "## Landing on the trunk")
+
+    # Readiness: a table with one row per needs-you case, naming its code and its next
+    # step, and a PR stacked above one of them shows as blocked by it.
+    readiness = _section(landing, "### Readiness and human-only PRs")
+    needs_you = [code for code, state in handoff.CASES.items() if state == "you"]
+    assert set(LAND_NEXT_STEPS) == set(needs_you), \
+        "LAND_NEXT_STEPS no longer matches the needs-you cases in factory/handoff.py"
+    rows = _table(readiness)
+    for code in needs_you:
+        row = next((r for r in rows
+                    if re.search(rf"`{code}`|\b{code}\b", r.split("|")[1])), None)
+        assert row, f"the readiness table has no row for the `{code}` case"
+        assert re.search(LAND_NEXT_STEPS[code], row, re.I), \
+            f"the `{code}` row doesn't name its next step"
+    assert re.search(r"stack", readiness, re.I) and "blocked" in readiness, \
+        "the readiness section doesn't say PRs stacked above one that needs you show as blocked"
+
+    # Shared land state: the refs, their JSON, the leased writes, the land comment and the
+    # `factory: needs you` label, and how several lands share the hold and fix caps.
+    assert "\n### Shared land state\n" in landing, \
+        "`Landing on the trunk` has no `### Shared land state` subsection"
+    shared = _section(landing, "### Shared land state")
+    assert "refs/factory/land" in shared, \
+        "the Shared land state section doesn't name the refs/factory/land refs"
+    assert "record.json" in shared, \
+        "the Shared land state section doesn't say a record ref holds one record.json file"
+    assert re.search(r"lease", shared, re.I), \
+        "the Shared land state section doesn't say the record writes are leased"
+    assert re.search(r"comment", shared, re.I), \
+        "the Shared land state section doesn't cover the land comment on the PR"
+    assert "factory: needs you" in shared, \
+        "the Shared land state section doesn't name the `factory: needs you` label"
+    assert re.search(r"cap", shared, re.I) and re.search(r"max_holds|holds", shared) \
+           and re.search(r"max_fixes|fixes", shared), \
+        "the Shared land state section doesn't say several lands share the hold and fix caps"
+
+    # Every needs-you and board case code from the catalogue, and the refs, are named.
+    for code in needs_you + list(handoff.BOARD_CASES):
+        assert re.search(rf"`{code}`|\b{code}\b", arch), \
+            f"docs/architecture.md doesn't name the `{code}` case"
+    assert "refs/factory/land" in arch, \
+        "docs/architecture.md doesn't name the refs/factory/land refs"
+
+    # Watching and promotion: the needs-you block, the no-longer line, the 30-minute
+    # reminder, and the one-shot summary.
+    watching = _section(landing, "### Watching and promotion")
+    assert re.search(r"needs[- ]you", watching, re.I) and re.search(r"block", watching, re.I), \
+        "the Watching and promotion section doesn't cover the needs-you block a land prints"
+    assert "no longer needs you" in watching, \
+        "the Watching and promotion section doesn't cover the `TASK: no longer needs you` line"
+    assert re.search(r"30[ -]?minut", watching) and re.search(r"remind", watching, re.I), \
+        "the Watching and promotion section doesn't cover the reminder at most every 30 minutes"
+    assert re.search(r"summar", watching, re.I), \
+        "the Watching and promotion section doesn't cover the one-shot pass's summary"
+
+    # The web page: Needs you, Landing, and the banner with `land:` configured.
+    web = _section(arch, "## The web page")
+    assert re.search(r"Needs you", web), "the web page section doesn't cover its Needs you rows"
+    assert re.search(r"\bLanding\b", web), "the web page section doesn't cover its Landing rows"
+    assert re.search(r"banner", web, re.I) and "land:" in web, \
+        "the web page section doesn't cover the banner with `land:` configured"
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    commands = _table(_section(ref, "## Commands"))
+    land_row = next((r for r in commands if r.startswith("| `factory land")), None)
+    status_row = next((r for r in commands if r.startswith("| `factory status")), None)
+    show_row = next((r for r in commands if r.startswith("| `factory show")), None)
+    assert land_row and status_row and show_row, \
+        "the commands table lost its `factory land`, `factory status` or `factory show` row"
+    assert "refs/factory/land" in land_row \
+           or (re.search(r"shared", land_row, re.I) and re.search(r"record", land_row, re.I)), \
+        "the `factory land` row doesn't mention land's shared records"
+    assert re.search(r"\bland", status_row), \
+        "the `factory status` row doesn't mention the land lines"
+    assert "## land" in show_row, \
+        "the `factory show` row doesn't mention its `## land` section"
+
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any(re.search(r"land on .*stopped", row) for row in trouble), \
+        "no troubleshooting row for `land on HOST: stopped`"
+    assert any("factory: needs you" in row for row in trouble), \
+        "no troubleshooting row for a PR labelled `factory: needs you`"
+    assert any("refs/factory" in row for row in trouble), \
+        "no troubleshooting row for a git host that refuses refs/factory refs"
+
+    # ------------------------------------------------------------- docs/spec/07-spec.txt
+    spec = (repo / "docs/spec/07-spec.txt").read_text()
+    board = re.search(r"^4\. Board reads and refresh\b[\s\S]*?(?=^\d+\. [A-Z])", spec, re.M)
+    assert board, "docs/spec/07-spec.txt has no `4. Board reads and refresh` chapter"
+    board = board.group(0)
+    assert re.search(r"land", board, re.I) and re.search(r"cach", board, re.I), \
+        "the board-reads chapter doesn't say the refresh caches land's shared records"
+    assert re.search(r"status", board, re.I) and re.search(r"web", board, re.I) \
+           and re.search(r"(read|only)[^\n]{0,120}cach", board, re.I), \
+        "the board-reads chapter doesn't say status and the web page read only the cache"
+
+    # ------------------------------------------------------------------------- README.md
+    readme = _section((repo / "README.md").read_text(), "## Land on a dev branch")
+    assert re.search(r"needs[- ]you", readme, re.I), \
+        "the README's land section doesn't say where to look when land needs you"
+    assert re.search(r"factory status|web page|factory web|label", readme, re.I), \
+        "the README's land section doesn't say where to look (factory status, the web page)"
+    assert re.search(r"(several|more than one|multiple)[^\n]{0,80}"
+                     r"(machine|box|board|computer)s?\b", readme, re.I), \
+        "the README's land section doesn't say several machines can run factory land"
+    assert re.search(r"one (repository|repo)|same repositor", readme, re.I), \
+        "the README's land section doesn't say those lands share one repository"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    assert "needs you" in skill.lower() or "needs-you" in skill.lower(), \
+        "the factory-ops skill doesn't mention `needs you`"
+    requests = _table(_section(skill, "## Requests and answers"))
+    row = next((r for r in requests
+                if re.search(r"land", r.split("|")[1], re.I)
+                and re.search(r"need", r.split("|")[1], re.I)), None)
+    assert row, "no request row for what land needs from the operator"
+    assert "factory status" in row, \
+        "the what-land-needs answer doesn't point at `factory status`'s needs-you section"
+    assert re.search(r"web|page", row, re.I), \
+        "the what-land-needs answer doesn't point at the web page's Needs you"
+    assert "factory: needs you" in row, \
+        "the what-land-needs answer doesn't name the `factory: needs you` label"
+
+    # -------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    item_rows = [line for line in nxt.splitlines()
+                 if line.startswith("|") and re.match(r"\| (?:✓ \| )?32[. |]", line)]
+    assert item_rows, "NEXT.md's table has no item 32 row (land doesn't say what it needs from you)"
+    assert item_rows[0].startswith("| ✓ |"), "item 32 isn't marked done in NEXT.md's table"
+    assert re.search(r"architecture\.md#(landing-on-the-trunk|shared-land-state)", item_rows[0]), \
+        "the done item doesn't link docs/architecture.md's landing sections"
+    item = _section(nxt, "## 32. Land doesn't say what it needs from you")
+    assert "**Done.**" in item, "NEXT.md's item 32 section doesn't say it is done"
+    assert re.search(r"architecture\.md#(landing-on-the-trunk|shared-land-state)", item), \
+        "NEXT.md's item 32 section doesn't link docs/architecture.md's landing sections"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-land-handoffs-t08.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-land-handoffs-t08.md)"
