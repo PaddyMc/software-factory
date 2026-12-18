@@ -756,6 +756,8 @@ def trunk_state(root: Path, cfg: C.Config) -> TrunkState:
     base = f"repos/{{owner}}/{{repo}}/commits/{sha}"
     runs = _api_json(root, ["api", "--paginate", f"{base}/check-runs"]).get("check_runs") or []
     statuses = _api_json(root, ["api", "--paginate", f"{base}/status"]).get("statuses") or []
+    # The release review protects the release branch; it is not a check on the trunk's ability to land.
+    statuses = [status for status in statuses if status.get("context") != "release review"]
 
     # Keep the latest attempt within each suite. Independent suites can reuse a job name.
     latest_runs = {}
