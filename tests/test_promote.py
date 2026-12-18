@@ -733,6 +733,7 @@ def test_a_failed_release_review_still_writes_the_pr_and_exits_1(
     head = _remote_tip(board, TRUNK)
     monkeypatch.setattr(agents, "MODEL_RETRY", {"max_retries": 1, "initial_delay": 0.0})
     specs = _scripted_release(monkeypatch, [], error=True)       # the release model blows up
+    before = _github(fake_gh)
 
     assert main(["promote", "--model", RELEASE_MODEL]) == 1
 
@@ -744,6 +745,7 @@ def test_a_failed_release_review_still_writes_the_pr_and_exits_1(
     assert (reviews[0]["head"], reviews[0]["outcome"]) == (head, "error")
     state = _github(fake_gh)
     created = [c for c in state["calls"] if c[:2] == ["pr", "create"]]
+    created = [c for c in created if c not in before["calls"]]
     assert len(created) == 1                                     # the PR was still written
     body = state["prs"][TRUNK]["body"]
     assert _section_lines(body, "Release review")[0] == \

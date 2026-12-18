@@ -735,7 +735,8 @@ class LangChainRoles:
         if step.kind in ("review", "land", "release") and missing_verdict and not verdict_call_failed:
             reask = (RELEASE_REASK if step.kind == "release" else LAND_REASK if step.kind == "land" else REASK)
             out.reasked = True
-            self._reask(ctx, tag, out, history, spec, tools, system, trimmer, steps, reask)
+            self._reask(ctx, tag, out, history, spec, tools, system, trimmer, steps, reask,
+                        model=model if step.kind == "release" else None)
         if step.kind == "test" and out.stopped == "step limit" and log is not None and log.written:
             calls = out.steps
             try:
@@ -789,9 +790,10 @@ class LangChainRoles:
 
     def _reask(self, ctx: Ctx, tag: str, out: Output, history: list, spec: str, tools: list, system: str,
                trimmer: TrimMiddleware | None, steps: int, reask: str = REASK,
-               note: str = "no VERDICT line: asking once more") -> None:
+               note: str = "no VERDICT line: asking once more", model=None) -> None:
         """Ask once more, continuing the conversation with the same tools and prompt for at most REASK_STEPS
-        model calls: a reviewer for its verdict, or a cut-off tester for its final report."""
+        model calls: a reviewer for its verdict, or a cut-off tester for its final report. A release re-ask
+        reuses its step's model, so one recorded review constructs one model even when it needs the ask."""
         ctx.log(tag, f"⚠ {note}")
         ctx.record({"type": "reask", "content": reask})
         messages = _answered(history)
@@ -802,7 +804,8 @@ class LangChainRoles:
         if trimmer:
             middleware.append(trimmer)
         agent = create_agent(
-            (self.model_factory or build_model)(spec), tools, system_prompt=system, middleware=middleware,
+            model if model is not None else (self.model_factory or build_model)(spec),
+            tools, system_prompt=system, middleware=middleware,
         )
         try:
             for update in agent.stream({"messages": messages},
