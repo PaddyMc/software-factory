@@ -97,6 +97,33 @@ def _failure_reason(review: sqlite3.Row) -> str:
     return (review["report"] or "").strip() or "the releaser did not finish"
 
 
+def _release_status(review: sqlite3.Row | None) -> tuple[str, str]:
+    """The branch-protection status represented by the review of this exact head."""
+    if review is None:
+        return "pending", "not reviewed: run factory promote"
+    if review["outcome"] == "promote":
+        return "success", "PROMOTE: no blocking findings"
+    if review["outcome"] == "hold":
+        match = re.search(r"(?ms)^## Findings\s*\n(.*?)(?=^## |^VERDICT:|\Z)", review["report"] or "")
+        findings = match.group(1) if match else ""
+        blocking = sum(bool(re.search(r"\[(?:blocker|major)\]", line, re.IGNORECASE))
+                       for line in findings.splitlines())
+        return "failure", f"HOLD: {blocking} blocking findings, see the promotion PR"
+    return "error", "release review failed: run factory promote again"
+
+
+def _set_release_status(root: Path, head: str, url: str, review: sqlite3.Row | None) -> None:
+    """Post the review result on the trunk head, never on the promotion PR's own checks."""
+    state, description = _release_status(review)
+    try:
+        _gh(root, "api", "-X", "POST", f"repos/{{owner}}/{{repo}}/statuses/{head}",
+            "-f", f"state={state}", "-f", "context=release review",
+            "-f", f"target_url={url}", "-f", f"description={description}")
+    except Exception as e:
+        reason = str(e) or type(e).__name__
+        raise PromoteError(f"couldn't set the release review status: {reason}") from e
+
+
 def _release_sections(db: DB, trunk: str, release: str, head: str) -> list[str]:
     """The notes and verdict for this head, or an explicit not-reviewed explanation."""
     review = db.release_review_at(head)
@@ -281,4 +308,5 @@ def run(root: Path, cfg: Config, db: DB, dry_run: bool = False, review: bool = T
         number = url.rstrip("/").rsplit("/", 1)[-1]
         _gh(root, "api", "-X", "PATCH", f"repos/{{owner}}/{{repo}}/pulls/{number}",
             "-f", "title=", "-f", "body=", "-f", f"title={title}", "-f", f"body={body}")
+    _set_release_status(root, selection.head, url, recorded)
     return Promotion(title=title, body=body, url=url, warning=selection.warning, review_failed=failed)
