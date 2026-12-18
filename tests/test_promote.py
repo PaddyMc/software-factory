@@ -22,8 +22,14 @@ from pathlib import Path
 
 import pytest
 
-from conftest import git, plan_text
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 
+from conftest import git, plan_text
+from fake_model import call
+
+from factory import agents, prices, promote
 from factory import contracts
 from factory import land
 from factory.cli import main
@@ -325,7 +331,7 @@ def test_promote_opens_one_pr_listing_the_tasks_the_release_branch_lacks(board, 
     _promote_by_hand(board, fake_gh)              # alpha-t01 is on main already: not promoted again
     before = _github(fake_gh)
 
-    assert main(["promote"]) == 0
+    assert main(["promote", "--no-review"]) == 0
 
     state = _github(fake_gh)
     created = [c for c in state["calls"] if c not in before["calls"] and c[:2] == ["pr", "create"]]
@@ -359,7 +365,7 @@ def test_promote_updates_the_open_promotion_pr(board, home, fake_gh, capsys):
     """An open promotion PR is updated in place — through the REST API, never a second PR — with
     the title and body a new merge calls for."""
     _promote_by_hand(board, fake_gh)
-    assert main(["promote"]) == 0                     # the first promote opens the promotion PR
+    assert main(["promote", "--no-review"]) == 0                     # the first promote opens the promotion PR
     url = _github(fake_gh)["prs"][TRUNK]["url"]
     assert len([p for p in _github(fake_gh)["prs"].values() if p["base"] == RELEASE]) == 1
 
@@ -372,7 +378,7 @@ def test_promote_updates_the_open_promotion_pr(board, home, fake_gh, capsys):
     db.close()
     before = _github(fake_gh)
 
-    assert main(["promote"]) == 0
+    assert main(["promote", "--no-review"]) == 0
 
     state = _github(fake_gh)
     assert not [c for c in state["calls"] if c not in before["calls"] and c[:2] == ["pr", "create"]]
@@ -395,7 +401,7 @@ def test_the_body_says_how_each_task_landed_and_lists_other_commits(board, fake_
     and the body ends telling the human how to merge it."""
     _promote_by_hand(board, fake_gh)
 
-    assert main(["promote"]) == 0
+    assert main(["promote", "--no-review"]) == 0
 
     body = _github(fake_gh)["prs"][TRUNK]["body"]
     for tid in ("alpha-t04", "alpha-t02", "beta-t01"):
@@ -416,7 +422,7 @@ def test_release_commits_missing_from_the_trunk_are_reported(board, fake_gh, cap
     _promote_by_hand(board, fake_gh, merge_commit=True)   # main takes alpha-t01 with a merge commit
     _hotfix(board)                                 # ...and then a hotfix lands on main alone
 
-    assert main(["promote"]) == 0
+    assert main(["promote", "--no-review"]) == 0
 
     warning = (f"{RELEASE} has 1 commits {TRUNK} lacks: merge {RELEASE} into {TRUNK} "
                "so the promotion stays a clean merge")
@@ -434,7 +440,7 @@ def test_nothing_to_promote_opens_nothing(board, fake_gh, capsys):
     _promote_by_hand(board, fake_gh, upto=None)    # main takes the trunk's tip: everything on it
     before = _github(fake_gh)
 
-    assert main(["promote"]) == 0
+    assert main(["promote", "--no-review"]) == 0
 
     text = capsys.readouterr()
     assert f"nothing to promote: {RELEASE} has everything on {TRUNK}" in text.out + text.err
@@ -449,7 +455,7 @@ def test_dry_run_prints_the_pr_and_changes_nothing(board, fake_gh, capsys):
     _promote_by_hand(board, fake_gh)
     before = _github(fake_gh)
 
-    assert main(["promote", "--dry-run"]) == 0
+    assert main(["promote", "--dry-run", "--no-review"]) == 0
 
     text = capsys.readouterr()
     out = text.out + text.err
@@ -499,14 +505,303 @@ def test_promote_refuses_without_land_config(repo, home, fake_gh, monkeypatch, c
     same message, dry run or not."""
     monkeypatch.chdir(repo)                        # the fixture's config has no land: block
 
-    assert main(["promote"]) == 1
+    assert main(["promote", "--no-review"]) == 1
     text = capsys.readouterr()
     assert ("land: is not configured in .factory/config.yaml: factory land merges only into a "
             "configured trunk") in text.out + text.err
 
-    assert main(["promote", "--dry-run"]) == 1
+    assert main(["promote", "--dry-run", "--no-review"]) == 1
     text = capsys.readouterr()
     assert "land: is not configured in .factory/config.yaml" in text.out + text.err
+
+
+# ---------------------------- the release review `factory promote` runs (docs/plans/release-review.md)
+
+RELEASE_MODEL = "fake:releaser"        # `--model SPEC`: the model the release role runs
+
+
+class ScriptedReleaser(BaseChatModel):
+    """Plays the releaser for `factory promote`'s review: one reply per model call, repeating the last
+    when a script runs out, and recording every request it is sent and every tool binding it gets. The
+    `plays` sink is shared across instances, so a reask's fresh model keeps the state."""
+
+    plays: dict
+
+    def __init__(self, **data):
+        plays = data.get("plays")
+        super().__init__(**data)
+        if isinstance(plays, dict):
+            object.__setattr__(self, "plays", plays)
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted-releaser"
+
+    def bind_tools(self, tools, **kwargs):
+        self.plays.setdefault("_tools", []).append([getattr(t, "name", str(t)) for t in tools])
+        self.plays.setdefault("_binds", []).append(dict(kwargs))
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        self.plays.setdefault("_seen", []).append(list(messages))
+        script = self.plays.get("RELEASER") or [AIMessage("VERDICT: PROMOTE")]
+        at = self.plays.get("_at", 0)
+        self.plays["_at"] = at + 1
+        return ChatResult(generations=[ChatGeneration(message=script[min(at, len(script) - 1)])])
+
+
+class BlowsUp(ScriptedReleaser):
+    """A release model whose every call fails, as a provider outage does."""
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        raise RuntimeError("the release model blew up")
+
+
+def _scripted_release(monkeypatch, script, error: bool = False) -> list[str]:
+    """Install the release model `factory promote` runs, and record every model spec it builds: the
+    release role runs only where promote starts a review, so the specs are the reviews it ran."""
+    specs: list[str] = []
+    plays = {"RELEASER": list(script), "_tools": [], "_binds": [], "_seen": [], "_at": 0}
+
+    def build(spec: str):
+        specs.append(spec)
+        return BlowsUp(plays=plays) if error else ScriptedReleaser(plays=plays)
+
+    monkeypatch.setattr(agents, "build_model", build)
+    return specs
+
+
+def _release_report(notes=(), findings=(), verdict: str | None = "PROMOTE") -> str:
+    """A releaser's report: release notes, findings, and a VERDICT line — or none at all, when
+    `verdict` is None, which leaves the review without a verdict to parse."""
+    parts = ["## Release notes\n" + "\n".join(f"- {note}" for note in notes) if notes else "",
+             "## Findings\n" + "\n".join(f"- {finding}" for finding in findings) if findings else "",
+             f"VERDICT: {verdict}" if verdict else ""]
+    return "\n\n".join(part for part in parts if part)
+
+
+def _release_reviews(home) -> list:
+    """Every release review the board records, oldest first."""
+    db = open_db(home)
+    try:
+        return db.conn.execute("SELECT * FROM release_reviews ORDER BY id").fetchall()
+    finally:
+        db.close()
+
+
+def test_promote_by_hand_reviews_the_head_once_and_opens_the_pr_with_it(
+        board, home, fake_gh, monkeypatch, capsys):
+    """`factory promote` run by hand reviews origin/TRUNK's head once — before it writes the PR — and
+    opens the PR with that review: the body carries the review's release notes, then the review itself
+    — **PROMOTE**, the head's 12-character sha, --model's model and the review's cost, then the
+    report's findings, cut when they run long with a pointer to `factory promote --show` — then the
+    plan sections, other commits and merge instructions, as before. A promote that runs again at the
+    same head reuses the recorded review and runs no agent; --dry-run prints the body without an
+    agent; --show prints the newest review in full; and with nothing to promote it runs no review."""
+    _promote_by_hand(board, fake_gh)                  # alpha-t01 is on main already: not promoted again
+    head = _remote_tip(board, TRUNK)
+    notes = ("`alpha` ships its landing rules.", "Try first: `factory land --dry-run`.")
+    findings = tuple(f"src/big.txt:{i}: finding {i} ships in this release [minor]" for i in range(250))
+    report = _release_report(notes, findings)
+    specs = _scripted_release(monkeypatch, [call("git_diff", stat=True), AIMessage(report)])
+    monkeypatch.setattr(prices, "cost", lambda *a, **k: 0.2)    # two model calls: a $0.40 review
+
+    assert main(["promote", "--model", RELEASE_MODEL]) == 0
+
+    # one release review of origin/trunk's head, run with --model's spec, recorded on the board
+    assert specs == [RELEASE_MODEL]
+    reviews = _release_reviews(home)
+    assert len(reviews) == 1
+    assert (reviews[0]["head"], reviews[0]["outcome"], reviews[0]["model"]) == (
+        head, "promote", RELEASE_MODEL)
+    assert reviews[0]["cost_usd"] == pytest.approx(0.4)
+
+    # ...and the PR it opened carries the body's sections in order
+    state = _github(fake_gh)
+    assert state["prs"][TRUNK]["title"] == f"Promote {TRUNK} to {RELEASE}: 3 tasks"
+    body = state["prs"][TRUNK]["body"]
+    assert list(_sections(body)) == ["Release notes", "Release review", "alpha", "beta",
+                                     "Other commits", "Merge with history"]
+    assert _section_lines(body, "Release notes") == [f"- {note}" for note in notes]
+    review = _section_lines(body, "Release review")
+    assert review[0] == f"**PROMOTE** at {head[:12]} · {RELEASE_MODEL} · $0.40"
+    assert findings[0] in body                            # the report's findings, ...
+    assert findings[-1] not in body                        # ...cut when they run long, ...
+    assert "factory promote --show" in body               # ...with a pointer to the whole report
+    for tid in ("alpha-t04", "alpha-t02", "beta-t01"):
+        _assert_task_line(_task_line(body, tid), fake_gh, tid)
+    assert _section_lines(body, "Other commits") == [f"- {DIRECT_COMMIT}"]
+    assert body.rstrip().endswith(MERGE_SENTENCE)
+
+    # --show prints that newest review in full: the head, outcome, model and cost, then the report
+    assert main(["promote", "--show"]) == 0
+    shown = capsys.readouterr()
+    assert specs == [RELEASE_MODEL]
+    for part in (head[:12], RELEASE_MODEL, "$0.40", "VERDICT: PROMOTE", *notes,
+                 findings[0], findings[-1]):
+        assert part in shown.out + shown.err, part
+
+    # a promote that runs again at the same head reuses the recorded review: no agent runs
+    assert main(["promote"]) == 0
+    assert specs == [RELEASE_MODEL]                        # the release role did not run again
+    assert len(_release_reviews(home)) == 1                # ...and nothing more was recorded
+    assert _github(fake_gh)["prs"][TRUNK]["body"] == body  # the one PR, carrying the reused review
+
+    # --dry-run runs no agent either, and prints the body it would write: the recorded review's
+    before = _github(fake_gh)
+    assert main(["promote", "--dry-run"]) == 0
+    out = capsys.readouterr()
+    assert specs == [RELEASE_MODEL]
+    assert f"**PROMOTE** at {head[:12]} · {RELEASE_MODEL} · $0.40" in out.out + out.err
+    assert _github(fake_gh)["prs"] == before["prs"]        # nothing opened or changed
+
+    # with nothing to promote it runs no review, as before
+    _promote_by_hand(board, fake_gh, upto=None)            # a human takes the trunk whole to main
+    capsys.readouterr()
+    assert main(["promote"]) == 0
+    out = capsys.readouterr()
+    assert specs == [RELEASE_MODEL]                        # no review ran
+    assert "nothing to promote" in out.out + out.err
+
+
+def test_an_older_review_is_marked_out_of_date(board, home, fake_gh, monkeypatch, capsys):
+    """The newest review being of an older head marks the promotion out of date: a PR written without
+    a fresh review has no Release notes section, and its Release review section names the head it
+    lacks and the head the last review was of, both as 12-character shas. `--no-review` writes the PR
+    that way without running the review, and `--dry-run` prints the same body; the release-has-commits
+    warning still comes first when there is one."""
+    _promote_by_hand(board, fake_gh)                  # alpha-t01 is on main already: not promoted again
+    old = _remote_tip(board, TRUNK)
+    specs = _scripted_release(monkeypatch, [call("git_diff", stat=True),
+                                           AIMessage(_release_report(
+                                               notes=("`alpha` holds this release back.",),
+                                               findings=("src/one.txt:1: a finding that ships anyway [major]",),
+                                               verdict="HOLD"))])
+    monkeypatch.setattr(prices, "cost", lambda *a, **k: 0.3)    # two model calls: a $0.60 review
+
+    assert main(["promote", "--model", RELEASE_MODEL]) == 0     # the old head gets its review
+
+    reviews = _release_reviews(home)
+    assert len(reviews) == 1
+    assert (reviews[0]["head"], reviews[0]["outcome"]) == (old, "hold")
+    body = _github(fake_gh)["prs"][TRUNK]["body"]
+    assert _section_lines(body, "Release review")[0] == \
+        f"**HOLD** at {old[:12]} · {RELEASE_MODEL} · $0.60"      # ...rendered as **HOLD**
+    assert _section_lines(body, "Release notes") == ["- `alpha` holds this release back."]
+
+    # the trunk moves, and the release branch takes a hotfix: the recorded review is of an older head
+    _commit_on_origin(board, TRUNK, "Move the trunk forward", "next.txt", "the trunk moved\n")
+    new = _remote_tip(board, TRUNK)
+    _hotfix(board)
+
+    assert main(["promote", "--no-review"]) == 0        # --no-review: written with no review run
+
+    assert specs == [RELEASE_MODEL]                     # the release role never ran
+    assert len(_release_reviews(home)) == 1             # ...and nothing more was recorded
+    body = _github(fake_gh)["prs"][TRUNK]["body"]
+    warning = (f"{RELEASE} has 1 commits {TRUNK} lacks: merge {RELEASE} into {TRUNK} "
+               "so the promotion stays a clean merge")
+    assert body.lstrip().splitlines()[0].strip() == warning      # the warning still comes first
+    sections = _sections(body)
+    assert list(sections) == ["Release review", "alpha", "beta", "Other commits", "Merge with history"]
+    assert sections["Release review"] == [
+        f"Not reviewed at {new[:12]}: the last review was of {old[:12]}. "
+        "Run factory promote to review this head."]
+    assert "Release notes" not in sections              # the older review's notes are not reused
+    assert [line.removeprefix("- ") for line in sections["Other commits"]] == \
+        [DIRECT_COMMIT, "Move the trunk forward"]
+    assert body.rstrip().endswith(MERGE_SENTENCE)
+
+    # --dry-run prints the same body, from whatever review the board records — no agent either
+    before = _github(fake_gh)
+    capsys.readouterr()
+    assert main(["promote", "--dry-run"]) == 0
+    out = capsys.readouterr()
+    assert specs == [RELEASE_MODEL]
+    assert (f"Not reviewed at {new[:12]}: the last review was of {old[:12]}. "
+            "Run factory promote to review this head.") in out.out + out.err
+    assert _github(fake_gh)["prs"] == before["prs"]      # nothing opened or changed
+
+
+def test_a_failed_release_review_still_writes_the_pr_and_exits_1(
+        board, home, fake_gh, monkeypatch, capsys):
+    """A review that ends without a verdict, or whose run fails, still writes the PR: the body's
+    Release review section says the review failed at the head and why, and promote prints the same
+    reason to stderr and exits 1. Each failure is recorded on the board — and never reused, so the
+    next promote runs the release role again."""
+    _promote_by_hand(board, fake_gh)                  # alpha-t01 is on main already: not promoted again
+    head = _remote_tip(board, TRUNK)
+    monkeypatch.setattr(agents, "MODEL_RETRY", {"max_retries": 1, "initial_delay": 0.0})
+    specs = _scripted_release(monkeypatch, [], error=True)       # the release model blows up
+
+    assert main(["promote", "--model", RELEASE_MODEL]) == 1
+
+    assert specs == [RELEASE_MODEL]                              # the release role ran, and failed
+    text = capsys.readouterr()
+    assert "release review failed: the release model blew up" in text.err
+    reviews = _release_reviews(home)
+    assert len(reviews) == 1
+    assert (reviews[0]["head"], reviews[0]["outcome"]) == (head, "error")
+    state = _github(fake_gh)
+    created = [c for c in state["calls"] if c[:2] == ["pr", "create"]]
+    assert len(created) == 1                                     # the PR was still written
+    body = state["prs"][TRUNK]["body"]
+    assert _section_lines(body, "Release review")[0] == \
+        f"Release review failed at {head[:12]}: the release model blew up"
+    assert set(_promoted(body)) == {"alpha-t04", "alpha-t02", "beta-t01"}    # the rest as ever
+    assert body.rstrip().endswith(MERGE_SENTENCE)
+
+    # a review without a verdict fails the same way — and a failed review is never reused
+    report = _release_report(notes=("nothing decided yet",),
+                             findings=("src/one.txt:1: a finding without a verdict [minor]",),
+                             verdict=None)
+    specs = _scripted_release(monkeypatch, [call("git_diff", stat=True), AIMessage(report)])
+
+    assert main(["promote", "--model", RELEASE_MODEL]) == 1
+
+    assert specs == [RELEASE_MODEL]                    # the failed review was not reused: it ran again
+    text = capsys.readouterr()
+    reviews = _release_reviews(home)
+    assert [row["outcome"] for row in reviews] == ["error", "no_verdict"]
+    state = _github(fake_gh)
+    assert len([p for p in state["prs"].values() if p["base"] == RELEASE]) == 1   # still the one PR
+    body = state["prs"][TRUNK]["body"]
+    failed = re.fullmatch(rf"Release review failed at {re.escape(head[:12])}: (.+)",
+                          _section_lines(body, "Release review")[0])
+    assert failed, body                                 # a reason, not a verdict: the review failed
+    assert f"release review failed: {failed.group(1)}" in text.err
+    assert set(_promoted(body)) == {"alpha-t04", "alpha-t02", "beta-t01"}
+    assert body.rstrip().endswith(MERGE_SENTENCE)
+
+
+def test_land_promotes_without_a_release_review(land_board, home, fake_gh, monkeypatch, capsys):
+    """`factory land`'s promote — the one it runs after a pass that merged — never runs the release
+    role: no review is recorded and no release model is built, and the promotion PR it opens says the
+    head was not reviewed yet. `factory promote --show` then has nothing newer than that to print but
+    its one line saying so."""
+    head = _pr_for(land_board, home, fake_gh, "alpha-t01", "main", "main")
+    _passing_gates(home, "alpha-t01", head)
+    specs = _scripted_release(monkeypatch, [])          # a scripted releaser, should land ever run it
+    _scripted_lander(monkeypatch, "MERGE")
+
+    assert main(["land", "--no-sandbox", "--model", "fake:lander"]) == 0
+
+    assert open_db(home).task("alpha-t01")["status"] == "merged"
+    assert _release_reviews(home) == []                 # land's promote ran no review...
+    assert specs == []                                 # ...and built no release model
+    promotion = _github(fake_gh)["prs"]["main"]         # head the trunk, base land.release
+    assert (promotion["base"], promotion["title"]) == ("release", "Promote main to release: 1 tasks")
+    body = promotion["body"]
+    sections = _sections(body)
+    assert list(sections) == ["Release review", "alpha", "Merge with history"]
+    assert sections["Release review"] == ["Not reviewed yet: run factory promote."]
+    assert "Release notes" not in sections             # nothing was reviewed: no notes to reuse
+    assert "landed by factory land" in _task_line(body, "alpha-t01")
+    assert body.rstrip().endswith(promote.MERGE_INSTRUCTION.format(trunk="main", release="release"))
+
+    assert main(["promote", "--show"]) == 0
+    text = capsys.readouterr()
+    assert "no release review yet" in text.out + text.err
 
 
 # --------------------------------------------------- the land pass fixtures, as tests/test_land.py drives it
