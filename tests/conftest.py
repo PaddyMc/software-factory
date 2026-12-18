@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from fake_docker import fake_docker
+
 TASK = """\
 - id: demo-t01
   goal: "Add the greeting module"
