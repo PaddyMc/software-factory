@@ -6,6 +6,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import re
+import sqlite3
 import subprocess
 
 from . import prbody
@@ -25,6 +27,7 @@ class Promotion:
     url: str | None = None
     warning: str | None = None
     nothing: bool = False
+    review_failed: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,11 +87,57 @@ def _commits(root: Path, trunk: str, release: str) -> list[tuple[str, str]]:
     return commits
 
 
+def _cost(review: sqlite3.Row) -> str:
+    return f"${review['cost_usd']:.2f}" if review["cost_usd"] is not None else "unknown"
+
+
+def _failure_reason(review: sqlite3.Row) -> str:
+    if review["outcome"] == "no_verdict":
+        return "the releaser gave no verdict"
+    return (review["report"] or "").strip() or "the releaser did not finish"
+
+
+def _release_sections(db: DB, trunk: str, release: str, head: str) -> list[str]:
+    """The notes and verdict for this head, or an explicit not-reviewed explanation."""
+    review = db.release_review_at(head)
+    if review is not None and review["outcome"] in ("promote", "hold"):
+        match = re.search(r"(?ms)^## Findings\s*\n(.*?)(?=^## |^VERDICT:|\Z)", review["report"] or "")
+        findings = (match.group(1).strip() if match else "") or "(none)"
+        findings = prbody.cap(findings, prbody.BLOCK_LIMIT, "factory promote --show")
+        verdict = (f"**{review['outcome'].upper()}** at {head[:12]} · "
+                   f"{review['model'] or 'unknown'} · {_cost(review)}")
+        return [f"## Release notes\n\n{review['notes'].strip() or '(none)'}",
+                f"## Release review\n\n{verdict}\n\n{findings}"]
+    if review is not None:
+        return ["## Release review\n\n"
+                f"Release review failed at {head[:12]}: {_failure_reason(review)}"]
+
+    last = db.last_release_review(trunk, release)
+    if last is not None:
+        return ["## Release review\n\n"
+                f"Not reviewed at {head[:12]}: the last review was of {last['head'][:12]}. "
+                "Run factory promote to review this head."]
+    return ["## Release review\n\nNot reviewed yet: run factory promote."]
+
+
+def show(db: DB) -> str:
+    """The newest release review's coordinates and full report, without selecting a promotion."""
+    review = db.conn.execute("SELECT * FROM release_reviews ORDER BY id DESC LIMIT 1").fetchone()
+    if review is None:
+        return "no release review yet"
+    return (f"head: {review['head']}\n"
+            f"outcome: {review['outcome']}\n"
+            f"model: {review['model'] or 'unknown'}\n"
+            f"cost: {_cost(review)}\n\n"
+            f"{review['report'] or ''}").rstrip()
+
+
 def _body(db: DB, tasks: list[tuple[dict, dict]], commits: list[tuple[str, str]],
-          merge_shas: set[str], trunk: str, release: str, warning: str | None) -> str:
+          merge_shas: set[str], trunk: str, release: str, warning: str | None, head: str) -> str:
     sections: list[str] = []
     if warning:
         sections.append(warning)
+    sections.extend(_release_sections(db, trunk, release, head))
 
     # Insertion order is the oldest merge in each plan; each plan's tasks stay oldest first too.
     plans: OrderedDict[str, list[str]] = OrderedDict()
@@ -186,15 +235,38 @@ def select(root: Path, cfg: Config, db: DB, prs: list[dict] | None = None) -> Se
                      brief_tasks=brief_tasks)
 
 
-def run(root: Path, cfg: Config, db: DB, dry_run: bool = False) -> Promotion:
+def run(root: Path, cfg: Config, db: DB, dry_run: bool = False, review: bool = True,
+        model: str | None = None) -> Promotion:
     """Open or update the single trunk-to-release PR, without merging either branch."""
     selection = select(root, cfg, db)
     if selection.nothing:
         return Promotion(warning=selection.warning, nothing=True)
 
+    recorded = db.release_review_at(selection.head)
+    failed = None
+    if review and not dry_run and (recorded is None or recorded["outcome"] not in ("promote", "hold")):
+        # Import lazily: releaser uses this module's selection and brief-task types.
+        from . import releaser
+        previous_id = recorded["id"] if recorded is not None else None
+        error = None
+        try:
+            releaser.review(root, db.path.parent, db, model=model, cfg=cfg, selection=selection)
+        except Exception as e:
+            error = str(e) or type(e).__name__
+        recorded = db.release_review_at(selection.head)
+        if error is not None and (recorded is None or recorded["id"] == previous_id):
+            # Even a failure before the releaser's own run started is a review of this head.
+            db.record_release_review(selection.trunk, selection.release, selection.head, selection.base,
+                                     "error", report=error, model=model)
+            recorded = db.release_review_at(selection.head)
+        if recorded is not None and recorded["outcome"] in ("no_verdict", "error"):
+            failed = _failure_reason(recorded)
+        elif error is not None:
+            failed = error
+
     title = f"Promote {selection.trunk} to {selection.release}: {len(selection.tasks)} tasks"
     body = _body(db, selection.tasks, selection.commits, selection.merge_shas,
-                 selection.trunk, selection.release, selection.warning)
+                 selection.trunk, selection.release, selection.warning, selection.head)
     if dry_run:
         return Promotion(title=title, body=body, warning=selection.warning)
 
@@ -209,4 +281,4 @@ def run(root: Path, cfg: Config, db: DB, dry_run: bool = False) -> Promotion:
         number = url.rstrip("/").rsplit("/", 1)[-1]
         _gh(root, "api", "-X", "PATCH", f"repos/{{owner}}/{{repo}}/pulls/{number}",
             "-f", "title=", "-f", "body=", "-f", f"title={title}", "-f", f"body={body}")
-    return Promotion(title=title, body=body, url=url, warning=selection.warning)
+    return Promotion(title=title, body=body, url=url, warning=selection.warning, review_failed=failed)
