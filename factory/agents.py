@@ -956,3 +956,29 @@ class LangChainRoles:
 
     def verify(self, ctx: Ctx) -> Output:
         return self.step(Step("verify", "verify"), ctx)
+
+
+def run(*, cwd: Path, root: Path, home: Path | None = None, flow: Flow, model: str | None = None,
+        sandbox=None, cfg: Config | None = None, task: Task | None = None, skip_gates: bool = False,
+        log=None, base_ref: str = "", max_attempts: int = 1, message: str | None = None,
+        base_sha: str = "", run_id: int | None = None, step_limit: int | None = None,
+        on_step=None, session=None, test_sha: str | None = None, wt: Path | None = None) -> Output:
+    """Run one role step in an already prepared worktree.
+
+    The releaser has no task contract and no gate loop: it needs the same role machinery as a
+    pipeline step, but owns its worktree and its review ledger. This small adapter keeps those
+    concerns separate. The extra pipeline-shaped arguments are accepted so callers can use one
+    runner interface; only the worktree, role, model, base sha and message affect this one step.
+    """
+    del home, skip_gates, base_ref, max_attempts, run_id, step_limit, on_step, session, test_sha
+    worktree = Path(wt if wt is not None else cwd)
+    step = flow.steps[0]
+    # A release review is a review-shaped flow step to its caller, but uses the dedicated release
+    # role (read-only tools and release verdicts), not the ordinary per-task review role.
+    if step.name in ("release", "releaser") and step.kind != "release":
+        step = Step("release", "release", model=step.model, max_steps=step.max_steps,
+                    loop=step.loop, prove=step.prove, candidates=step.candidates)
+    ctx = Ctx(task=task, worktree=worktree, base_sha=base_sha, attempt=0, sandbox=sandbox,
+              log=log or NullLog())
+    roles = LangChainRoles(Path(root), model_override=model, cfg=cfg)
+    return roles.step(step, ctx, message=message)
