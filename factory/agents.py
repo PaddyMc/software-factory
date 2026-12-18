@@ -26,7 +26,7 @@ from .config import Config
 from .contracts import Task
 from .flows import Flow, Step
 from .log import NullLog, clip
-from .tools import READ_CAP, PathGuard, ToolLog, denied_pattern, diff_tool, read_tools, run_tool, write_tools
+from .tools import READ_CAP, OutputFiles, PathGuard, ToolLog, denied_pattern, diff_tool, read_tools, run_tool, write_tools
 
 OVERRIDE_DIR = ".factory/agents"                 # per-repository prompt overrides, in the main checkout
 ROLE_FILES = {"plan": "planner", "test": "tester", "build": "builder", "review": "reviewer", "verify": "verifier",
@@ -62,6 +62,7 @@ class Ctx:
     # (steps, max_steps, tokens_in, tokens_out, cost_usd | None, refused_tool_calls)
     progress: Callable[..., None] = lambda *a: None
     record: Callable[[dict], None] = lambda event: None                        # full transcript event
+    outputs: Callable[[], Path | None] = lambda: None                          # this run's saved-output directory
 
 
 @dataclass
@@ -818,7 +819,9 @@ class LangChainRoles:
 
     def _kit(self, step: Step, ctx: Ctx) -> tuple[list, str, ToolLog | None]:
         """A step's tools and task message, plus the test or build tool log when needed."""
-        guard = self._guard(ctx)
+        outputs = ctx.outputs()                  # late-bound: role() has opened this run's transcript by now
+        files = OutputFiles(outputs) if outputs is not None else None
+        guard = self._guard(ctx, outputs)
         cap = READ_CAP if "trim" in step.loop else None
         if step.kind == "plan":
             return read_tools(ctx.worktree, guard, cap), f"Plan task {ctx.task.id}.", None
@@ -826,7 +829,7 @@ class LangChainRoles:
             log = ToolLog()
             tools = (read_tools(ctx.worktree, guard, cap)
                      + write_tools(ctx.worktree, guard, log, allowed=self.cfg.test_paths)
-                     + run_tool(ctx.sandbox, log, self.cfg.denied_commands))
+                     + run_tool(ctx.sandbox, log, self.cfg.denied_commands, outputs=files))
             commands = [c for c in ctx.task.verification if verification.is_test_command(c)]
             msg = (f"Write the acceptance tests for task {ctx.task.id}.\n\n# Test paths\n\n"
                    + _bullets(f"`{p}`" for p in self.cfg.test_paths) + "\n\n# Test commands\n\n"
@@ -843,7 +846,7 @@ class LangChainRoles:
         if step.kind == "build":
             log = ToolLog()
             tools = (read_tools(ctx.worktree, guard, cap) + write_tools(ctx.worktree, guard, log)
-                     + run_tool(ctx.sandbox, log, self.cfg.denied_commands))
+                     + run_tool(ctx.sandbox, log, self.cfg.denied_commands, outputs=files))
             msg = f"Implement task {ctx.task.id} (attempt {ctx.attempt}).\n\n# Plan\n\n{ctx.plan}"
             if ctx.test_files:
                 msg += (
@@ -866,15 +869,15 @@ class LangChainRoles:
         if step.kind == "select":
             return read_tools(ctx.worktree, guard, cap), f"Choose a passing candidate for task {ctx.task.id}.", None
         if step.kind == "land":
-            tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha)
+            tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha, outputs=files)
             return tools, f"Review task {ctx.task.id}'s PR at its head. Start with git_diff(stat=True).", None
         if step.kind == "release":
-            tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha)
+            tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha, outputs=files)
             return tools, "Review the promotion. Start with git_diff(stat=True).", None
         if step.kind == "review":
-            tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha)
+            tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha, outputs=files)
             if step.prove:
-                tools += run_tool(ctx.sandbox, ToolLog(), self.cfg.denied_commands)
+                tools += run_tool(ctx.sandbox, ToolLog(), self.cfg.denied_commands, outputs=files)
             msg = f"Review the change for task {ctx.task.id}. Start with git_diff(stat=True)."
             if ctx.review_brief:
                 msg += (
@@ -885,8 +888,9 @@ class LangChainRoles:
                 )
             return tools, msg, None
         if step.kind == "verify":
-            tools = (read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha)
-                     + run_tool(ctx.sandbox, ToolLog(), self.cfg.denied_commands))
+            tools = (read_tools(ctx.worktree, guard, cap)
+                     + diff_tool(ctx.worktree, ctx.base_sha, outputs=files)
+                     + run_tool(ctx.sandbox, ToolLog(), self.cfg.denied_commands, outputs=files))
             msg = f"All gates passed for task {ctx.task.id}. Write the PR report.\n\n# Gates\n\n{ctx.gates}"
             if ctx.reviews:
                 msg += "\n\n# Reviewer reports\n\n" + "\n\n".join(
@@ -937,8 +941,9 @@ class LangChainRoles:
             flag = "⚠ " if content.startswith(("refused", "error")) else ""
             ctx.log(tag, f"← {flag}{m.name}: {clip(content, 160) or '(empty)'}")
 
-    def _guard(self, ctx: Ctx) -> PathGuard:
-        return PathGuard(ctx.worktree, self.cfg.dependency_dirs())
+    def _guard(self, ctx: Ctx, outputs: Path | None = None) -> PathGuard:
+        sources = self.cfg.dependency_dirs() + ((outputs,) if outputs is not None else ())
+        return PathGuard(ctx.worktree, sources)
 
     def plan(self, ctx: Ctx) -> Output:
         return self.step(Step("plan", "plan"), ctx)

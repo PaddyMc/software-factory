@@ -372,9 +372,15 @@ class Pipeline:
     def ctx(self, s: State, **extra) -> Ctx:
         kw = dict(task=self.task, worktree=self.wt, base_sha=self.base_sha, attempt=s.get("attempt", 0),
                   sandbox=self.sandbox, plan=s.get("plan", ""), feedback=s.get("feedback", ""),
-                  log=self._event, progress=self._progress, record=self._record)
+                  log=self._event, progress=self._progress, record=self._record, outputs=self._outputs)
         kw.update(extra)
         return Ctx(**kw)
+
+    def _outputs(self) -> Path | None:
+        """Resolve when the role builds its tools, after role() has opened that run's own transcript."""
+        if self.transcript_dir is None or self.transcript is None:
+            return None
+        return self.transcript.with_suffix(".out")
 
     def _event(self, tag: str, message: str) -> None:
         """Log line + heartbeat/activity in the db, so `factory top` shows what is happening now."""
