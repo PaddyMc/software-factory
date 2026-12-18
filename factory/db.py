@@ -197,6 +197,37 @@ class DB:
             "SELECT * FROM messages WHERE task_id=? AND run_started=? ORDER BY id",
             (task_id, row["started_at"])).fetchall()
 
+    def deliver_messages(self, task_id: str, run_id: int | None, before_step: int) -> list[tuple[str, str]]:
+        """Mark the current run's waiting messages delivered to one agent call, oldest first."""
+        if run_id is None:
+            return []
+        try:
+            # One transaction keeps parallel board connections from delivering the same message twice.
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.task(task_id)
+            if row is None:
+                self.conn.rollback()
+                return []
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE task_id=? AND run_started=? "
+                "AND delivered_at IS NULL AND dropped_at IS NULL ORDER BY id",
+                (task_id, row["started_at"])).fetchall()
+            if rows:
+                self.conn.execute(
+                    "UPDATE messages SET run_id=?, before_step=?, delivered_at=? "
+                    "WHERE task_id=? AND run_started=? AND delivered_at IS NULL AND dropped_at IS NULL",
+                    (run_id, before_step, now(), task_id, row["started_at"]))
+            self.conn.commit()
+            return [(r["sent_at"], r["text"]) for r in rows]
+        except sqlite3.OperationalError as e:
+            self.conn.rollback()
+            if "database is locked" in str(e):
+                return []                    # leave the messages waiting for the next model call
+            raise
+        except Exception:
+            self.conn.rollback()
+            raise
+
     # ------------------------------------------------------------ runs
 
     def start_run(self, task_id: str, role: str, attempt: int, model: str | None = None,
