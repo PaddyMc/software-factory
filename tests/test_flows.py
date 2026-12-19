@@ -451,3 +451,42 @@ def test_factory_prompt_prints_a_flow_step(repo, monkeypatch, capsys):
     assert "reviewer.md" in capsys.readouterr().out
     assert main(["prompt", "second-review"]) == 2                                # no such step in the config's flow
     assert main(["prompt", "nope", "--flow", "careful"]) == 2
+
+
+def test_a_security_step_goes_with_the_review_steps():
+    # flows.KINDS gains `security`, and the order rule is [plan]? [test]? build+ (review | security | gates)* [verify]?
+    assert "security" in F.KINDS
+    flow = F.parse_flow("f", ["plan", "build", "security", "review", "gates", "verify"])
+    assert [(s.kind, s.name) for s in flow.steps] == [
+        ("plan", "plan"), ("build", "build"), ("security", "security"), ("review", "review"),
+        ("gates", "gates"), ("verify", "verify")]
+    assert [s.kind for s in F.parse_flow("f", ["plan", "build", "gates", "security", "review", "verify"]).steps] == [
+        "plan", "build", "gates", "security", "review", "verify"]     # gates may still come first
+
+    # a security step takes a review step's options, minus prove
+    flow = F.parse_flow("f", [
+        "plan", "build",
+        {"kind": "security", "name": "audit", "model": "fake:security", "max_steps": 9,
+         "loop": ["trim", "map", "nudge"]},
+        "review", "gates", "verify",
+    ])
+    assert flow.steps[2] == F.Step("audit", "security", model="fake:security", max_steps=9,
+                                  loop=("trim", "map", "nudge"))
+    with pytest.raises(F.ConfigError) as err:
+        F.parse_flow("f", ["build", {"kind": "security", "loop": ["resume"]}])
+    assert "flows.f.security" in str(err.value)                    # loop takes trim, map and nudge only
+
+    # `prove` on a security step is refused, naming the flow and the step
+    with pytest.raises(F.ConfigError) as err:
+        F.parse_flow("f", ["build", {"kind": "security", "prove": True}])
+    assert "flows.f.security" in str(err.value) and "prove" in str(err.value)
+
+    # like a review step, it goes after the build steps
+    with pytest.raises(F.ConfigError) as err:
+        F.parse_flow("f", [{"kind": "security"}, "build"])
+    assert "flows.f" in str(err.value) and "build" in str(err.value)
+
+    # a flow without a gates step gets one after its last review or security step
+    assert [s.kind for s in F.parse_flow("f", ["plan", "build", "review", "security", "verify"]).steps] == [
+        "plan", "build", "review", "security", "gates", "verify"]
+    assert [s.kind for s in F.parse_flow("f", ["build", "security"]).steps] == ["build", "security", "gates"]

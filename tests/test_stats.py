@@ -230,3 +230,35 @@ def test_stats_command_prints_tables_and_json(home, capsys):
     assert "no runs in the window" in capsys.readouterr().out
     assert main(["stats", "--since", "nope"]) == 2
     assert "FAIL --since: not an ISO date: 'nope'" in capsys.readouterr().err
+
+
+def test_stats_report_the_security_changes_rate(home, capsys):
+    """`factory stats` reports a security CHANGES rate over security runs, next to the reviewer
+    CHANGES rate, which still counts only review runs."""
+    db = open_db(home)
+    _task(db, "t1")
+    _run(db, "t1", "build", 1, "committed")
+    _run(db, "t1", "security", 1, "APPROVE (1 below threshold)", step="security")
+    _run(db, "t1", "review", 1, "APPROVE")
+    _task(db, "t2")
+    _run(db, "t2", "build", 1, "committed")
+    _run(db, "t2", "security", 1, "CHANGES (1 blocking)", step="security")
+    _run(db, "t2", "build", 2, "committed")
+    _run(db, "t2", "security", 2, "CHANGES (unparsed)", step="security")
+    _run(db, "t2", "build", 3, "committed")
+    _run(db, "t2", "security", 3, "APPROVE", step="security")
+    _run(db, "t2", "review", 1, "CHANGES")
+    db.close()
+
+    assert main(["stats", "--json"]) == 0
+    summary = json.loads(capsys.readouterr().out)["summary"]
+    assert summary["security_changes_rate"] == {"numerator": 2, "denominator": 4, "rate": 0.5}
+    assert summary["reviewer_changes_rate"] == {"numerator": 1, "denominator": 2, "rate": 0.5}
+
+    assert main(["stats"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    security_line = next(line for line in lines if "security CHANGES rate" in line)
+    reviewer_line = next(line for line in lines if "reviewer CHANGES rate" in line)
+    assert "50% (2/4)" in security_line
+    assert "50% (1/2)" in reviewer_line
+    assert abs(lines.index(security_line) - lines.index(reviewer_line)) <= 2   # next to the reviewer rate

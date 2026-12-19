@@ -11,7 +11,9 @@ import shutil
 import pytest
 
 from factory import agents
+from factory import pipeline
 from factory import prbody
+from factory import security
 from factory.cli import main
 from factory.db import open_db
 from factory.pipeline import fixture_checks
@@ -3100,3 +3102,382 @@ def test_sync_warns_about_plan_flows_that_match_no_plan(factory_repo, home, caps
     assert "warning: plan_flows names ghost, which matches no plan" in said
     assert "warning: plan_flows names missing, which matches no plan" in said
     assert "warning: plan_flows names demo" not in said          # `demo` is the plan it loaded
+
+
+# ---------------------------------------------- a security step in a flow (security-review-t05)
+
+
+SECURITY_PROMPT = ("---\nmodel: fake:security\nmax_steps: 20\n---\n"
+                   "You are the SECURITY REVIEWER for one task. Judge the security of the change.\n")
+
+BLOCKING = """## Findings
+
+1. [high] [confidence: high] src/greet.txt:1 — the greeting is written without escaping
+   Exploit: a crafted plan text changes what the file holds
+   Fix: escape the greeting before writing it
+2. [medium] [confidence: low] src/greet.txt:3 — a line number is read from the diff
+   Fix: validate the line number
+3. [critical] [confidence: high] crates/e2e/tests/greet.rs:4 — the e2e test shells out to the diff
+   Exploit: a crafted diff runs its own commands in the sandbox
+   Fix: stop running commands from the diff
+
+## Notes
+
+Nothing else stood out.
+"""
+
+BELOW_THRESHOLD = """## Findings
+
+1. [medium] [confidence: high] src/greet.txt:1 — the greeting is written without escaping
+   Fix: escape the greeting before writing it
+2. [low] [confidence: medium] docs/sessions/2026-10-09.md:2 — the session log quotes a raw command
+   Exploit: quoting the command as-is could mislead a later reader
+   Fix: link the command instead of pasting it
+"""
+
+CLEAN = "## Findings\n\nNone.\n"
+
+GUARDED_TASK = """- id: demo-t04
+  goal: Add the demo CI workflow at .github/workflows/ci.yml
+  spec_refs: []
+  depends_on: []
+  non_goals: []
+  acceptance: ["The .github/workflows/ci.yml workflow runs unittest"]
+  verification: ["grep -q unittest .github/workflows/ci.yml"]
+  risk: low
+"""
+
+
+def _security_flow(repo, flow_line="  default: [plan, build, security, review, gates, verify]",
+                  prompt="security"):
+    """Give the demo repo a security step among its post-build steps, with a prompt of its own."""
+    (repo / ".factory/agents" / f"{prompt}.md").write_text(SECURITY_PROMPT)
+    (repo / ".factory/config.yaml").write_text(DEMO_CONFIG.replace(
+        "  default: [plan, build, review, gates, verify]", flow_line))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qam", "a security step joins the review steps")
+    git(repo, "push", "-q", "origin", "main")
+
+
+def _security_blocks_once(monkeypatch, plays, report):
+    """The security step sends the build back once: its script plays `report` on the first attempt
+    and the clean `None.` report on every later one, so the run can converge on a PR."""
+    real = pipeline.Pipeline.attempt
+
+    def attempt(self, s):
+        if s.get("attempt", 0) >= 1:
+            plays["SECURITY"] = [call("git_diff", stat=True), AIMessage(CLEAN)]
+        return real(self, s)
+
+    monkeypatch.setattr(pipeline.Pipeline, "attempt", attempt)
+
+
+def _sec_body(fake_gh, task_id="demo-t01"):
+    return json.loads(fake_gh.read_text())["prs"][f"factory/{task_id}"]["body"]
+
+
+def _sec_section(body):
+    """The PR's `## Security` section, which sits between What to check and the Checks paragraph."""
+    assert body.index("## What to check") < body.index("## Security") < body.index("## Checks")
+    return body.split("## Security\n\n", 1)[1].split("## Checks", 1)[0].strip("\n")
+
+
+def _sec_task_message(run):
+    """The task message (the human event) a run was started with."""
+    events = [json.loads(line) for line in open(run["transcript"])]
+    return next(event["content"] for event in events if event["type"] == "human")
+
+
+def test_a_blocking_security_finding_sends_back_only_the_blocking_findings(factory_repo, home, fake_gh,
+                                                                           monkeypatch, capsys):
+    _security_flow(factory_repo)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["SECURITY"] = [call("git_diff", stat=True), AIMessage(BLOCKING)]
+    _security_blocks_once(monkeypatch, plays, BLOCKING)
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["attempts"] == 2
+    assert [(r["role"], r["outcome"]) for r in db.runs("demo-t01")] == [
+        ("plan", "done"),
+        ("build", "committed"),
+        ("security", "CHANGES (2 blocking)"),
+        ("build", "no-changes"),
+        ("security", "APPROVE"),
+        ("review", "APPROVE"),
+        ("verify", "pass"),
+        ("verify", "report"),
+        ("pr", "opened"),
+    ]
+    security = [r for r in db.runs("demo-t01") if r["role"] == "security"]
+    assert [r["step"] for r in security] == ["security", "security"]
+    assert "Exploit: a crafted diff runs its own commands in the sandbox" in security[0]["report"]
+
+    # the next attempt's feedback starts with the blocking findings, and only those
+    feedback = _sec_task_message([r for r in db.runs("demo-t01") if r["role"] == "build"][-1])
+    feedback = feedback.split("# Feedback to address first\n\n", 1)[1]
+    assert feedback.startswith("Security reviewer found 2 blocking issue(s):")
+    for line in ("[high] [confidence: high] src/greet.txt:1 — the greeting is written without escaping",
+                 "Exploit: a crafted plan text changes what the file holds",
+                 "Fix: escape the greeting before writing it",
+                 "[critical] [confidence: high] crates/e2e/tests/greet.rs:4 — the e2e test shells out to the diff",
+                 "Exploit: a crafted diff runs its own commands in the sandbox",
+                 "Fix: stop running commands from the diff"):
+        assert line in feedback
+    assert "a line number is read from the diff" not in feedback   # the below-threshold finding stays out
+    assert "Nothing else stood out" not in feedback                # and so does the report's notes
+
+    # the run is recorded under its step's name, and the CLI reads it back
+    capsys.readouterr()
+    assert main(["show", "demo-t01", "--role", "security"]) == 0
+    shown = capsys.readouterr().out
+    assert "## security #1 — CHANGES (2 blocking)" in shown
+    assert "stop running commands from the diff" in shown
+    assert main(["trace", "demo-t01", "--role", "security"]) == 0
+    assert main(["transcript", "demo-t01", "--role", "security"]) == 0
+
+    # the last run on the pushed candidate is clean: the PR's Security section says so
+    body = _sec_body(fake_gh)
+    assert _sec_section(body) == "Nothing flagged."
+    assert "Reviewed by security: APPROVE." in body
+    db.close()
+
+
+def test_findings_below_the_threshold_go_to_the_prs_security_section(factory_repo, home, fake_gh, monkeypatch):
+    _security_flow(factory_repo)
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["SECURITY"] = [call("git_diff", stat=True), AIMessage(BELOW_THRESHOLD)]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["attempts"] == 1      # below the threshold: no rework
+    security = [r for r in db.runs("demo-t01") if r["role"] == "security"]
+    assert [(r["step"], r["outcome"]) for r in security] == [("security", "APPROVE (2 below threshold)")]
+
+    body = _sec_body(fake_gh)
+    section = _sec_section(body)
+    assert [line for line in section.splitlines() if line.strip()] == [
+        "- [medium] [confidence: high] src/greet.txt:1 — the greeting is written without escaping",
+        "- [low] [confidence: medium] docs/sessions/2026-10-09.md:2 — the session log quotes a raw command",
+    ]                     # one bullet per finding: severity, confidence, location and title, nothing else
+    assert "Reviewed by security: APPROVE (2 below threshold)." in body
+    assert "**Flow** `default`: plan, build, security, review, gates, verify" in body
+
+    # the full report rides along after the reviewer blocks, capped and folded like they are
+    assert body.index("<summary>Reviewer report (review)</summary>") < body.index(
+        "<summary>Security report (security)</summary>")
+    block = body.split("<summary>Security report (security)</summary>", 1)[1].split("</details>", 1)[0]
+    assert "Exploit: quoting the command as-is could mislead a later reader" in block
+
+    # the verifier sees the security step's report under its name, with the reviewer reports
+    verify = next(r for r in db.runs("demo-t01") if r["role"] == "verify" and r["outcome"] == "report")
+    message = _sec_task_message(verify)
+    assert "# Reviewer reports" in message
+    assert message.index("# Reviewer reports") < message.index("## security")
+    assert "quoting the command as-is could mislead a later reader" in message
+    assert "VERDICT: APPROVE" in message
+    db.close()
+
+
+def test_an_unparsed_security_report_sends_the_build_back(factory_repo, home, fake_gh, monkeypatch):
+    _security_flow(factory_repo)
+    unparsed = "The change is small and contained; nothing to flag here."
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["SECURITY"] = [call("git_diff", stat=True), AIMessage(unparsed)]
+    _security_blocks_once(monkeypatch, plays, unparsed)
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["attempts"] == 2
+    security = [r for r in db.runs("demo-t01") if r["role"] == "security"]
+    assert [r["outcome"] for r in security] == ["CHANGES (unparsed)", "APPROVE"]
+
+    # a report with no findings section counts as CHANGES at once: no reask event in its transcript
+    events = [json.loads(line) for line in open(security[0]["transcript"])]
+    assert [event["type"] for event in events].count("reask") == 0
+
+    # the next attempt's feedback says the report had no findings section and gives the report
+    feedback = _sec_task_message([r for r in db.runs("demo-t01") if r["role"] == "build"][-1])
+    feedback = feedback.split("# Feedback to address first\n\n", 1)[1]
+    assert "nothing to flag here" in feedback          # the report itself, capped
+    assert "findings" in feedback.lower()             # why it counts as rejected: no findings section
+    assert "blocking issue" not in feedback            # not the blocking-findings shape
+    db.close()
+
+
+def test_a_ci_fix_runs_the_flows_security_step(factory_repo, home, fake_gh, monkeypatch):
+    _security_flow(factory_repo)
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    old = open_db(home).task("demo-t01")["candidate_sha"]
+
+    _ci_says(fake_gh, "factory/demo-t01", old, FMT, logs={"22": FMT_LOG})
+    assert main(["status", "--refresh"]) == 0
+    assert open_db(home).task("demo-t01")["status"] == "ci_failed"
+
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("write_file", path="src/greet.txt", content="hello, world\n"),
+                        AIMessage("Fixed the greeting CI expects.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    assert db.task("demo-t01")["status"] == "pr_open"
+    runs = [(r["role"], r["outcome"]) for r in db.runs("demo-t01")]
+    assert runs[runs.index(("pr", "opened")) + 1:] == [
+        ("ci", "failing"), ("build", "committed"), ("security", "APPROVE"), ("review", "APPROVE"),
+        ("verify", "pass"), ("verify", "report"), ("pr", "opened")]
+    security = [r for r in db.runs("demo-t01") if r["role"] == "security"]
+    assert [r["step"] for r in security] == ["security", "security"]   # it runs on the rework entry too
+    assert _sec_section(_sec_body(fake_gh)) == "Nothing flagged."
+    db.close()
+
+
+def test_a_conflict_resolution_runs_the_flows_security_step(factory_repo, home, fake_gh, monkeypatch):
+    _security_flow(factory_repo)
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    new_main = _push_to_main(factory_repo, "src/greet.txt", "hi there\n", "other work (#7)")
+    _github_says(fake_gh, "factory/demo-t01", mergeable="CONFLICTING")
+    assert main(["status", "--refresh"]) == 0
+    assert open_db(home).task("demo-t01")["status"] == "conflict"
+
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("read_file", path="src/greet.txt"),
+                        call("write_file", path="src/greet.txt", content="hi there\nhello\n"),
+                        AIMessage("Kept main's line and re-applied the greeting.\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["base_sha"] == new_main
+    runs = [(r["role"], r["outcome"]) for r in db.runs("demo-t01")]
+    assert runs[runs.index(("pr", "opened")) + 1:] == [
+        ("resolve", "committed"), ("security", "APPROVE"), ("review", "APPROVE"),
+        ("verify", "pass"), ("verify", "report"), ("pr", "opened")]
+    security = [r for r in db.runs("demo-t01") if r["role"] == "security"]
+    assert [r["step"] for r in security] == ["security", "security"]
+    db.close()
+
+
+def test_a_human_review_rework_runs_the_flows_security_step(factory_repo, home, fake_gh, monkeypatch):
+    _security_flow(factory_repo, "  default: [plan, build, {kind: security, name: audit}, review, gates, verify]",
+                   prompt="audit")
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    old = open_db(home).task("demo-t01")["candidate_sha"]
+
+    _reviews_say(fake_gh, "factory/demo-t01", old, _review(1, "alice", "CHANGES_REQUESTED", "Please be careful here."))
+    _inline_comments(fake_gh, "factory/demo-t01", _inline(1, "src/greet.txt", 1, "capitalize the greeting and add a note"))
+    assert main(["status", "--refresh"]) == 0
+    assert open_db(home).task("demo-t01")["status"] == "changes_requested"
+
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [call("write_file", path="src/greet.txt", content="hello, world\n"),
+                        AIMessage("Addressed the greeting as requested\nRESULT: DONE")]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    assert db.task("demo-t01")["status"] == "pr_open"
+    runs = [(r["role"], r["outcome"]) for r in db.runs("demo-t01")]
+    assert runs[runs.index(("pr", "opened")) + 1:] == [
+        ("human_review", "changes_requested"), ("build", "committed"), ("security", "APPROVE"),
+        ("review", "APPROVE"), ("verify", "pass"), ("verify", "report"), ("pr", "opened")]
+    security = [r for r in db.runs("demo-t01") if r["role"] == "security"]
+    assert [r["step"] for r in security] == ["audit", "audit"]
+
+    # the security step judges security only: the human review brief stays with the builder and the reviewer
+    sent = open(security[-1]["transcript"]).read()
+    assert "# Address review" not in sent and "capitalize the greeting" not in sent
+
+    body = _sec_body(fake_gh)
+    assert "<summary>Security report (audit)</summary>" in body
+    assert "Reviewed by audit: APPROVE." in body
+    assert _sec_section(body) == "Nothing flagged."
+    db.close()
+
+
+def test_a_security_step_not_named_security_is_named_in_the_feedback(factory_repo, home, fake_gh, monkeypatch):
+    _security_flow(factory_repo, "  default: [plan, build, {kind: security, name: audit}, review, gates, verify]",
+                   prompt="audit")
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["SECURITY"] = [call("git_diff", stat=True), AIMessage(BLOCKING)]
+    _security_blocks_once(monkeypatch, plays, BLOCKING)
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    assert db.task("demo-t01")["status"] == "pr_open" and db.task("demo-t01")["attempts"] == 2
+    security = [r for r in db.runs("demo-t01") if r["role"] == "security"]
+    assert [(r["step"], r["outcome"]) for r in security] == [
+        ("audit", "CHANGES (2 blocking)"), ("audit", "APPROVE")]
+    feedback = _sec_task_message([r for r in db.runs("demo-t01") if r["role"] == "build"][-1])
+    feedback = feedback.split("# Feedback to address first\n\n", 1)[1]
+    assert feedback.startswith("Security reviewer `audit` found 2 blocking issue(s):")
+    assert "Exploit: a crafted diff runs its own commands in the sandbox" in feedback
+    assert "a line number is read from the diff" not in feedback
+    db.close()
+
+
+def test_the_pr_security_section_caps_its_findings(factory_repo, home, fake_gh, monkeypatch):
+    _security_flow(factory_repo)
+    words = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+             "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+             "nineteen", "twenty", "twenty-one", "twenty-two", "twenty-three", "twenty-four",
+             "twenty-five"]
+    many = "## Findings\n\n1. [low] [confidence: low] src/greet.txt — " + "pad " * 90 + "the long one\n"
+    many += "".join(f"{i}. [low] [confidence: low] src/greet.txt — filler {name}\n"
+                    for i, name in enumerate(words[1:], 2))
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["SECURITY"] = [call("git_diff", stat=True), AIMessage(many)]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    security = [r for r in db.runs("demo-t01") if r["role"] == "security"]
+    assert security[0]["outcome"] == "APPROVE (25 below threshold)"
+    section = _sec_section(_sec_body(fake_gh))
+    bullets = [line for line in section.splitlines() if line.startswith("- [")]
+    assert len(bullets) == security.PR_FINDINGS == 20     # at most security.PR_FINDINGS bullets
+    assert len(bullets[0]) == 300                        # the long finding is cut at 300 characters
+    assert "filler twenty" in section                    # the first twenty findings are listed
+    assert "filler twenty-one" not in section            # the rest are only counted
+    rest = [line for line in section.splitlines() if line.strip() and not line.startswith("- [")]
+    assert rest and any("5" in line or "five" in line.lower() for line in rest)
+    db.close()
+
+
+def test_a_pr_touching_guarded_paths_names_them_in_its_security_section(factory_repo, home, fake_gh, monkeypatch):
+    (factory_repo / ".factory/config.yaml").write_text(DEMO_CONFIG
+                                                       + "security:\n  threat_model: docs/spec/07-spec.txt\n")
+    (factory_repo / "docs/plans/demo/demo.md").write_text(plan_text(TASK + "\n" + GUARDED_TASK))
+    git(factory_repo, "add", "-A")
+    git(factory_repo, "commit", "-qam", "a task that changes a guarded path")
+    git(factory_repo, "push", "-q", "origin", "main")
+
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [
+        call("write_file", path=".github/workflows/ci.yml",
+             content="name: ci\non: [push]\njobs:\n  test:\n    steps:\n      - run: python -m unittest\n"),
+        call("write_file", path="crates/e2e/tests/workflow.rs",
+             content="#[test]\nfn ci_workflow_is_named() { assert!(true); }\n"),
+        call("write_file", path="docs/sessions/2026-10-09.md", content="- demo-t04: a CI workflow.\n"),
+        AIMessage("Added the workflow.\nRESULT: DONE"),
+    ]
+    _use_model(monkeypatch, plays)
+    assert main(["run", "demo-t04", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    assert open_db(home).task("demo-t04")["status"] == "pr_open"
+    # no security step in this flow: the section is there because the change touches guarded paths
+    section = _sec_section(_sec_body(fake_gh, "demo-t04"))
+    assert [line for line in section.splitlines() if line.strip()] == [
+        "- Guarded paths named by the contract: `.github/workflows/ci.yml`"]
