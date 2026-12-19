@@ -525,10 +525,37 @@ if a[:1] == ["api"]:
         save(); print(json.dumps(s["labels"][-1])); sys.exit(0)
 '''
 
+# release-review-t04: the fake gh also answers the commit status POST the release review check makes:
+# `gh api -X POST repos/{owner}/{repo}/statuses/SHA`, with the state, context, description and
+# target_url fields the check sends. GitHub lists a commit's statuses newest first, so the posted
+# status goes in first among the commit's statuses, which makes /commits/SHA/status return it — the
+# newest run of a context is what a trunk read counts. A test can set `refuse_status_posts` on the
+# state file to make the POST fail with GitHub's message for a token that may not set statuses, to
+# see what the caller does when the status cannot be posted. As the land answers, the chunk matches
+# only the calls named here and falls through to the older answers for everything else.
+
+_FAKE_GH_STATUS_ANSWERS = '''\
+if a[:1] == ["api"]:
+    # a commit status posted (gh api -X POST repos/{owner}/{repo}/statuses/SHA): first among the
+    # commit's statuses, as GitHub lists the newest first, so /commits/SHA/status returns it
+    parts = _api_path(a).split("?", 1)[0].strip("/").split("/")
+    if len(parts) == 5 and parts[3] == "statuses" and _api_verb(a, _api_fields(a)) == "POST":
+        fields = _api_fields(a)
+        if s.get("refuse_status_posts"):
+            save(); print("Resource not accessible by integration", file=sys.stderr); sys.exit(1)
+        entry = {"state": fields.get("state"), "context": fields.get("context"),
+                 "description": fields.get("description"), "target_url": fields.get("target_url")}
+        s.setdefault("commits", {}).setdefault(parts[4], {}).setdefault("statuses", []).insert(0, entry)
+        save(); print(json.dumps(entry)); sys.exit(0)
+'''
+
 assert FAKE_GH.count('if a[:2] == ["pr", "edit"]:') == 1     # the two older handlers the new
 assert FAKE_GH.count('if a[:1] == ["api"]:') == 1            # answers are spliced in front of
 FAKE_GH = FAKE_GH.replace('if a[:2] == ["pr", "edit"]:',
                           _FAKE_GH_LAND_HELPERS + 'if a[:2] == ["pr", "edit"]:', 1)
 FAKE_GH = FAKE_GH.replace('if a[:1] == ["api"]:',
                           _FAKE_GH_LAND_ANSWERS + 'if a[:1] == ["api"]:', 1)
+assert FAKE_GH.count('if a[:2] == ["label", "list"]:') == 1  # the land answers the status answers precede
+FAKE_GH = FAKE_GH.replace('if a[:2] == ["label", "list"]:',
+                          _FAKE_GH_STATUS_ANSWERS + 'if a[:2] == ["label", "list"]:', 1)
 

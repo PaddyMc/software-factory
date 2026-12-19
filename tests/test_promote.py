@@ -467,6 +467,9 @@ def test_dry_run_prints_the_pr_and_changes_nothing(board, fake_gh, capsys):
     assert state["prs"] == before["prs"]                          # nothing opened or changed
     assert not [c for c in state["calls"] if c not in before["calls"] and
                 (c[:2] == ["pr", "create"] or "PATCH" in c or "PUT" in c)]
+    # release-review-t04: --dry-run posts no release review status either — not even the pending
+    # one a PR written without a review of its head would carry
+    assert _status_posts(state, _remote_tip(board, TRUNK)) == []
 
 
 @pytest.mark.parametrize("plan_args", [[], ["--plan", "alpha"]])
@@ -587,6 +590,25 @@ def _release_reviews(home) -> list:
         return db.conn.execute("SELECT * FROM release_reviews ORDER BY id").fetchall()
     finally:
         db.close()
+
+
+def _status_posts(state: dict, sha: str) -> list[dict]:
+    """Every commit status POST the gh double saw on `sha`, oldest first: the `-f` fields the API
+    takes, as `gh api -X POST repos/{owner}/{repo}/statuses/SHA` sends them."""
+    posts = []
+    for call in state["calls"]:
+        path = next((a for a in call if str(a).startswith("repos/") and f"/statuses/{sha}" in str(a)),
+                    None)
+        if path is None or call[0] != "api":
+            continue
+        assert path == f"repos/{{owner}}/{{repo}}/statuses/{sha}" and "POST" in call, call
+        fields = {}
+        for i, arg in enumerate(call):
+            if arg in ("-f", "--field", "-F", "--raw-field") and "=" in call[i + 1]:
+                key, value = call[i + 1].split("=", 1)
+                fields[key] = value
+        posts.append(fields)
+    return posts
 
 
 def test_promote_by_hand_reviews_the_head_once_and_opens_the_pr_with_it(
@@ -747,6 +769,12 @@ def test_a_failed_release_review_still_writes_the_pr_and_exits_1(
     created = [c for c in state["calls"] if c[:2] == ["pr", "create"]]
     created = [c for c in created if c not in before["calls"]]
     assert len(created) == 1                                     # the PR was still written
+    # release-review-t04: and that head carries the status that says the review failed, pointing
+    # at the PR — the same error status a review that ends without a verdict posts
+    failed_status = {"state": "error", "context": "release review",
+                     "description": "release review failed: run factory promote again",
+                     "target_url": state["prs"][TRUNK]["url"]}
+    assert _status_posts(state, head) == [failed_status]
     body = state["prs"][TRUNK]["body"]
     assert _section_lines(body, "Release review")[0] == \
         f"Release review failed at {head[:12]}: the release model blew up"
@@ -767,6 +795,7 @@ def test_a_failed_release_review_still_writes_the_pr_and_exits_1(
     assert [row["outcome"] for row in reviews] == ["error", "no_verdict"]
     state = _github(fake_gh)
     assert len([p for p in state["prs"].values() if p["base"] == RELEASE]) == 1   # still the one PR
+    assert _status_posts(state, head) == [failed_status, failed_status]    # posted again, not reused
     body = state["prs"][TRUNK]["body"]
     failed = re.fullmatch(rf"Release review failed at {re.escape(head[:12])}: (.+)",
                           _section_lines(body, "Release review")[0])
@@ -801,9 +830,162 @@ def test_land_promotes_without_a_release_review(land_board, home, fake_gh, monke
     assert "landed by factory land" in _task_line(body, "alpha-t01")
     assert body.rstrip().endswith(promote.MERGE_INSTRUCTION.format(trunk="main", release="release"))
 
+    # release-review-t04: and it leaves the trunk's new head pending, the status that says so, with
+    # the promotion PR as what it points at
+    landed = _remote_tip(land_board, "main")
+    assert _status_posts(_github(fake_gh), landed) == [{
+        "state": "pending", "context": "release review",
+        "description": "not reviewed: run factory promote", "target_url": promotion["url"]}]
+
     assert main(["promote", "--show"]) == 0
     text = capsys.readouterr()
     assert "no release review yet" in text.out + text.err
+
+
+def test_land_logs_a_release_review_status_it_cannot_post(land_board, home, fake_gh, monkeypatch, capsys):
+    """A status land's promote cannot post stops no pass (release-review-t04): the merge stands, the
+    promotion PR is written, the failure is logged with its reason, and the pass exits 0 — the head
+    simply carries no release review status at all."""
+    head = _pr_for(land_board, home, fake_gh, "alpha-t01", "main", "main")
+    _passing_gates(home, "alpha-t01", head)
+    _scripted_lander(monkeypatch, "MERGE")
+    state = _github(fake_gh)
+    state["refuse_status_posts"] = True          # GitHub refusing the POST, as a token without the
+    fake_gh.write_text(json.dumps(state))        # permission to set statuses does
+    capsys.readouterr()
+
+    assert main(["land", "--no-sandbox", "--model", "fake:lander"]) == 0
+
+    assert open_db(home).task("alpha-t01")["status"] == "merged"
+    text = capsys.readouterr()
+    assert "couldn't set the release review status:" in text.out + text.err
+    assert "Resource not accessible by integration" in text.out + text.err
+    state = _github(fake_gh)
+    promotion = state["prs"]["main"]             # the PR was written before the POST failed
+    assert (promotion["base"], promotion["title"]) == ("release", "Promote main to release: 1 tasks")
+    landed = _remote_tip(land_board, "main")
+    assert _status_posts(state, landed) == [{    # the POST was attempted, as land's promote makes it ...
+        "state": "pending", "context": "release review",
+        "description": "not reviewed: run factory promote", "target_url": promotion["url"]}]
+    assert "statuses" not in state.get("commits", {}).get(landed, {})   # ... but nothing was stored
+
+
+def test_promote_sets_the_release_review_status_on_the_head(
+        board, home, fake_gh, monkeypatch, capsys):
+    """The review's commit status, for main's branch protection to require (release-review-t04):
+    `factory promote` posts it on the trunk head through gh api -X POST
+    repos/{owner}/{repo}/statuses/SHA — context `release review`, the promotion PR's URL as its
+    target — PROMOTE as success, HOLD as failure with the number of blocker and major findings, a
+    review that failed as error, and a PR written without a review of its head (`--no-review`, as
+    factory land's promote writes it) as pending. A reused review posts its status again, --dry-run
+    posts nothing, and a status that cannot be posted is reported — promote exits 1 — with the head
+    left as the posts that made it set it."""
+    _promote_by_hand(board, fake_gh)     # alpha-t01 is on main already: what's left is what lands next
+    head = _remote_tip(board, TRUNK)
+
+    # HOLD: a blocker, a major and a minor finding — two blocking findings, the minor one not counted
+    hold = _release_report(
+        notes=("`alpha` ships its landing rules.",),
+        findings=("src/one.txt:1: the first finding blocks the release [blocker]",
+                  "src/two.txt:2: the second finding blocks the release too [major]",
+                  "src/three.txt:3: the third finding ships anyway [minor]"),
+        verdict="HOLD")
+    specs = _scripted_release(monkeypatch, [call("git_diff", stat=True), AIMessage(hold)])
+
+    assert main(["promote", "--model", RELEASE_MODEL]) == 0
+
+    url = _github(fake_gh)["prs"][TRUNK]["url"]
+    failure = {"state": "failure", "context": "release review",
+               "description": "HOLD: 2 blocking findings, see the promotion PR", "target_url": url}
+    assert _status_posts(_github(fake_gh), head) == [failure]
+    assert _section_lines(_github(fake_gh)["prs"][TRUNK]["body"], "Release review")[0] \
+        .startswith(f"**HOLD** at {head[:12]}")                    # the PR carries the HOLD too
+    assert "src/two.txt:2: the second finding blocks the release too [major]" in \
+        _github(fake_gh)["prs"][TRUNK]["body"]
+    # the gh double keeps the status first among the head's statuses, as GitHub lists the newest
+    # first, so /commits/SHA/status returns it
+    assert json.loads(_gh(board, "api", f"repos/{{owner}}/{{repo}}/commits/{head}/status")) \
+        ["statuses"] == [failure]
+
+    # a reused review posts its status again: the same head reuses the review, and no model runs
+    assert main(["promote"]) == 0
+    assert specs == [RELEASE_MODEL] and len(_release_reviews(home)) == 1
+    assert _status_posts(_github(fake_gh), head) == [failure, failure]
+
+    # PROMOTE: a fresh head gets a fresh review — success, whatever minor findings it carries
+    _commit_on_origin(board, TRUNK, "Move the trunk forward", "next.txt", "the trunk moved\n")
+    fresh = _remote_tip(board, TRUNK)
+    _scripted_release(monkeypatch, [call("git_diff", stat=True), AIMessage(_release_report(
+        notes=("`alpha` ships its landing rules.",),
+        findings=("src/one.txt:1: a minor finding that ships anyway [minor]",), verdict="PROMOTE"))])
+
+    assert main(["promote", "--model", RELEASE_MODEL]) == 0
+
+    success = {"state": "success", "context": "release review",
+               "description": "PROMOTE: no blocking findings", "target_url": url}
+    assert _status_posts(_github(fake_gh), fresh) == [success]
+
+    # --dry-run posts nothing: not even the review that head already has
+    assert main(["promote", "--dry-run"]) == 0
+    assert _status_posts(_github(fake_gh), fresh) == [success]
+
+    # a review that failed posts error — and promote exits 1
+    _commit_on_origin(board, TRUNK, "Move the trunk forward again", "next2.txt",
+                      "the trunk moved again\n")
+    failing = _remote_tip(board, TRUNK)
+    specs = _scripted_release(monkeypatch, [call("git_diff", stat=True), AIMessage(_release_report(
+        notes=("The releaser reached no verdict.",),
+        findings=("src/one.txt:1: the finding the releaser left unreviewed [major]",), verdict=None))])
+
+    assert main(["promote", "--model", RELEASE_MODEL]) == 1
+
+    error = {"state": "error", "context": "release review",
+             "description": "release review failed: run factory promote again", "target_url": url}
+    assert _status_posts(_github(fake_gh), failing) == [error]
+    assert specs == [RELEASE_MODEL]
+
+    # a PR written without a review of its head — --no-review, as factory land's promote writes
+    # it — posts pending, the status that says what the head lacks
+    _commit_on_origin(board, TRUNK, "Move the trunk once more", "next3.txt",
+                      "the trunk moved once more\n")
+    unreviewed = _remote_tip(board, TRUNK)
+
+    assert main(["promote", "--no-review"]) == 0
+
+    pending = {"state": "pending", "context": "release review",
+               "description": "not reviewed: run factory promote", "target_url": url}
+    assert _status_posts(_github(fake_gh), unreviewed) == [pending]
+
+    # ... and the review of that head posts again: first among the head's statuses, newest first
+    specs = _scripted_release(monkeypatch, [call("git_diff", stat=True), AIMessage(_release_report(
+        notes=("`alpha` ships its landing rules.",),
+        findings=("src/one.txt:1: one major finding blocks the release [major]",), verdict="HOLD"))])
+
+    assert main(["promote", "--model", RELEASE_MODEL]) == 0
+
+    held = {"state": "failure", "context": "release review",
+            "description": "HOLD: 1 blocking findings, see the promotion PR", "target_url": url}
+    assert _status_posts(_github(fake_gh), unreviewed) == [pending, held]
+    assert [s["state"] for s in json.loads(
+        _gh(board, "api", f"repos/{{owner}}/{{repo}}/commits/{unreviewed}/status"))["statuses"]] == \
+        ["failure", "pending"]
+
+    # a status that cannot be posted is reported with its reason, and promote exits 1: the reused
+    # review posts no status, and the head keeps the ones that made it
+    state = _github(fake_gh)
+    state["refuse_status_posts"] = True          # GitHub refusing the POST, as a token without the
+    fake_gh.write_text(json.dumps(state))        # permission to set statuses does
+    capsys.readouterr()
+
+    assert main(["promote"]) == 1
+
+    text = capsys.readouterr()
+    assert "couldn't set the release review status:" in text.out + text.err
+    assert "Resource not accessible by integration" in text.out + text.err
+    assert _status_posts(_github(fake_gh), unreviewed) == [pending, held, held]   # attempted ...
+    assert [s["state"] for s in json.loads(
+        _gh(board, "api", f"repos/{{owner}}/{{repo}}/commits/{unreviewed}/status"))["statuses"]] == \
+        ["failure", "pending"]                                  # ... but nothing was stored
 
 
 # --------------------------------------------------- the land pass fixtures, as tests/test_land.py drives it
