@@ -8,11 +8,13 @@ hidden pytest command whose `-rA` summary the parser grades."""
 
 import copy
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,7 @@ import factory.bench.run as bench_run
 from factory.bench import swe_rebench
 from factory.cli import main
 from factory.db import open_db
+from fake_docker import IMAGE_PATH
 from fake_model import ScriptedModel, call
 from test_bench import BENCH_CASES, _args, _scripted, bench_repo, bench_run_dir, load_results
 
@@ -485,3 +488,777 @@ def test_a_cell_removes_its_containers(bench_repo, tmp_path, monkeypatch, fake_d
     record = _run_cell(bench_repo, monkeypatch, case, _cell_plays(), tmp_path / "error")
     assert record["outcome"] == "error"
     assert set(fake_docker.containers()) - live == set()
+
+
+# external-evals-t03: `factory bench prepare --source FILE --month YYYY-MM --out DIR
+# [--instances ID…]` turns one month of nebius/SWE-rebench-leaderboard rows into checked
+# bench cases, and `factory bench check` runs a prepared case's three checks — template,
+# base and gold — with no mutants. The rows below stand in for the dataset: a fake docker
+# image whose /testbed is a git checkout of the tiny calc repository, a gold patch that
+# fixes calc.add, and a test patch that adds the hidden pytest file plus a data file the
+# hidden command leaves out.
+
+MONTH = "2026-03"
+CREATED_AT = "2026-03-04T10:11:12Z"
+OTHER_MONTH_AT = "2026-02-14T09:08:07Z"
+TEST_CMD = "python -m pytest --no-header -rA --tb=line --color=no -p no:cacheprovider"
+# A test_cmd that deselects test_factory_issue.py (anything whose nodeid has no `hidden`,
+# as the template's one-line test has not) while still running the hidden tests, so only
+# the template check can fail for a row that carries it.
+IGNORE_CMD = TEST_CMD + " -k hidden"
+LONG_INSTANCE = "0b01001001__spectree-64-with-a-very-long-instance-name-abcdefgh"
+PROBLEM = ("### calc.add returns the difference\n\n"
+           "calc.add(a, b) returns TODO <SUM> a - b; it should return the sum of its "
+           "arguments.\n")
+HINTS = "Hint: the fix is one line in calc/__init__.py, in add.\n"
+# What `git ls-files --cached --others --exclude-standard` lists in an image's /testbed:
+# the committed files as the working tree holds them (README dirty), plus the untracked
+# note, and not the ignored build artifact.
+REBENCH_REPO = {
+    ".gitignore": "build/\n__pycache__/\n.pytest_cache/\n",
+    "README.md": "the readme as the image's working tree keeps it\n",
+    "calc/__init__.py": BASE_CALC,
+    "notes/untracked.txt": "an untracked file the image holds\n",
+    "tests/test_calc.py": P2P_TEST,
+}
+# A refused instance, and the words its recorded reason must name.
+REFUSALS = {
+    "demo__parser-7": ("parser",),
+    "demo__noimage-8": ("image", "pull", "docker"),
+    "demo__delete-9": ("delet",),
+    "demo__rename-10": ("renam",),
+    "demo__binary-11": ("binar",),
+    "demo__nof2p-12": ("fail", "pass"),
+    "demo__ghost-13": ("pull",),
+    "demo__notgit-14": ("git", "checkout", "testbed", "repository"),
+    "demo__wrongbase-15": ("base_commit", "base commit", "head", "commit"),
+    "demo__hasfactory-16": (".factory",),
+    "demo__hasplans-17": ("docs/plans", "plan"),
+}
+
+
+def _case_id(instance: str) -> str:
+    """The case id prepare derives from an instance id: `rebench-` plus the instance
+    lowercased with each run of characters outside [a-z0-9] as one hyphen, trimmed from
+    the ends; an id longer than 64 characters keeps its first 55, a hyphen and the first
+    8 hex digits of the instance id's sha256."""
+    ident = "rebench-" + re.sub(r"[^a-z0-9]+", "-", instance.lower()).strip("-")
+    if len(ident) > 64:
+        ident = ident[:55] + "-" + hashlib.sha256(instance.encode()).hexdigest()[:8]
+    return ident
+
+
+def _rebench_image(fake_docker, name, *, pullable=False, conda=False, checkout=True,
+                   solved=False, strays=()):
+    """A fake image whose /testbed is a git checkout (or, without `checkout`, plain
+    files): the tiny calc repository committed, then a dirty README, an untracked note
+    and an ignored build artifact, so `git ls-files --cached --others
+    --exclude-standard` inside it selects exactly what a case's repo must hold, as its
+    working tree holds it. Returns (the image, its HEAD commit)."""
+    img = fake_docker.image(name, pullable=pullable)
+    (img / "PATH").write_text(f"{Path(sys.executable).parent}:{IMAGE_PATH}", encoding="utf-8")
+    testbed = img / "testbed"
+    testbed.mkdir(parents=True, exist_ok=True)
+    for rel, text in {"calc/__init__.py": GOOD_CALC if solved else BASE_CALC,
+                      "tests/test_calc.py": P2P_TEST,
+                      ".gitignore": "build/\n__pycache__/\n.pytest_cache/\n",
+                      "README.md": "the readme as committed\n"}.items():
+        (testbed / rel).parent.mkdir(parents=True, exist_ok=True)
+        (testbed / rel).write_text(text, encoding="utf-8")
+    base = ""
+    if checkout:
+        git(testbed, "init", "-q", "-b", "main")
+        git(testbed, "add", "-A")
+        git(testbed, "commit", "-q", "-m", "base")
+        base = git(testbed, "rev-parse", "HEAD")
+        (testbed / "README.md").write_text(
+            "the readme as the image's working tree keeps it\n", encoding="utf-8")
+        (testbed / "notes").mkdir(exist_ok=True)
+        (testbed / "notes/untracked.txt").write_text(
+            "an untracked file the image holds\n", encoding="utf-8")
+    (testbed / "build").mkdir(parents=True, exist_ok=True)
+    (testbed / "build/artifact.txt").write_text("an ignored file the image holds\n",
+                                                encoding="utf-8")
+    for stray in strays:
+        (testbed / stray).parent.mkdir(parents=True, exist_ok=True)
+        (testbed / stray).write_text("a file the repository already has\n", encoding="utf-8")
+    if conda:  # SWE-bench's conda environment, which a case's config puts on its PATH
+        (img / "opt/miniconda3/envs/testbed/bin").mkdir(parents=True, exist_ok=True)
+    return img, base
+
+
+def _diff(testbed: Path, base: str, mutate, *, staged: bool = False,
+          binary: bool = False) -> str:
+    """A git diff against the base commit, with `mutate` applied in a scratch clone of
+    the image's testbed: `staged` diffs the index (a `git mv` shows its rename), and
+    `binary` writes a patch `git apply` needs --binary for."""
+    with tempfile.TemporaryDirectory(prefix="rebench-patch-") as scratch:
+        work = Path(scratch) / "w"
+        git(Path(scratch), "clone", "-q", str(testbed), str(work))
+        mutate(work)
+        args = ["diff", "--no-color"]
+        args += ["--cached", "--find-renames"] if staged else ["--no-renames"]
+        args += ["--binary"] if binary else []
+        # `git()` strips the diff's trailing newline, which `git apply` calls corrupt.
+        out = git(work, *args, base)
+        return out + "\n"
+
+
+def _binary_patch(testbed: Path, base: str) -> str:
+    """A patch that binary-patches a file, as `git diff --binary` writes one."""
+    def mutate(work: Path):
+        (work / "tests/data.bin").write_bytes(b"\x00\x01\x02png")
+        git(work, "add", "-N", "tests/data.bin")
+    return _diff(testbed, base, mutate, binary=True)
+
+
+def _patches(testbed: Path, base: str, *, calc=GOOD_CALC) -> tuple[str, str]:
+    """(the gold patch, the test patch) against the base: the fix of calc.add, and the
+    hidden pytest file plus a data file the hidden command leaves out."""
+    gold = _diff(testbed, base, lambda work: (work / "calc/__init__.py").write_text(calc))
+
+    def hidden(work: Path):
+        (work / "tests/test_hidden_add.py").write_text(HIDDEN_TEST, encoding="utf-8")
+        (work / "tests/fixtures").mkdir(parents=True, exist_ok=True)
+        (work / "tests/fixtures/expected.json").write_text('{"sum": true}\n', encoding="utf-8")
+        git(work, "add", "-N", "tests/test_hidden_add.py", "tests/fixtures/expected.json")
+
+    return gold, _diff(testbed, base, hidden)
+
+
+def _row(instance, image, base, *, created_at=CREATED_AT, patch, test_patch,
+         fail_to_pass=None, pass_to_pass=None, test_cmd=TEST_CMD,
+         log_parser="parse_log_pytest", hints=HINTS, problem=PROBLEM):
+    """One nebius/SWE-rebench-leaderboard row, with FAIL_TO_PASS and PASS_TO_PASS as
+    lists, or as the JSON-encoded strings the dataset ships."""
+    return {
+        "instance_id": instance,
+        "created_at": created_at,
+        "docker_image": image,
+        "repo": "demo/calc",
+        "base_commit": base,
+        "patch": patch,
+        "test_patch": test_patch,
+        "test_cmd": test_cmd,
+        "FAIL_TO_PASS": list(FAIL_TO_PASS) if fail_to_pass is None else fail_to_pass,
+        "PASS_TO_PASS": list(PASS_TO_PASS) if pass_to_pass is None else pass_to_pass,
+        "problem_statement": problem,
+        "hints_text": hints,
+        "install_config": {"log_parser": log_parser},
+    }
+
+
+def _good_row(fake_docker, instance, *, created_at=CREATED_AT, calc=GOOD_CALC,
+              fail_to_pass=None, pass_to_pass=None, test_cmd=TEST_CMD,
+              log_parser="parse_log_pytest", conda=False, pullable=False, checkout=True,
+              solved=False, strays=(), patch=None, test_patch=None):
+    """A sound row: its image is a git checkout of the base and its patches only add or
+    change files. Returns (the row, its image)."""
+    image = "swerebench/" + re.sub(r"[^a-z0-9.]+", "-", instance.lower())
+    img, base = _rebench_image(fake_docker, image, pullable=pullable, conda=conda,
+                               checkout=checkout, solved=solved, strays=strays)
+    made_gold = made_hidden = ""
+    if patch is None or test_patch is None:
+        made_gold, made_hidden = _patches(img / "testbed", base, calc=calc)
+    return _row(instance, image, base, created_at=created_at,
+                 patch=patch or made_gold, test_patch=test_patch or made_hidden,
+                 fail_to_pass=fail_to_pass, pass_to_pass=pass_to_pass,
+                 test_cmd=test_cmd, log_parser=log_parser), img
+
+
+def _source(path: Path, rows, *, as_list: bool = False) -> Path:
+    """The leaderboard as prepare reads it: JSONL, or one JSON list."""
+    path.write_text(json.dumps(rows, indent=1) if as_list
+                    else "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def _prepare(source, out, month=MONTH, instances=()):
+    """The command the contract names: `factory bench prepare --source FILE --month
+    YYYY-MM --out DIR [--instances ID…]`."""
+    return (["bench", "prepare", "--source", str(source), "--month", month,
+              "--out", str(out)]
+            + [part for instance in instances for part in ("--instances", instance)])
+
+
+def _scalars(node):
+    """Every string and number in a JSON document, wherever it sits."""
+    if isinstance(node, dict):
+        for value in node.values():
+            yield from _scalars(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _scalars(item)
+    elif node is not None:
+        yield node
+
+
+def _lists(node):
+    """Every list of strings in a JSON document, wherever it sits."""
+    if isinstance(node, dict):
+        for value in node.values():
+            yield from _lists(value)
+    elif isinstance(node, list):
+        if node and all(isinstance(item, str) for item in node):
+            yield list(node)
+        for item in node:
+            yield from _lists(item)
+
+
+def _reasons(node):
+    """{instance: reason} wherever a JSON document records a refused or dropped
+    instance: keyed by the instance with the reason as its value or in a mapping under
+    it, or as an object naming both."""
+    found = {}
+
+    def note(instance, reason):
+        if (isinstance(instance, str) and instance and isinstance(reason, str)
+                and reason and instance not in found):
+            found[instance] = reason
+
+    def visit(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, str):
+                    note(key, value)
+                elif isinstance(value, dict):
+                    note(key, value.get("reason"))
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, str) and ": " in item:
+                    left, right = item.split(": ", 1)
+                    note(left.strip(), right.strip())
+                elif isinstance(item, list) and len(item) == 2 \
+                        and all(isinstance(side, str) for side in item):
+                    note(item[0], item[1])
+                elif isinstance(item, dict):
+                    note(next((item[key] for key in ("instance", "instance_id", "id")
+                               if key in item), None),
+                         next((item[key] for key in ("reason", "why") if key in item),
+                              None))
+                    visit(item)
+    visit(node)
+    return found
+
+
+def _manifest_entries(manifest) -> dict:
+    """{case id: entry} from a suite.yaml: keyed at the top level, or under `cases`."""
+    entries = {}
+    if isinstance(manifest, dict):
+        nested = manifest.get("cases")
+        if isinstance(nested, dict):
+            entries.update(nested)
+        elif isinstance(nested, list):
+            for item in nested:
+                if isinstance(item, dict):
+                    ident = item.get("id") or item.get("case") or item.get("name")
+                    if isinstance(ident, str):
+                        entries[ident] = item
+        for key, value in manifest.items():
+            if key != "cases" and isinstance(value, dict):
+                entries.setdefault(key, value)
+    return entries
+
+
+def _snapshot(root: Path) -> dict[str, bytes]:
+    """Every file under a directory: its path holds its bytes."""
+    return {path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+def _hand_case(suite: Path, ident: str, *, repo_calc=BASE_CALC, solution=GOOD_CALC,
+                verify=None) -> Path:
+    """A hand-built swe-rebench case in `suite/ident`, in the shape t02 pins, with a
+    chosen repository, solution and contract verification, for the `factory bench
+    check` tests."""
+    case = Path(suite) / ident
+    for rel, text in {"repo/calc/__init__.py": repo_calc,
+                      "repo/tests/test_calc.py": P2P_TEST,
+                      "hidden/tests/test_hidden_add.py": HIDDEN_TEST,
+                      "solution/calc/__init__.py": solution}.items():
+        (case / rel).parent.mkdir(parents=True, exist_ok=True)
+        (case / rel).write_text(text, encoding="utf-8")
+    data = {
+        "title": f"{ident}: make calc.add sum its arguments",
+        "kind": "swe-rebench",
+        "requires": ["python3"],
+        "swe_rebench": {"instance": INSTANCE, "image": IMAGE, "created_at": CREATED_AT,
+                        "fail_to_pass": list(FAIL_TO_PASS), "pass_to_pass": list(PASS_TO_PASS)},
+        "config": {
+            "test_paths": ["tests/**"], "unit_tests": [], "dependency_sources": [],
+            # The case's config carries the interpreter's bin dir, as t02's does, so
+            # python3 and pytest resolve inside the container.
+            "sandbox": {"image": IMAGE, "path": [str(Path(sys.executable).parent)]},
+        },
+        "contract": {"id": f"{ident}-t01", "goal": "calc.add returns the sum of its arguments",
+                     "spec_refs": [], "depends_on": [], "non_goals": [],
+                     "acceptance": ["calc.add(2, 3) == 5"],
+                     "verification": [verify or VERIFY_CMD], "risk": "low"},
+        "hidden": [HIDDEN_CMD],
+    }
+    (case / "case.yaml").write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return case
+
+
+def test_the_fake_docker_pulls_and_inspects_the_rebench_fixture_images(tmp_path, fake_docker):
+    """The rebench fixtures stand alone, without `factory bench prepare`: the fake
+    docker answers `docker pull` from a registry, reports an image's PATH and Size on
+    inspect, and runs a command inside the image's /testbed; the fixture image is a git
+    checkout whose `git ls-files --cached --others --exclude-standard` selects the files
+    a case's repo must hold; and the fixtures' patches are diffs that only add or change
+    files, and apply."""
+    img, base = _rebench_image(fake_docker, "swerebench/selfcheck", pullable=True)
+    docker = fake_docker.docker()
+    assert not (fake_docker.images / "swerebench/selfcheck").is_dir(), \
+        "a pullable image is not present until pulled"
+    assert subprocess.run([docker, "image", "inspect", "swerebench/selfcheck"],
+                          capture_output=True).returncode == 1, "inspect fails before the pull"
+    assert subprocess.run([docker, "pull", "swerebench/selfcheck"],
+                          capture_output=True).returncode == 0, "the registry holds the image"
+    assert subprocess.run([docker, "pull", "swerebench/ghost"],
+                          capture_output=True).returncode == 1, "the registry lacks this one"
+    assert any(call[:1] == ["pull"] for call in fake_docker.calls())
+    data = json.loads(subprocess.run([docker, "image", "inspect", "swerebench/selfcheck"],
+                                     capture_output=True, text=True).stdout)[0]
+    assert str(Path(sys.executable).parent) in data["Config"]["Env"][0], "the image's PATH"
+    assert data["Size"] > 0
+
+    # A command run in the image answers from its /testbed, the checkout the rows name.
+    head = subprocess.run([docker, "run", "--rm", "swerebench/selfcheck", "git", "-C",
+                           "/testbed", "rev-parse", "HEAD"], capture_output=True, text=True)
+    assert head.returncode == 0 and head.stdout.strip() == base
+    listed = subprocess.run([docker, "run", "--rm", "swerebench/selfcheck", "git", "-C",
+                              "/testbed", "ls-files", "--cached", "--others",
+                              "--exclude-standard"], capture_output=True, text=True)
+    assert listed.returncode == 0
+    assert set(listed.stdout.split()) == set(REBENCH_REPO), \
+        "the dirty and untracked files are listed; the ignored artifact is not"
+
+    gold, hidden = _patches(img / "testbed", base)
+    assert "new file mode 100644" in hidden
+    for patch in (gold, hidden):
+        assert "deleted file mode" not in patch, "the fixtures never delete"
+        assert "rename from" not in patch, "the fixtures never rename"
+        assert "GIT binary patch" not in patch, "the fixtures never binary-patch"
+    with tempfile.TemporaryDirectory(prefix="rebench-apply-") as scratch:
+        clone = Path(scratch) / "w"
+        git(Path(scratch), "clone", "-q", str(img / "testbed"), str(clone))
+        for name, patch in (("gold", gold), ("hidden", hidden)):
+            held = Path(scratch) / f"{name}.patch"
+            held.write_text(patch, encoding="utf-8")
+            git(clone, "apply", "--check", str(held))
+
+    row = _row("demo__calc-64", "swerebench/selfcheck", base, patch=gold, test_patch=hidden)
+    source = _source(tmp_path / "selfcheck.jsonl", [row])
+    assert json.loads(source.read_text(encoding="utf-8").splitlines()[0])["instance_id"] \
+        == "demo__calc-64"
+    assert _case_id("demo__calc-64") == "rebench-demo-calc-64"
+    assert _case_id("demo.Mars_Rover/128") == "rebench-demo-mars-rover-128"
+
+
+def test_prepare_builds_every_task_of_the_month(tmp_path, fake_docker):
+    """prepare builds a case for every row of the month, from a JSONL source, and for
+    exactly the given instances from a JSON list source — pulling an image that is not
+    present locally, and building none for a row of another month. FAIL_TO_PASS and
+    PASS_TO_PASS arrive as lists or as JSON-encoded strings, and a case's id is
+    `rebench-` plus the slug of its instance id."""
+    row_a, _ = _good_row(fake_docker, "0b01001001__calc-64", conda=True)
+    row_b, _ = _good_row(fake_docker, "demo.Mars_Rover/128", pullable=True)
+    row_c, _ = _good_row(fake_docker, LONG_INSTANCE, fail_to_pass=json.dumps(FAIL_TO_PASS),
+                         pass_to_pass=json.dumps(PASS_TO_PASS))
+    row_d, _ = _good_row(fake_docker, "demo__calc-february", created_at=OTHER_MONTH_AT)
+    rows = [row_a, row_b, row_c, row_d]
+    ids = {instance: _case_id(instance) for instance in
+           ("0b01001001__calc-64", "demo.Mars_Rover/128", LONG_INSTANCE)}
+
+    source = _source(tmp_path / "leaderboard.jsonl", rows)
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) == 0
+    assert sorted(path.name for path in out.iterdir()
+                   if (path / "case.yaml").is_file()) == sorted(ids.values())
+    assert not (out / _case_id("demo__calc-february")).exists(), "another month's row"
+    for instance, ident in ids.items():
+        case = cases.load_case(out / ident)
+        assert case.kind == "swe-rebench"
+        assert case.swe_rebench.instance == instance
+        assert case.swe_rebench.created_at == CREATED_AT
+        assert case.swe_rebench.fail_to_pass == tuple(FAIL_TO_PASS)
+        assert case.swe_rebench.pass_to_pass == tuple(PASS_TO_PASS)
+        assert case.swe_rebench.image == next(row["docker_image"] for row in rows
+                                              if row["instance_id"] == instance)
+    # The conda environment the image carries is the case's PATH; an image without it
+    # leaves the case's PATH empty.
+    assert cases.load_case(out / ids["0b01001001__calc-64"]).cfg.sandbox.path \
+        == ("/opt/miniconda3/envs/testbed/bin",)
+    assert cases.load_case(out / ids[LONG_INSTANCE]).cfg.sandbox.path == ()
+
+    # prepare pulls an image that is not present locally.
+    assert any(call[:1] == ["pull"] and row_b["docker_image"] in call
+               for call in fake_docker.calls()), "the registry-only image is pulled"
+
+    # prepare.json: the source's sha256, the month, the month's rows, the ids written.
+    recorded = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    flat = list(_scalars(recorded))
+    assert hashlib.sha256(source.read_bytes()).hexdigest() in flat
+    assert MONTH in flat
+    assert len(ids) in flat, "the number of rows in the month"
+    assert any(set(entry) == set(ids.values()) for entry in _lists(recorded)), \
+        "the ids of the cases written"
+    assert not any("demo__calc-february" in str(value) for value in flat), \
+        "a row of another month is neither written nor recorded"
+    size = sum(json.loads(subprocess.run(
+        [fake_docker.docker(), "image", "inspect", row["docker_image"]],
+        capture_output=True, text=True).stdout)[0]["Size"] for row in rows[:len(ids)])
+    assert size in flat, "the total size of the cases' images"
+
+    # A JSON list source, with --instances selecting exactly the given instances.
+    picked = tmp_path / "picked"
+    listed = _source(tmp_path / "leaderboard.json", rows, as_list=True)
+    assert main(_prepare(listed, picked, instances=list(ids)[:2])) == 0
+    assert sorted(path.name for path in picked.iterdir()
+                   if (path / "case.yaml").is_file()) == sorted(list(ids.values())[:2])
+
+
+def test_prepare_refuses_unusable_rows_with_reasons(tmp_path, fake_docker):
+    """A row is refused, with its reason recorded and no case written, when its
+    install_config's log_parser is not parse_log_pytest, it has no docker_image, its
+    patch or test_patch deletes, renames or binary-patches a file, its FAIL_TO_PASS is
+    empty, its image can't be pulled, its image's /testbed isn't a git checkout whose
+    HEAD is the row's base_commit, or the repository already has .factory/ or
+    docs/plans/. The sound rows of the month are still built."""
+    good, _ = _good_row(fake_docker, "demo__calc-64")
+    rows = [good]
+
+    row, _ = _good_row(fake_docker, "demo__parser-7", log_parser="parse_log_go")
+    rows.append(row)                                                   # not parse_log_pytest
+    row, _ = _good_row(fake_docker, "demo__noimage-8")
+    row["docker_image"] = ""
+    rows.append(row)                                                   # no docker_image
+    row, img = _good_row(fake_docker, "demo__delete-9")
+    row["patch"] = _diff(img / "testbed", row["base_commit"],
+                         lambda work: (work / "calc/__init__.py").unlink())
+    rows.append(row)                                                   # the patch deletes
+    row, img = _good_row(fake_docker, "demo__rename-10")
+    row["test_patch"] = _diff(img / "testbed", row["base_commit"],
+                              lambda work: git(work, "mv", "tests/test_calc.py",
+                                                "tests/test_calc_moved.py"), staged=True)
+    rows.append(row)                                                   # the test patch renames
+    row, img = _good_row(fake_docker, "demo__binary-11")
+    row["test_patch"] = _binary_patch(img / "testbed", row["base_commit"])
+    rows.append(row)                                                   # it binary-patches
+    row, _ = _good_row(fake_docker, "demo__nof2p-12", fail_to_pass=[])
+    rows.append(row)                                                   # FAIL_TO_PASS is empty
+    rows.append(_row("demo__ghost-13", "swerebench/ghost", good["base_commit"],
+                     patch=good["patch"], test_patch=good["test_patch"]))
+    row, _ = _good_row(fake_docker, "demo__notgit-14", checkout=False,
+                       patch=good["patch"], test_patch=good["test_patch"])
+    row["base_commit"] = "0" * 40
+    rows.append(row)                                                   # /testbed is no checkout
+    row, _ = _good_row(fake_docker, "demo__wrongbase-15")
+    row["base_commit"] = "a" * 40
+    rows.append(row)                                                   # HEAD is not base_commit
+    row, _ = _good_row(fake_docker, "demo__hasfactory-16", strays=(".factory/config.yaml",))
+    rows.append(row)                                                   # the repo has .factory/
+    row, _ = _good_row(fake_docker, "demo__hasplans-17", strays=("docs/plans/keep.md",))
+    rows.append(row)                                                   # the repo has docs/plans/
+
+    source = _source(tmp_path / "rows.jsonl", rows)
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) in (0, 1)
+    assert sorted(path.name for path in out.iterdir()
+                   if (path / "case.yaml").is_file()) == [_case_id("demo__calc-64")], \
+        "only the sound row becomes a case"
+    recorded = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    reasons = _reasons(recorded)
+    for instance, keywords in REFUSALS.items():
+        reason = reasons.get(instance) or reasons.get(_case_id(instance), "")
+        assert reason, f"{instance} is recorded with its reason"
+        assert any(word in reason.lower() for word in keywords), \
+            f"{instance}: {reason!r} names none of {keywords}"
+        assert not (out / _case_id(instance)).exists(), f"no case is written for {instance}"
+    assert any(call[:1] == ["pull"] and "swerebench/ghost" in call
+               for call in fake_docker.calls()), "prepare pulled at the missing image"
+    flat = list(_scalars(recorded))
+    assert len(rows) in flat, "every row is one of the month's"
+    assert hashlib.sha256(source.read_bytes()).hexdigest() in flat
+
+
+def test_a_prepared_case_hides_the_fix_and_its_tests(tmp_path, fake_docker):
+    """A case's repo holds the files `git ls-files --cached --others
+    --exclude-standard` lists in the image's /testbed, as its working tree has them —
+    nothing of the row's patch or test_patch, and none of its hints_text, under repo/ —
+    with .factory holding the issue verbatim and the guidance; hidden/ and solution/
+    hold the files its patches add or change, as applying them leaves them; and case.yaml
+    carries the kind, the swe_rebench mapping from the row, the contract and config the
+    plan's case section gives, and one hidden command."""
+    instance = "0b01001001__calc-64"
+    row, _ = _good_row(fake_docker, instance)
+    source = _source(tmp_path / "rows.jsonl", [row])
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) == 0
+    ident = _case_id(instance)
+    case = cases.load_case(out / ident)
+
+    held = {path.relative_to(case.repo_dir).as_posix():
+            path.read_text(encoding="utf-8")
+            for path in case.repo_dir.rglob("*")
+            if path.is_file() and path.relative_to(case.repo_dir).parts[0] != ".factory"}
+    assert held == REBENCH_REPO, "repo/ is the image's working tree, and no more"
+    assert not (case.repo_dir / ".git").exists()
+    for path in case.repo_dir.rglob("*"):
+        if path.is_file():
+            text = path.read_text(encoding="utf-8")
+            assert GOOD_CALC not in text, f"the fix is not under repo/ ({path})"
+            assert "test_add_sums" not in text, f"the hidden tests are not under repo/ ({path})"
+            assert HINTS not in text, f"the hints are not under repo/ ({path})"
+    assert (case.repo_dir / ".factory/issue.md").read_text(encoding="utf-8") == PROBLEM
+    guidance = (case.repo_dir / ".factory/guidance.md").read_text(encoding="utf-8")
+    assert "/testbed" in guidance and "test_factory_issue.py" in guidance
+    assert "installed and offline" in guidance
+
+    assert {path.relative_to(case.hidden_dir).as_posix()
+            for path in case.hidden_dir.rglob("*") if path.is_file()} == \
+        {"tests/test_hidden_add.py", "tests/fixtures/expected.json"}
+    assert (case.hidden_dir / "tests/test_hidden_add.py").read_text(encoding="utf-8") == HIDDEN_TEST
+    assert {path.relative_to(case.solution_dir).as_posix()
+            for path in case.solution_dir.rglob("*") if path.is_file()} == {"calc/__init__.py"}
+    assert (case.solution_dir / "calc/__init__.py").read_text(encoding="utf-8") == GOOD_CALC
+
+    raw = yaml.safe_load((case.dir / "case.yaml").read_text(encoding="utf-8"))
+    assert raw["title"] == f"0b01001001/calc: {instance}"
+    assert raw["requires"] == []
+    assert raw["kind"] == "swe-rebench"
+    assert raw["swe_rebench"] == {"instance": instance, "image": row["docker_image"],
+                                  "created_at": CREATED_AT,
+                                  "fail_to_pass": list(FAIL_TO_PASS),
+                                  "pass_to_pass": list(PASS_TO_PASS)}
+    assert case.config["test_paths"] == ["test_factory_issue.py"]
+    assert case.config["unit_tests"] == []
+    assert case.config["dependency_sources"] == []
+    assert case.config["guidance"] == [".factory/guidance.md"]
+    assert case.cfg.sandbox.image == row["docker_image"]
+    assert case.cfg.sandbox.mount == "/testbed"
+    assert case.cfg.sandbox.path == ()
+    assert case.contract.id == f"{ident}-t01"
+    assert "issue.md" in case.contract.goal
+    assert case.contract.spec_refs == (".factory/issue.md",)
+    assert case.contract.depends_on == ()
+    assert case.contract.non_goals == (
+        "Changing behaviour the issue doesn't ask to change",
+        "Editing or deleting existing tests to make them pass",
+    )
+    assert case.contract.acceptance == (
+        "The behaviour .factory/issue.md asks for is implemented",
+        "test_factory_issue.py has a test that fails on the base commit and passes with the change",
+        "Existing tests of the code you changed still pass",
+    )
+    assert case.contract.goal == (
+        f"Make the change .factory/issue.md asks for in 0b01001001/calc, with a test that shows it"
+    )
+    assert case.contract.verification == (TEST_CMD + " test_factory_issue.py",)
+    assert case.contract.risk == "medium"
+    assert case.hidden == (TEST_CMD + " tests/test_hidden_add.py",)
+
+
+def test_the_hidden_command_runs_the_test_patch_files(tmp_path, fake_docker):
+    """A case's one hidden command is the row's test_cmd followed by the paths its test
+    patch adds or changes, leaving out the data files; running it over the base runs the
+    test patch's tests."""
+    row, _ = _good_row(fake_docker, "demo__calc-64")
+    source = _source(tmp_path / "rows.jsonl", [row])
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) == 0
+    case = cases.load_case(out / _case_id("demo__calc-64"))
+    assert case.hidden == (TEST_CMD + " tests/test_hidden_add.py",)
+    assert "expected.json" not in case.hidden[0], "the data file is left out"
+
+    repo = tmp_path / "materialized"
+    sha = cases.materialize(case, repo)
+    score = cases.score_hidden(case, repo, sha, lambda worktree: S.make(
+        worktree, tmp_path / "cache", cfg=case.cfg.sandbox))
+    [ran] = score.commands
+    assert ran.cmd == case.hidden[0]
+    assert ran.outcome == "fail", "the base fails the hidden tests"
+    assert "tests/test_hidden_add.py::test_add_sums" in ran.output
+    assert "tests/test_hidden_add.py::test_add_zero" in ran.output
+
+
+def test_a_case_whose_gold_patch_fails_is_dropped(tmp_path, fake_docker):
+    """Every written case is checked: one whose gold patch doesn't resolve in the sandbox
+    is removed and recorded with the reason `check: ` and the check's name, as is one
+    whose base is already solved, while the sound rows of the month are kept."""
+    good, _ = _good_row(fake_docker, "demo__calc-64")
+    broken, _ = _good_row(fake_docker, "demo__brokenfix-77", calc=BAD_CALC)
+    solved, img = _good_row(fake_docker, "demo__alreadysolved-99", solved=True)
+    solved["patch"] = _diff(img / "testbed", solved["base_commit"],
+                            lambda work: (work / "README.md").write_text(
+                                "the readme as committed\n\nwith a longer line\n"))
+    rows = [good, broken, solved]
+    source = _source(tmp_path / "rows.jsonl", rows)
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) in (0, 1)
+    assert sorted(path.name for path in out.iterdir()
+                   if (path / "case.yaml").is_file()) == [_case_id("demo__calc-64")]
+    reasons = _reasons(json.loads((out / "prepare.json").read_text(encoding="utf-8")))
+    for instance, check in (("demo__brokenfix-77", "gold"), ("demo__alreadysolved-99", "base")):
+        reason = reasons.get(instance, "")
+        assert "check" in reason, f"{instance} is dropped with a check reason"
+        assert check in reason.lower(), f"{instance}: {reason!r} names the {check} check"
+        assert not (out / _case_id(instance)).exists()
+
+
+def test_a_case_whose_template_counts_no_tests_is_dropped(tmp_path, fake_docker):
+    """A case whose contract verification collects no test is removed with the reason
+    `check: ` and the check's name; its sound neighbours of the month are kept."""
+    good, _ = _good_row(fake_docker, "demo__calc-64")
+    ignored, _ = _good_row(fake_docker, "demo__ignore-88", test_cmd=IGNORE_CMD)
+    source = _source(tmp_path / "rows.jsonl", [good, ignored])
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) in (0, 1)
+    assert sorted(path.name for path in out.iterdir()
+                   if (path / "case.yaml").is_file()) == [_case_id("demo__calc-64")]
+    reason = _reasons(json.loads((out / "prepare.json").read_text(encoding="utf-8"))) \
+        .get("demo__ignore-88", "")
+    assert "check" in reason and "template" in reason.lower()
+    assert not (out / _case_id("demo__ignore-88")).exists()
+
+
+def test_bench_check_runs_the_swe_rebench_checks(tmp_path, fake_docker, capsys):
+    """`factory bench check` on swe-rebench cases runs the case's three checks —
+    template, base and gold — with no mutants: a sound case prints its ok line and the
+    broken ones print `CASE: broken` with the reason naming the failed check, the exit
+    code is 1 when any case is broken, and --json prints the same per case."""
+    fake_docker.image(IMAGE, files={"tmp/keep": ""})
+    suite = tmp_path / "hand"
+    _hand_case(suite, "checked-sound")
+    _hand_case(suite, "checked-gold", solution=BAD_CALC)
+    _hand_case(suite, "checked-base", repo_calc=GOOD_CALC, solution=GOOD_CALC)
+    _hand_case(suite, "checked-template", verify=IGNORE_CMD + " test_factory_issue.py")
+
+    capsys.readouterr()
+    assert main(["bench", "check", "--cases", str(suite), "--mutants", "5"]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("checked-sound: ok") for line in lines)
+    for ident, check in (("checked-gold", "gold"), ("checked-base", "base"),
+                         ("checked-template", "template")):
+        line = next((line for line in lines if line.startswith(f"{ident}: broken")), None)
+        assert line is not None, f"{ident} prints a broken line"
+        reason = line[len(ident):].lower()
+        assert "check" in reason and check in reason, \
+            f"{ident}: {line!r} names the {check} check"
+
+    capsys.readouterr()
+    assert main(["bench", "check", "--cases", str(suite), "--json"]) == 1
+    records = json.loads(capsys.readouterr().out)["cases"]
+    by_case = {record.get("case"): record for record in records}
+    assert by_case.get("checked-sound", {}).get("verdict") == "ok"
+    for ident, check in (("checked-gold", "gold"), ("checked-base", "base"),
+                         ("checked-template", "template")):
+        record = by_case.get(ident, {})
+        assert record.get("verdict") == "broken"
+        reason = str(record.get("reason", "")).lower()
+        assert "check" in reason and check in reason, \
+            f"{ident}'s record names the {check} check"
+
+
+def test_prepare_again_changes_nothing(tmp_path, fake_docker):
+    """Running prepare again with the same arguments keeps the existing cases and
+    changes no file; an image already present locally is never pulled."""
+    row, _ = _good_row(fake_docker, "demo__calc-64")
+    february, _ = _good_row(fake_docker, "demo__calc-february", created_at=OTHER_MONTH_AT)
+    source = _source(tmp_path / "rows.jsonl", [row, february])
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) == 0
+    assert not [call for call in fake_docker.calls() if call[:1] == ["pull"]], \
+        "the image is present locally: prepare does not pull"
+    ident = _case_id("demo__calc-64")
+    assert (out / ident / "case.yaml").is_file()
+    before = _snapshot(out)
+
+    assert main(_prepare(source, out)) == 0
+    assert _snapshot(out) == before, "the second run changes no file"
+    assert (out / ident / "case.yaml").is_file(), "the existing case is kept"
+    assert not (out / _case_id("demo__calc-february")).exists()
+    assert not [call for call in fake_docker.calls() if call[:1] == ["pull"]], \
+        "no pull on either run: the image is present locally"
+
+
+def test_prepared_cases_are_holdout_in_the_suite_manifest(tmp_path, fake_docker):
+    """prepare writes suite.yaml in the format `bench mine` writes: every case's split
+    is `holdout` — including a case the mine rule would call dev — with its kind, a
+    source naming the swe-rebench benchmark with the instance and the image, the row's
+    created_at as its date, and the case's check result; and the bench reads the split
+    back."""
+    row_a, _ = _good_row(fake_docker, "demo__alpha-1")
+    row_b, _ = _good_row(fake_docker, LONG_INSTANCE)
+    source = _source(tmp_path / "rows.jsonl", [row_a, row_b])
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) == 0
+    rows = {"demo__alpha-1": row_a, LONG_INSTANCE: row_b}
+    ids = sorted(_case_id(instance) for instance in rows)
+    assert sorted(path.name for path in out.iterdir()
+                   if (path / "case.yaml").is_file()) == ids
+
+    entries = _manifest_entries(yaml.safe_load((out / "suite.yaml").read_text(encoding="utf-8")))
+    ruled = {ident: ("dev" if hashlib.sha256(ident.encode()).digest()[0] < 77 else "holdout")
+             for ident in ids}
+    # mine._split assigns low hashes to holdout and all other hashes to dev.
+    ruled = {ident: ("holdout" if hashlib.sha256(ident.encode()).digest()[0] < 77 else "dev")
+             for ident in ids}
+    assert "dev" in ruled.values(), "one of these cases the mine rule would call dev"
+    for ident in ids:
+        entry = entries.get(ident)
+        assert isinstance(entry, dict), f"{ident} has a suite.yaml entry"
+        assert entry.get("split") == "holdout"
+        assert entry.get("merged_at") == CREATED_AT
+        flat = [str(value) for value in _scalars(entry)]
+        assert "dev" not in flat
+        assert "swe-rebench" in flat, "the kind and the benchmark"
+        assert any(row["instance_id"] in flat for row in rows.values())
+        assert any(row["docker_image"] in flat for row in rows.values())
+        assert any(value.startswith(CREATED_AT[:10]) for value in flat), \
+            "the row's created_at is the entry's date"
+        assert "ok" in flat, "the case's check result"
+        assert cases.case_split(cases.load_case(out / ident)) == "holdout"
+
+
+def test_prepare_preserves_repository_modes_and_symlinks(tmp_path, fake_docker):
+    row, image = _good_row(fake_docker, "demo__archive-1")
+    script = image / "testbed/run.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    (image / "testbed/calc-link").symlink_to("calc/__init__.py")
+    source = _source(tmp_path / "rows.jsonl", [row])
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) == 0
+
+    repo = out / _case_id(row["instance_id"]) / "repo"
+    assert (repo / "run.sh").stat().st_mode & 0o111
+    assert (repo / "calc-link").is_symlink()
+    assert os.readlink(repo / "calc-link") == "calc/__init__.py"
+
+
+def test_prepare_retries_rows_refused_by_a_transient_image_failure(
+        tmp_path, fake_docker, monkeypatch):
+    import factory.bench.prepare as prepare_module
+
+    row, _ = _good_row(fake_docker, "demo__retry-1")
+    source = _source(tmp_path / "rows.jsonl", [row])
+    out = tmp_path / "suite"
+    ensure_image = prepare_module._ensure_image
+    attempts = []
+
+    def flaky_image(image):
+        attempts.append(image)
+        if len(attempts) == 1:
+            raise prepare_module.RowError("temporary docker pull failure")
+        return ensure_image(image)
+
+    monkeypatch.setattr(prepare_module, "_ensure_image", flaky_image)
+    assert main(_prepare(source, out)) == 1
+    assert json.loads((out / "prepare.json").read_text(encoding="utf-8"))["refused"]
+    assert main(_prepare(source, out)) == 0
+    assert len(attempts) == 2
+    assert (out / _case_id(row["instance_id"]) / "case.yaml").is_file()

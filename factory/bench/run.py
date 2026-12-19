@@ -544,6 +544,11 @@ def _score_swe_rebench(case: cases.Case, repo: Path, base: str, candidate: str,
         try:
             hidden = box.run(case.hidden[0])
             statuses = swe_rebench.parse_log_pytest(hidden.output)
+            command = swe_rebench.missing_pass_to_pass_command(case, statuses)
+            if command is not None:
+                result = box.run(command)
+                statuses.update(swe_rebench.parse_log_pytest(result.output))
+                hidden = S.Result(hidden.code, f"{hidden.output}\n$ {command}\n{result.output}")
             graded = swe_rebench.grade(case.swe_rebench, statuses)
             pass_to_pass = cases._score_commands(case.pass_to_pass, box)
         finally:
