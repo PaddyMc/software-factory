@@ -257,6 +257,19 @@ class DB:
             "SELECT * FROM messages WHERE task_id=? AND run_started=? ORDER BY id",
             (task_id, row["started_at"])).fetchall()
 
+    def message_label(self, message: sqlite3.Row) -> str:
+        """The receiving run's label, as `factory show` and later agents' message histories name it."""
+        received = self.conn.execute("SELECT * FROM runs WHERE id=?", (message["run_id"],)).fetchone()
+        return f"{received['step'] or received['role']}#{received['attempt']}"
+
+    def message_fate(self, message: sqlite3.Row) -> str:
+        """What became of one of this run's messages, in the wording `factory show` uses."""
+        if message["dropped_at"]:
+            return "not delivered: the run ended first"
+        if message["delivered_at"]:
+            return f"{self.message_label(message)} got it before step {message['before_step']}"
+        return "waiting"
+
     def deliver_messages(self, task_id: str, run_id: int | None, before_step: int) -> list[tuple[str, str]]:
         """Mark the current run's waiting messages delivered to one agent call, oldest first."""
         if run_id is None:
@@ -284,6 +297,30 @@ class DB:
             if "database is locked" in str(e):
                 return []                    # leave the messages waiting for the next model call
             raise
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def drop_messages(self, task_id: str) -> list[sqlite3.Row]:
+        """Mark this run's still-waiting messages dropped, oldest first, and return them for logging."""
+        try:
+            # The same write lock as delivery keeps a message from being both delivered and dropped.
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.task(task_id)
+            if row is None:
+                self.conn.rollback()
+                return []
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE task_id=? AND run_started=? "
+                "AND delivered_at IS NULL AND dropped_at IS NULL ORDER BY id",
+                (task_id, row["started_at"])).fetchall()
+            if rows:
+                self.conn.execute(
+                    "UPDATE messages SET dropped_at=? WHERE task_id=? AND run_started=? "
+                    "AND delivered_at IS NULL AND dropped_at IS NULL",
+                    (now(), task_id, row["started_at"]))
+            self.conn.commit()
+            return rows
         except Exception:
             self.conn.rollback()
             raise

@@ -68,6 +68,8 @@ class Ctx:
     record: Callable[[dict], None] = lambda event: None                        # full transcript event
     outputs: Callable[[], Path | None] = lambda: None                          # this run's saved-output directory
     inbox: Callable[[int], list[tuple[str, str]]] = _empty_inbox               # (sent_at, text), oldest first
+    # (HH:MM UTC, receiving run's label, text), delivered to earlier agents, oldest first
+    messages: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass
@@ -175,6 +177,22 @@ def build_model(spec: str):
 
 def _bullets(items) -> str:
     return "\n".join(f"- {i}" for i in items) or "- (none)"
+
+
+def _messages_section(ctx: Ctx, kind: str) -> str:
+    """The run's earlier steering messages, with the scope rule for this step kind."""
+    if not ctx.messages:
+        return ""
+    lines = "\n".join(f"- {sent}, to {label}: {text}" for sent, label, text in ctx.messages)
+    section = ("# Messages from the person running the factory\n\n"
+               "They were sent to earlier agents in this run. They are guidance: the contract still decides what is "
+               "in scope.\n\n" + lines)
+    if kind == "review":
+        section += ("\n\nIf the change does something outside the contract because a message asked for it, report it "
+                    "as a [minor] finding that names the message. It is not on its own a reason for VERDICT: CHANGES.")
+    elif kind == "verify":
+        section += "\n\nMention under What to check any part of the change that a message asked for."
+    return section
 
 
 def contract_block(task: Task) -> str:
@@ -698,6 +716,8 @@ class LangChainRoles:
             block = repository_map(ctx.worktree, ctx.task.spec_refs)
             if block:
                 message = f"{message}\n\n{block}"
+        if ctx.messages:
+            message += "\n\n" + _messages_section(ctx, step.kind)
 
         out = Output(text="", model=spec, prompt_version=version)
         middleware = [ModelCallLimitMiddleware(run_limit=steps, exit_behavior="end"),
