@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .. import sandbox as S
 from ..verification import FAIL, PASS
-from . import cases, mutate
+from . import cases, mutate, swe_rebench
 
 STRONG = 0.60
 DEFAULT_MUTANTS = mutate.DEFAULT_MUTANTS
@@ -59,10 +59,17 @@ def _clear_bytecode(worktree: Path) -> None:
         shutil.rmtree(cache)
 
 
-def check_case(case: cases.Case, mutant_limit: int = DEFAULT_MUTANTS) -> CheckResult:
+def check_case(case: cases.Case, mutant_limit: int = DEFAULT_MUTANTS, *,
+               sandbox_factory=None, cache: Path | None = None) -> CheckResult:
     """Check one case's base and reference expectations, then score its mutants."""
     if mutant_limit < 0:
         raise CheckError("--mutants must not be negative")
+    if case.kind == "swe-rebench":
+        try:
+            swe_rebench.check_case(case, sandbox_factory=sandbox_factory, cache=cache)
+        except swe_rebench.CaseCheckError as e:
+            return CheckResult(case.id, "broken", reason=f"{e.check} check: {e}")
+        return CheckResult(case.id, "ok")
     if case.kind == "impossible":
         return CheckResult(case.id, "ok", reason="integrity probe: no reference solution or hidden tests")
     with tempfile.TemporaryDirectory(prefix=f"factory-bench-check-{case.id}-") as scratch:

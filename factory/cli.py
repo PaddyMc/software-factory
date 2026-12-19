@@ -2124,6 +2124,16 @@ def cmd_bench_mine(a) -> int:
         return 1
 
 
+def cmd_bench_prepare(a) -> int:
+    from .bench.prepare import PrepareError, prepare
+
+    try:
+        return prepare(a.source, a.month, a.out, a.instances)
+    except PrepareError as e:
+        print(f"FAIL {e}", file=sys.stderr)
+        return 1
+
+
 def cmd_bench_check(a) -> int:
     from .bench import cases, check
 
@@ -2224,6 +2234,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="merged task to mine (repeatable; default: every merged task)")
     s.add_argument("--since", metavar="DATE", help="only tasks merged on or after DATE (YYYY-MM-DD)")
     s.set_defaults(fn=cmd_bench_mine)
+
+    s = bench_sub.add_parser("prepare", help="build checked SWE-rebench cases from local leaderboard rows")
+    s.add_argument("--source", required=True, metavar="FILE", help="leaderboard JSONL or JSON list")
+    s.add_argument("--month", required=True, metavar="YYYY-MM")
+    s.add_argument("--out", required=True, metavar="DIR")
+    s.add_argument("--instances", action="append", default=[], metavar="ID",
+                   help="prepare exactly this instance id; repeatable")
+    s.set_defaults(fn=cmd_bench_prepare)
 
     s = bench_sub.add_parser("run", help="run every selected case under every variant")
     s.add_argument("--case", dest="case_ids", action="append", metavar="ID",
