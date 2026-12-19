@@ -21,7 +21,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.errors import GraphRecursionError
 
-from . import prices, verification
+from . import prices, security, verification
 from .config import Config
 from .contracts import Task
 from .flows import Flow, Step
@@ -29,8 +29,9 @@ from .log import NullLog, clip
 from .tools import READ_CAP, OutputFiles, PathGuard, ToolLog, denied_pattern, diff_tool, read_tools, run_tool, write_tools
 
 OVERRIDE_DIR = ".factory/agents"                 # per-repository prompt overrides, in the main checkout
-ROLE_FILES = {"plan": "planner", "test": "tester", "build": "builder", "review": "reviewer", "verify": "verifier",
-              "select": "selector", "land": "lander", "release": "releaser"}
+ROLE_FILES = {"plan": "planner", "test": "tester", "build": "builder", "review": "reviewer",
+              "security": "security", "verify": "verifier", "select": "selector", "land": "lander",
+              "release": "releaser"}
 _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 _VERDICT = re.compile(r"^VERDICT:\s*(APPROVE|CHANGES)\s*$", re.M)
 _LAND_VERDICT = re.compile(r"VERDICT:\s*(MERGE|HOLD)\b")
@@ -75,7 +76,7 @@ class Output:
     text: str
     model: str = ""
     prompt_version: str = ""
-    verdict: str | None = None              # review only: APPROVE | CHANGES
+    verdict: str | None = None              # review/security only: APPROVE | CHANGES
     log: ToolLog = field(default_factory=ToolLog)
     steps: int = 0
     tokens_in: int = 0
@@ -653,6 +654,9 @@ class LangChainRoles:
             (f"Today: {dt.date.today().isoformat()}. Worktree root is the tools' working directory.", True),
             (_repo_guidance(self.root, self.cfg.guidance), False),
         ]
+        if step.kind == "security":
+            parts.insert(3, (security.security_rules(self.cfg), False))
+            parts.insert(4, (security.threat_model(self.root, self.cfg), False))
         if step.kind == "review" and step.prove:
             parts.insert(3, (proof_rules(), False))
         if step.kind == "test":
@@ -796,6 +800,8 @@ class LangChainRoles:
             out.log = log
         if step.kind == "review":
             out.verdict = parse_verdict(out.text)
+        elif step.kind == "security":
+            out.verdict = security.verdict(out.text)[0]
         elif step.kind == "land":
             out.verdict = parse_land_verdict(out.text)
         elif step.kind == "release":
@@ -909,6 +915,13 @@ class LangChainRoles:
         if step.kind == "release":
             tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha, outputs=files)
             return tools, "Review the promotion. Start with git_diff(stat=True).", None
+        if step.kind == "security":
+            tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha)
+            msg = f"Security-review the change for task {ctx.task.id}. Start with git_diff(stat=True)."
+            guarded = security.changed_guarded_paths(ctx.worktree, ctx.base_sha, self.cfg)
+            if guarded:
+                msg += "\n\n# Guarded paths in this change\n\n" + _bullets(f"`{path}`" for path in guarded)
+            return tools, msg, None
         if step.kind == "review":
             tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha, outputs=files)
             if step.prove:
