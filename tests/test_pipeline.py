@@ -14,6 +14,7 @@ from factory import agents
 from factory import pipeline
 from factory import prbody
 from factory import security
+from factory import security as security_module
 from factory.cli import main
 from factory.db import open_db
 from factory.pipeline import fixture_checks
@@ -3445,6 +3446,7 @@ def test_the_pr_security_section_caps_its_findings(factory_repo, home, fake_gh, 
     db = open_db(home)
     security = [r for r in db.runs("demo-t01") if r["role"] == "security"]
     assert security[0]["outcome"] == "APPROVE (25 below threshold)"
+    security = security_module  # restore the module after the local run-list name above
     section = _sec_section(_sec_body(fake_gh))
     bullets = [line for line in section.splitlines() if line.startswith("- [")]
     assert len(bullets) == security.PR_FINDINGS == 20     # at most security.PR_FINDINGS bullets

@@ -110,6 +110,8 @@ def collect(db: DB, since: str | None = None, until: str | None = None,
 
     review_runs = [r for r in window_runs if r["role"] == "review"]
     changes = sum((r["outcome"] or "").startswith("CHANGES") for r in review_runs)
+    security_runs = [r for r in window_runs if r["role"] == "security"]
+    security_changes = sum((r["outcome"] or "").startswith("CHANGES") for r in security_runs)
     stops = Counter(_display_step(r) for r in window_runs if _is_stop(r))
     merge_runs = [r for r in window_runs if r["role"] == "merge"]
     edited = sum(r["outcome"] == "edited" for r in merge_runs)
@@ -175,6 +177,7 @@ def collect(db: DB, since: str | None = None, until: str | None = None,
             "unpriced_merged": unpriced_merged,
         },
         "reviewer_changes_rate": _rate_data(changes, len(review_runs)),
+        "security_changes_rate": _rate_data(security_changes, len(security_runs)),
         "step_limit_stops": _sorted_counts(stops),
         "reworks": reworks,
         "human_edits": _rate_data(edited, len(merge_runs)),
@@ -225,6 +228,7 @@ def render(data: dict) -> str:
         "",
         f"{'first-attempt pass rate':<26}{_rate_text(summary['first_attempt_pass_rate']):<16}"
         f"{'reviewer CHANGES rate':<24}{_rate_text(summary['reviewer_changes_rate'])}",
+        f"{'security CHANGES rate':<26}{_rate_text(summary['security_changes_rate'])}",
         f"{'attempts per PR':<26}{attempts_text:<16}{'human edits':<24}{_rate_text(summary['human_edits'])}",
         f"{'cost per merged PR':<26}{cost_text:<16}{'reworks':<24}{reworks}",
         f"{'step-limit stops':<26}{stops_text}",

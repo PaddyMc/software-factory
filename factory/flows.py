@@ -5,7 +5,7 @@ Without `flows:`, the FALLBACK flow runs: build, review and gates. `default` and
 ordinary configured names, not built-ins. Each step has a kind, which fixes the agent's tools and
 how its output is used, plus an optional name, model, step limit and loop behaviours. An optional
 test step writes acceptance tests directly before the builds. A flow without a `gates` step gets
-one inserted after its last review step (or its last build step), so gates always decide the PR.
+one inserted after its last review or security step (or its last build step), so gates always decide the PR.
 This module only parses and validates the config; running a flow lives in the pipeline.
 """
 
@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from .config import ConfigError
 
-KINDS = ("plan", "test", "build", "review", "verify", "gates")
+KINDS = ("plan", "test", "build", "review", "security", "verify", "gates")
 LOOP = ("trim", "map", "nudge", "resume")
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 RESERVED = ("resolve", "ci", "pr", "human_review", "planner", "tester", "builder", "reviewer", "verifier",
@@ -27,7 +27,7 @@ RESERVED = ("resolve", "ci", "pr", "human_review", "planner", "tester", "builder
 class Step:
     """One step of a flow. The kind fixes its tools and output; the rest may stay unset."""
     name: str
-    kind: str                             # plan | test | build | review | verify | gates
+    kind: str                             # plan | test | build | review | security | verify | gates
     model: str | None = None              # `provider:model`; None = the kind's model
     max_steps: int | None = None          # model calls allowed; None = the kind's limit
     loop: tuple[str, ...] = ()            # loop behaviours, e.g. ("trim",)
@@ -127,7 +127,7 @@ def validate(flow: str, steps: tuple[Step, ...]) -> None:
 
 
 def _order(flow: str, steps: tuple[Step, ...]) -> None:
-    """[plan]? [test]? build+ (review | gates)* [verify]? — with at most one gates step."""
+    """[plan]? [test]? build+ (review | security | gates)* [verify]? — with at most one gates step."""
     kinds = [s.kind for s in steps]
     plans = [s for s in steps if s.kind == "plan"]
     if len(plans) > 1:
@@ -173,9 +173,9 @@ def parse_flow(name: str, raw) -> Flow:
     steps = tuple(parse_step(name, s) for s in raw)
     validate(name, steps)
     if all(s.kind != "gates" for s in steps):
-        # Validated order puts reviews after builds, so the last build-or-review is the last
-        # review when there is one, else the last build. There is always at least one build.
-        after = max(i for i, s in enumerate(steps) if s.kind in ("build", "review"))
+        # Validated order puts reviews and security steps after builds, so the gates go after
+        # the last one of those when there is one, else after the last build.
+        after = max(i for i, s in enumerate(steps) if s.kind in ("build", "review", "security"))
         steps = steps[:after + 1] + (Step("gates", "gates"),) + steps[after + 1:]
     _candidates(name, steps)
     return Flow(name, steps)
