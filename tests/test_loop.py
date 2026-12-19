@@ -207,7 +207,7 @@ def test_without_loop_the_agent_is_built_as_today(tmp_path, monkeypatch):
     roles.step(F.Step("plan", "plan"), _ctx(tmp_path, []))
     roles.step(F.Step("plan", "plan", loop=("trim",)), _ctx(tmp_path, []))
 
-    expected = [ModelCallLimitMiddleware, ModelRetryMiddleware, ToolErrorMiddleware]
+    expected = [ModelCallLimitMiddleware, agents.InboxMiddleware, ModelRetryMiddleware, ToolErrorMiddleware]
     assert [type(m) for m in created[0][0]] == expected
     assert created[0][1] == ["read_file", "list_dir", "grep"]
     assert [type(m) for m in created[1][0]] == expected + [agents.TrimMiddleware]
