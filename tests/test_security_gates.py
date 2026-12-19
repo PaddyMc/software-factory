@@ -1,13 +1,22 @@
-"""The `security:` config and the `secrets` gate (security-review-t02).
+"""The `security:` config, the `secrets` gate (security-review-t02) and the `guarded_paths`
+gate (security-review-t03).
 
 Every sample credential below is assembled at runtime, so no file in this repository — this
 one included — holds a string a SECRET_PATTERNS regex matches. That is what
 test_no_tracked_file_holds_a_literal_secret enforces: the task that adds the gate would pass
 the gate itself.
+
+guarded_paths fails a candidate that changes a guarded path — CI, the factory's own config
+and prompt overrides, the skills that steer later agent sessions, the guidance files, the
+lockfiles, and whatever `security.guarded_paths` adds — unless the task's contract names the
+path in its goal, a spec_ref or an acceptance criterion. Naming it there is the human's
+authorization: non_goals and verification commands never count, because they name a path to
+forbid it or to run it, never to change it.
 """
 
 import re
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,6 +27,7 @@ from factory import gates as G
 from factory import security as S
 from factory.cli import main
 from factory.contracts import parse_plan
+from factory.globs import matches_any
 from factory.sandbox import Unsandboxed
 from conftest import DEMO_CONFIG, git
 
@@ -157,10 +167,12 @@ def test_secrets_gate_fails_on_an_added_key_and_does_not_repeat_it(repo, home, m
             "openrouter-key", "slack-token", "google-api-key"} <= named
 
     # the gate sits directly after plan_untouched and passes on a change without credentials
+    # (security-review-t03 adds guarded_paths directly after secrets)
     base, sha = _commit(repo, GOOD)
     gs = G.run_gates(task, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP)
     assert [g.name for g in gs] == ["clean", "diff", "conflict_markers", "plan_untouched", "secrets",
-                                    "session_log", "e2e_written", "verification", "unit_tests", "e2e_tests"]
+                                    "guarded_paths", "session_log", "e2e_written", "verification",
+                                    "unit_tests", "e2e_tests"]
     assert G.passed(gs) and _by_name(gs)["secrets"].ok is True
 
     # … and directly after acceptance_untouched when that gate is present
@@ -302,3 +314,205 @@ def test_no_tracked_file_holds_a_literal_secret():
             dirty += [f"{rel}:{lineno} {name}" for name, pattern in S.SECRET_PATTERNS
                       if pattern.search(line)]
     assert not dirty, "tracked files hold credential-shaped strings: " + "; ".join(dirty[:20])
+
+
+# --- the guarded_paths gate (security-review-t03) --------------------------------------------
+
+
+def _guard(path: str, cfg: C.Config) -> str:
+    """The first guarded glob `path` matches — the one the gate's detail should pair with it."""
+    return next(g for g in S.guarded_globs(cfg) if matches_any(path, [g]))
+
+
+def test_guarded_globs_are_the_defaults_guidance_lockfiles_and_config():
+    # GUARDED: the shipped defaults, exactly as the plan lists them
+    assert tuple(S.GUARDED) == (".github/**", ".gitlab-ci.yml", ".factory/**", ".claude/**", ".agents/**")
+
+    # guarded_globs: those defaults, then each guidance file, then each lockfiles name at any
+    # depth, then the globs security.guarded_paths adds — every one a factory/globs.py glob
+    cfg = C.parse({"security": {}})
+    globs = list(S.guarded_globs(cfg))
+    assert globs[:len(S.GUARDED)] == list(S.GUARDED)
+    assert cfg.guidance == ("AGENTS.md", "CLAUDE.md")
+    assert globs[len(S.GUARDED):len(S.GUARDED) + len(cfg.guidance)] == ["AGENTS.md", "CLAUDE.md"]
+    lock = globs[len(S.GUARDED) + len(cfg.guidance):]         # `security: {}` adds no globs
+    for name in cfg.lockfiles:
+        assert matches_any(name, lock) and matches_any(f"crates/demo/{name}", lock), name
+    assert not matches_any("crates/demo/Cargo.toml", lock)
+    for path in (".github/workflows/ci.yml", ".gitlab-ci.yml", ".factory/config.yaml",
+                 ".claude/skills/demo/SKILL.md", ".agents/skills/demo/SKILL.md",
+                 "AGENTS.md", "CLAUDE.md", "Cargo.lock", "crates/demo/uv.lock"):
+        assert matches_any(path, globs), path                 # every guarded family, root and below
+    for path in ("src/greet.txt", "docs/plans/demo/demo.md", "github/workflows/ci.yml"):
+        assert not matches_any(path, globs), path
+
+    # a configured project: its guidance and its lockfiles follow the defaults, and the globs
+    # `security.guarded_paths` names come last, in config order
+    cfg = C.parse({"guidance": ["CONTRIBUTING.md", "AGENTS.md"],
+                   "lockfiles": ["Cargo.lock", "pnpm-lock.yaml"],
+                   "security": {"guarded_paths": ["deploy/**", "infra/secrets.env"]}})
+    globs = list(S.guarded_globs(cfg))
+    assert globs[:len(S.GUARDED)] == list(S.GUARDED)
+    assert globs[len(S.GUARDED):len(S.GUARDED) + 2] == ["CONTRIBUTING.md", "AGENTS.md"]
+    assert globs[-2:] == ["deploy/**", "infra/secrets.env"]
+    lock = globs[len(S.GUARDED) + 2:-2]
+    assert lock and matches_any("pnpm-lock.yaml", lock) and matches_any("web/pnpm-lock.yaml", lock)
+    assert not matches_any("src/lib.rs", lock)
+    assert matches_any("deploy/prod.yaml", globs) and matches_any("infra/secrets.env", globs)
+
+
+def test_an_unnamed_guarded_change_fails_the_gate(repo):
+    task = _task(repo)                  # the demo contract names no guarded path anywhere
+    cfg = _sec(repo, guarded_paths=["deploy/**"])
+
+    # a change that touches nothing guarded passes and says so; the gate sits directly after
+    # secrets, in the order the plan sets out
+    base, sha = _commit(repo, GOOD)
+    gs = G.run_gates(task, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP)
+    assert [g.name for g in gs] == ["clean", "diff", "conflict_markers", "plan_untouched", "secrets",
+                                    "guarded_paths", "session_log", "e2e_written", "verification",
+                                    "unit_tests", "e2e_tests"], G.table(gs)
+    gate = _by_name(gs)["guarded_paths"]
+    assert gate.ok is True and re.search(r"no guarded paths? changed", gate.detail), gate.detail
+
+    # every guarded family: a change the contract doesn't name fails the gate, and only it
+    # (each commit adds its own e2e test and session log, so the other gates still pass)
+    guarded = {
+        ".github/workflows/ci.yml": "name: ci\n",         # .github/**
+        ".gitlab-ci.yml": "stages: [test]\n",             # a guarded path of its own
+        ".factory/config.yaml": "name: demo\n",           # .factory/**
+        ".claude/skills/demo/SKILL.md": "# demo\n",       # .claude/**
+        ".agents/skills/demo/SKILL.md": "# demo\n",       # .agents/**
+        "AGENTS.md": "# rewritten\n",                      # a guidance file
+        "CLAUDE.md": "# a second one\n",                   # the other guidance file
+        "Cargo.lock": "version = 3\n",                    # a lockfile, at the root …
+        "crates/demo/Cargo.lock": "version = 3\n",         # … and at any depth
+        "deploy/prod.yaml": "image: demo\n",              # a configured security.guarded_paths glob
+    }
+    for i, (path, text) in enumerate(guarded.items()):
+        base, sha = _commit(repo, {**GOOD, path: text, f"crates/e2e/tests/guarded{i}.rs": E2E,
+                                    f"docs/sessions/2026-11-{1 + i:02d}.md": "## log\n"})
+        gs = G.run_gates(task, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP)
+        names = [g.name for g in gs]
+        assert names[names.index("secrets") + 1] == "guarded_paths", path
+        gate = _by_name(gs)["guarded_paths"]
+        assert gate.ok is False, (path, G.table(gs))
+        # the detail pairs the path with the glob it matched, says the contract doesn't name
+        # it, and says what that takes: a human's edit to the plan
+        assert f"{path} (matches {_guard(path, cfg)})" in gate.detail, (path, gate.detail)
+        assert "not named by the contract" in gate.detail
+        assert "Leave it alone" in gate.detail and "human" in gate.detail
+        assert [g.name for g in gs if g.ok is False] == ["guarded_paths"], (path, G.table(gs))
+
+
+def test_a_guarded_change_the_contract_names_passes(repo):
+    task = _task(repo)
+    cfg = _sec(repo)
+
+    # the goal names the changed path: the gate passes, and its detail lists the path as named
+    named = replace(task, goal="Rewrite the .github/workflows/ci.yml job")
+    base, sha = _commit(repo, {**GOOD, ".github/workflows/ci.yml": "name: ci\n"})
+    gs = G.run_gates(named, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP)
+    gate = _by_name(gs)["guarded_paths"]
+    assert gate.ok is True, G.table(gs)
+    assert "named by the contract" in gate.detail and ".github/workflows/ci.yml" in gate.detail
+
+    # a spec_ref names one …
+    named = replace(task, spec_refs=("docs/plans/ci.md#.gitlab-ci.yml",))
+    base, sha = _commit(repo, {**GOOD, ".gitlab-ci.yml": "stages: [test]\n"})
+    gate = _by_name(G.run_gates(named, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP))["guarded_paths"]
+    assert gate.ok is True, gate.detail
+    assert "named by the contract" in gate.detail and ".gitlab-ci.yml" in gate.detail
+
+    # … and so does an acceptance criterion
+    named = replace(task, acceptance=("AGENTS.md keeps its guidance", "src/greet.txt says hello"))
+    base, sha = _commit(repo, {**GOOD, "AGENTS.md": "# Demo repo\n\nAnd more guidance.\n"})
+    gate = _by_name(G.run_gates(named, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP))["guarded_paths"]
+    assert gate.ok is True, gate.detail
+    assert "named by the contract" in gate.detail and "AGENTS.md" in gate.detail
+
+    # naming one path is not a license for another: a second, unnamed guarded change fails
+    named = replace(task, goal="Rewrite the .github/workflows/ci.yml job")
+    base, sha = _commit(repo, {**GOOD, ".github/workflows/ci.yml": "name: ci\n",
+                               "crates/demo/Cargo.lock": "version = 3\n"})
+    gs = G.run_gates(named, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP)
+    gate = _by_name(gs)["guarded_paths"]
+    assert gate.ok is False, gate.detail
+    assert f"crates/demo/Cargo.lock (matches {_guard('crates/demo/Cargo.lock', cfg)})" in gate.detail
+
+
+def test_a_directory_prefix_names_the_files_under_it(repo):
+    task = _task(repo)
+    cfg = _sec(repo)
+
+    # a directory prefix ending in `/` names every changed file under it
+    named = replace(task, goal="Rework the CI config under .github/")
+    base, sha = _commit(repo, {**GOOD, ".github/workflows/ci.yml": "name: ci\n",
+                               ".github/dependabot.yml": "version: 2\n"})
+    gate = _by_name(G.run_gates(named, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP))["guarded_paths"]
+    assert gate.ok is True, gate.detail
+    assert "named by the contract" in gate.detail
+    assert ".github/workflows/ci.yml" in gate.detail and ".github/dependabot.yml" in gate.detail
+
+    # the prefix has to end in `/`: `.github` alone names nothing under it
+    unnamed = replace(task, goal="Rework the CI config under .github")
+    base, sha = _commit(repo, {**GOOD, ".github/workflows/ci.yml": "name: ci\non: push\n",
+                               ".github/dependabot.yml": "version: 3\n",
+                               "crates/e2e/tests/prefix.rs": E2E,
+                               "docs/sessions/2026-11-21.md": "## log\n"})
+    gs = G.run_gates(unnamed, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP)
+    gate = _by_name(gs)["guarded_paths"]
+    assert gate.ok is False, gate.detail
+    assert ".github/workflows/ci.yml (matches .github/**)" in gate.detail
+    assert ".github/dependabot.yml (matches .github/**)" in gate.detail
+    assert [g.name for g in gs if g.ok is False] == ["guarded_paths"], G.table(gs)
+
+
+def test_non_goals_and_verification_do_not_name_a_path(repo):
+    task = _task(repo)
+    cfg = _sec(repo)
+
+    # a non_goal that names the guarded path forbids the change; it never authorizes it
+    forbidding = replace(task, non_goals=("Changing .github/workflows/ci.yml",))
+    base, sha = _commit(repo, {**GOOD, ".github/workflows/ci.yml": "name: ci\n"})
+    gate = _by_name(G.run_gates(forbidding, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP))["guarded_paths"]
+    assert gate.ok is False, gate.detail
+    assert ".github/workflows/ci.yml (matches .github/**)" in gate.detail
+
+    # a verification command that names it doesn't either
+    verifying = replace(task, verification=("grep -q name .github/workflows/ci.yml",))
+    base, sha = _commit(repo, {**GOOD, ".github/workflows/ci.yml": "name: ci\non: push\n"})
+    gate = _by_name(G.run_gates(verifying, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP))["guarded_paths"]
+    assert gate.ok is False, gate.detail
+    assert ".github/workflows/ci.yml (matches .github/**)" in gate.detail
+
+
+def test_a_guarded_file_deleted_or_renamed_away_counts(repo):
+    task = _task(repo)
+    cfg = _sec(repo)
+
+    # a guarded file deleted between base and sha counts as changed
+    _commit(repo, {".claude/skills/demo/SKILL.md": "# the demo skill\n"})
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / ".claude/skills/demo/SKILL.md").unlink()
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "delete the skill")
+    sha = git(repo, "rev-parse", "HEAD")
+    gate = _by_name(G.run_gates(task, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP))["guarded_paths"]
+    assert gate.ok is False, gate.detail
+    assert ".claude/skills/demo/SKILL.md (matches .claude/**)" in gate.detail
+
+    # … and so does one renamed away, which git's rename detection would otherwise hide: the
+    # changed paths are read without it
+    _commit(repo, {".gitlab-ci.yml": "stages:\n  - test\n"})
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "mv", ".gitlab-ci.yml", "gitlab.yml")
+    git(repo, "commit", "-q", "-m", "rename the CI config away")
+    sha = git(repo, "rev-parse", "HEAD")
+    # the scenario really is a rename: plain --name-only lists only the new path …
+    assert git(repo, "diff", "--name-only", f"{base}..{sha}").split() == ["gitlab.yml"]
+    # … so only --no-renames shows the guarded path the change took away
+    assert ".gitlab-ci.yml" in git(repo, "diff", "--name-only", "--no-renames", f"{base}..{sha}").split()
+    gate = _by_name(G.run_gates(task, repo, base, sha, Unsandboxed(repo), cfg, skip=SKIP))["guarded_paths"]
+    assert gate.ok is False, gate.detail
+    assert f".gitlab-ci.yml (matches {_guard('.gitlab-ci.yml', cfg)})" in gate.detail
