@@ -6,15 +6,21 @@ that hold an image's filesystem, and runs the commands of `docker exec` and of a
 `docker run` with bash in the given directory (`-w`, else the first bind mount, else the
 image's root), mapping the absolute paths inside them the way the container would see
 them: bind targets resolve to their sources, other paths into the image's filesystem, and
-paths neither has stay as they are. A command's environment is the image's (PATH below)
-plus its `-e` flags — none of the host's is passed through.
+paths neither has stay as they are. A command's environment is the image's PATH plus its
+`-e` flags — none of the host's is passed through. An image's PATH — `docker image
+inspect`'s Config.Env, and a command's default environment — is a `PATH` file inside the
+image when it has one, else the default below; `docker image inspect` also reports the
+image's `Size`, its directory's byte total.
 
 The calls it answers (anything else exits 2, so an unmodelled call fails loudly):
 
     docker info | version                      the daemon answers
     docker image inspect IMAGE [-f FMT]        the image's id with -f, else a JSON document
-                                               holding Id and Config.Env; exit 1 when the
-                                               image isn't in docker-images/
+                                               holding Id, Config.Env and Size; exit 1 when
+                                               the image isn't in docker-images/
+    docker pull IMAGE                          the image is copied from docker-registry/ into
+                                               docker-images/, so it answers as present; exit
+                                               1 when the registry has no such image
     docker images -q [IMAGE]                   the ids of the images that exist
     docker run [-d] [--rm] [flags] IMAGE [CMD…] -d registers a container and prints its id;
                                                with a command and no -d it runs now, and
@@ -44,6 +50,7 @@ import hashlib, json, os, re, shlex, shutil, subprocess, sys, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 IMAGES = os.path.join(HERE, "docker-images")
+REGISTRY = os.path.join(HERE, "docker-registry")
 STATE = os.path.join(HERE, "docker-state.json")
 IMAGE_PATH = "__IMAGE_PATH__"
 BASH = shutil.which("bash") or "/bin/bash"
@@ -126,6 +133,27 @@ def image_id(name):
     return hashlib.sha256(name.encode()).hexdigest()[:12]
 
 
+def image_path(name):
+    """The image's PATH: a PATH file the image carries, else the default below."""
+    try:
+        with open(os.path.join(image_dir(name), "PATH")) as held:
+            return held.read().strip()
+    except OSError:
+        return IMAGE_PATH
+
+
+def image_size(name):
+    """The image's byte total, as `docker image inspect` reports a real image's."""
+    total = 0
+    for base, _dirs, files in os.walk(image_dir(name)):
+        for held in files:
+            try:
+                total += os.path.getsize(os.path.join(base, held))
+            except OSError:
+                pass
+    return total
+
+
 def image_prefix(path, imgdir):
     """The longest prefix of `path` that exists in the image's filesystem."""
     parts = [p for p in path.split("/") if p]
@@ -176,7 +204,7 @@ def execute(image, mounts, tail, extra, workdir):
         print("fake docker: no directory for " + workdir, file=sys.stderr)
         return 127
     text = rewrite(" ".join(shlex.quote(t) for t in tail), mounts, imgdir)
-    env = {"PATH": IMAGE_PATH, "HOME": "/root"}
+    env = {"PATH": image_path(image), "HOME": "/root"}
     env.update(extra)
     try:
         p = subprocess.run([BASH, "-c", text], cwd=cwd, env=env,
@@ -221,7 +249,24 @@ def main():
             print(image_id(name))
         else:
             print(json.dumps([{"Id": "sha256:" + image_id(name),
-                               "Config": {"Env": ["PATH=" + IMAGE_PATH]}}]))
+                               "Config": {"Env": ["PATH=" + image_path(name)]},
+                               "Size": image_size(name)}]))
+        return 0
+    if cmd == "pull":
+        _, pos = parse(rest)
+        missing = [p for _, p in pos
+                   if not os.path.isdir(os.path.join(REGISTRY, p))]
+        for _, name in pos:
+            if name in missing or os.path.isdir(image_dir(name)):
+                continue
+            shutil.copytree(os.path.join(REGISTRY, name), image_dir(name))
+        if missing:
+            for name in missing:
+                print("pull access denied for " + name + ", repository does not exist"
+                      " or may require 'docker login'", file=sys.stderr)
+            return 1
+        for _, name in pos:
+            print("Status: Downloaded image for " + name)
         return 0
     if cmd == "images":
         _, pos = parse(rest)
@@ -297,15 +342,19 @@ class FakeDocker:
     def __init__(self, bin: Path):
         self.bin = Path(bin)
         self.images = self.bin / "docker-images"
+        self.registry = self.bin / "docker-registry"
         self.state = self.bin / "docker-state.json"
 
     def docker(self) -> str:
         """The fake CLI's path, for tests that run it without PATH."""
         return str(self.bin / "docker")
 
-    def image(self, name: str, files: dict[str, str] | None = None) -> Path:
-        """Create a fake image: a directory holding the image's filesystem. Returns it."""
-        img = self.images / name
+    def image(self, name: str, files: dict[str, str] | None = None,
+              *, pullable: bool = False) -> Path:
+        """Create a fake image: a directory holding the image's filesystem, in the
+        registry (so only `docker pull` makes it present) when `pullable`, else among
+        the images the daemon already has. Returns the directory."""
+        img = (self.registry if pullable else self.images) / name
         img.mkdir(parents=True, exist_ok=True)
         for rel, text in (files or {}).items():
             p = img / rel
