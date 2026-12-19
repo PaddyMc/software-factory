@@ -41,6 +41,10 @@ DEFAULT_MODEL = "openrouter:z-ai/glm-5.3"
 PROVIDER_KEYS = {"openrouter": "OPENROUTER_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 
 
+def _empty_inbox(before_step: int) -> list[tuple[str, str]]:
+    return []
+
+
 @dataclass
 class Ctx:
     task: Task | None
@@ -63,6 +67,7 @@ class Ctx:
     progress: Callable[..., None] = lambda *a: None
     record: Callable[[dict], None] = lambda event: None                        # full transcript event
     outputs: Callable[[], Path | None] = lambda: None                          # this run's saved-output directory
+    inbox: Callable[[int], list[tuple[str, str]]] = _empty_inbox               # (sent_at, text), oldest first
 
 
 @dataclass
@@ -433,8 +438,8 @@ def repository_map(worktree: Path, spec_refs: tuple[str, ...]) -> str:
 
 
 def recursion_limit(max_steps: int) -> int:
-    """Graph-step backstop for an agent allowed `max_steps` model calls (4 nodes per step + slack)."""
-    return 4 * max_steps + 25
+    """Graph-step backstop for an agent allowed `max_steps` model calls (5 nodes per step + slack)."""
+    return 5 * max_steps + 25
 
 
 def tool_errors(worktree: Path) -> ToolErrorMiddleware:
@@ -593,6 +598,31 @@ class NudgeMiddleware(AgentMiddleware):
         return handler(request.override(messages=[*request.messages, *(HumanMessage(text) for _, text in nudges)]))
 
 
+SAID_HEADING = "# A message from the person running the factory"
+SAID_GUIDANCE = "It is guidance: your task's contract still decides what is in scope."
+
+
+class InboxMiddleware(AgentMiddleware):
+    """Put the run's waiting human messages into the conversation before the next model call."""
+    def __init__(self, tag: str, ctx: Ctx, out: Output):
+        super().__init__()
+        self.tag = tag
+        self.ctx = ctx
+        self.out = out
+
+    def before_model(self, state, runtime):
+        before_step = self.out.steps + 1
+        waiting = self.ctx.inbox(before_step)
+        if not waiting:
+            return None
+        messages = []
+        for sent_at, text in waiting:
+            messages.append(HumanMessage(f"{SAID_HEADING}\n\n{text}\n\n{SAID_GUIDANCE}"))
+            self.ctx.record({"type": "said", "text": text, "sent_at": sent_at, "before_step": before_step})
+            self.ctx.log(self.tag, "you said: " + clip(text, 240))
+        return {"messages": messages}
+
+
 @dataclass
 class _Carried:
     """One build step's resumable conversation, or an error that forbids resuming it."""
@@ -669,7 +699,9 @@ class LangChainRoles:
             if block:
                 message = f"{message}\n\n{block}"
 
+        out = Output(text="", model=spec, prompt_version=version)
         middleware = [ModelCallLimitMiddleware(run_limit=steps, exit_behavior="end"),
+                      InboxMiddleware(tag, ctx, out),
                       ModelRetryMiddleware(**MODEL_RETRY, on_failure="error"), tool_errors(ctx.worktree)]
         trimmer = None
         if "trim" in step.loop:
@@ -688,12 +720,11 @@ class LangChainRoles:
             ctx.record({"type": "resumed", "messages": len(carried)})
         ctx.record({"type": "system", "model": spec, "max_steps": steps, "content": system})
         ctx.record({"type": "human", "content": message})
-        out = Output(text="", model=spec, prompt_version=version)
         human = HumanMessage(message)
         history = [human]
-        # Each agent step runs 4 graph nodes (call-limit before_model, model, call-limit after_model,
-        # tools). ModelCallLimitMiddleware enforces max_steps; the recursion limit is only a backstop
-        # and must sit above 4 * steps or a run that finishes on its last step is killed.
+        # Each agent step runs 5 graph nodes (call-limit and inbox before_model, model, call-limit
+        # after_model, tools). ModelCallLimitMiddleware enforces max_steps; the recursion limit is only
+        # a backstop and must sit above 5 * steps or a run that finishes on its last step is killed.
         try:
             for update in agent.stream({"messages": [*carried, human]},
                                        config={"recursion_limit": recursion_limit(steps)}, stream_mode="updates"):
@@ -801,6 +832,7 @@ class LangChainRoles:
         history.append(HumanMessage(reask))
         messages.append(history[-1])
         middleware = [ModelCallLimitMiddleware(run_limit=REASK_STEPS, exit_behavior="end"),
+                      InboxMiddleware(tag, ctx, out),
                       ModelRetryMiddleware(**MODEL_RETRY, on_failure="error"), tool_errors(ctx.worktree)]
         if trimmer:
             middleware.append(trimmer)

@@ -264,6 +264,9 @@ def render_transcript(path: Path, full: bool = False, limit: int = 2000) -> str:
                        + (f"\n{e['content']}" if full else f" ({len(e.get('content', ''))} chars; --full to show)"))
         elif t == "human":
             out.append(f"{at} [task message]\n{cut(e['content'])}")
+        elif t == "said":
+            sent_at = e.get("sent_at", "")[11:19]
+            out.append(f"{sent_at} [you said, before step {e['before_step']}]\n{cut(e['text'])}")
         elif t == "ai":
             cost = f" ${e['cost_usd']:.4f}" if e.get("cost_usd") is not None else ""
             u = e.get("usage", {})

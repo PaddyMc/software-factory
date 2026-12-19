@@ -1,18 +1,28 @@
-"""Steering a running task (steer-t01): `factory say` stores a message on the board for the
-run that is going on now and refuses a task that isn't running; `factory show` lists that
-run's messages and what became of each. Nothing delivers them yet."""
+"""Steering a running task (steer): `factory say` stores a message on the board for the run that
+is going on now and refuses a task that isn't running; `factory show` lists that run's messages and
+what became of each. The t02 tests cover delivery: the pipeline hands the run's waiting messages to
+the agent that is running, before its next model call, in every step kind and flow."""
 
 import datetime as dt
 import io
+import json
 import os
 import re
 import subprocess
 import sys
+import time
+from pathlib import Path
 
+from langchain_core.messages import HumanMessage
+
+from conftest import TASK, plan_text
+from factory import agents
 from factory.cli import main
 from factory.contracts import parse_text
 from factory.db import ACTIVE, open_db, pid_alive
-from conftest import TASK, plan_text
+from factory.pipeline import Pipeline
+from fake_model import ScriptedModel, call, scripts
+from test_pipeline import E2E, SANDBOX, SKIP, _flow_config, factory_repo
 
 PLAN = "docs/plans/demo/demo.md"
 LIMIT = 4_000
@@ -252,3 +262,295 @@ def test_show_lists_this_runs_messages_and_their_fate(repo, home, monkeypatch, c
     shown = [lines.index(line) for line in (waiting_line, delivered_line, role_line, dropped_line)]
     assert shown == sorted(shown)
     assert "a message from an earlier run" not in out
+
+
+# ------------------------------------------------------------- delivery (steer-t02)
+#
+# These run the real pipeline end to end: the scripted model on a real board, the message arriving
+# through a second board connection, as `factory say`, a separate process, would send it.
+
+HEADING = "# A message from the person running the factory"
+GUIDANCE = "It is guidance: your task's contract still decides what is in scope."
+
+
+def _human(text):
+    """The HumanMessage a waiting message becomes in the agent's conversation."""
+    return f"{HEADING}\n\n{text}\n\n{GUIDANCE}"
+
+
+def _rows(db, task_id="demo-t01"):
+    """Every message row the task has, oldest first, whatever became of it."""
+    return db.conn.execute("SELECT * FROM messages WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
+
+
+def _events(run):
+    """One run's transcript as event dicts."""
+    return [json.loads(line) for line in Path(run["transcript"]).read_text().splitlines()]
+
+
+class SteeredModel(ScriptedModel):
+    """The scripted model with a hand on the wheel: it records the request every model call is
+    handed, and at one chosen (role, step) it stores a message through a second board connection —
+    as `factory say`, a separate process, would. Nothing else about the run changes."""
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        reply = super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        plays = self.plays
+        who = plays["_calls"][-1]
+        plays.setdefault("_requests", []).append((*who, [m.model_copy() for m in messages]))
+        note = plays.get("_say")
+        if note and not note.get("sent") and who == (note["role"], note["step"]):
+            note["sent"] = True
+            texts = note["text"] if isinstance(note["text"], list) else [note["text"]]
+            board = open_db(note["home"])     # a second board connection, as another process opens
+            for i, text in enumerate(texts):
+                if i:
+                    time.sleep(1.1)            # sent_at has second precision: keep the messages' times apart
+                board.add_message(note["task"], text)
+            board.close()
+        return reply
+
+
+def _steered(monkeypatch, home, plays, text, at=("BUILDER", 1)):
+    """Run every role with SteeredModel; `at` picks the (role, step) whose model call stores the
+    message, in the scripted model's 0-based step numbering."""
+    plays["_say"] = {"home": home, "task": "demo-t01", "role": at[0], "step": at[1], "text": text}
+    monkeypatch.setattr(agents, "build_model", lambda spec: SteeredModel(plays=plays))
+    return plays
+
+
+def _requests(plays, role):
+    """One role's requests as (0-based model step, messages) pairs, oldest call first."""
+    return [(step, msgs) for r, step, msgs in plays.get("_requests", []) if r == role]
+
+
+def _steering(messages):
+    """The steering HumanMessages one request holds, as plain text."""
+    return [m.content for m in messages
+            if isinstance(m, HumanMessage) and m.content.startswith(HEADING)]
+
+
+def _run_of(db, role):
+    return next(r for r in db.runs("demo-t01") if r["role"] == role)
+
+
+def test_a_message_reaches_the_running_agent_before_its_next_model_call(factory_repo, home, fake_gh,
+                                                                        monkeypatch):
+    """A message another process stores mid-run reaches the running agent's next model call."""
+    text = "Don't commit: the factory commits for you."
+    plays = _steered(monkeypatch, home, scripts(review_verdicts=["APPROVE"]), text, at=("BUILDER", 1))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    # The builder's step 2 stored the message, so step 3's request is the one that reads it.
+    build = _requests(plays, "BUILDER")
+    assert [step for step, _ in build] == [0, 1, 2, 3, 4, 5]
+    assert _steering(build[1][1]) == []                 # it arrived during that call: too late for it
+    assert _steering(build[2][1]) == [_human(text)]     # the next model call reads it
+
+    # The board records the delivery against the run that got it, before the model call that read it.
+    db = open_db(home)
+    assert len(_rows(db)) == 1
+    row = _rows(db)[0]
+    assert row["text"] == text and row["run_id"] == _run_of(db, "build")["id"]
+    assert row["before_step"] == 3 and row["delivered_at"] and not row["dropped_at"]
+    assert _as_utc(row["delivered_at"]) >= _as_utc(row["sent_at"])
+
+
+def test_a_delivered_message_stays_in_the_conversation(factory_repo, home, fake_gh, monkeypatch):
+    """A delivered message lives in the agent's conversation state, so the later model calls of that
+    run read it, and a resumed attempt carries it along without being handed it again."""
+    _flow_config(factory_repo, "flow: steered\nflows:\n  steered:\n"
+                                "    - plan\n"
+                                "    - {kind: build, loop: [map, trim, nudge, resume]}\n"
+                                "    - review\n"
+                                "    - gates\n"
+                                "    - verify\n")
+    text = "Keep the greeting to one line."
+    plays = _steered(monkeypatch, home, scripts(review_verdicts=["CHANGES", "APPROVE"]), text,
+                     at=("BUILDER", 1))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    build = _requests(plays, "BUILDER")
+    # Six model calls in the first attempt, then the one the reviewer's CHANGES resumed.
+    assert [step for step, _ in build] == [0, 1, 2, 3, 4, 5, 6]
+    for _, msgs in build[:2]:
+        assert _steering(msgs) == []                  # it was not in the conversation before it was sent
+    for _, msgs in build[2:-1]:
+        assert _steering(msgs) == [_human(text)]     # it stays in the state: every later call reads it
+    assert _steering(build[-1][1]) == [_human(text)]  # the resumed attempt's carried messages hold it, once
+
+    # It was delivered once, to the first attempt, before its 3rd model call.
+    db = open_db(home)
+    builds = [r for r in db.runs("demo-t01") if r["role"] == "build"]
+    assert [r["attempt"] for r in builds] == [1, 2]
+    assert len(_rows(db)) == 1
+    row = _rows(db)[0]
+    assert row["run_id"] == builds[0]["id"] and row["before_step"] == 3 and row["delivered_at"]
+
+
+def test_a_message_sent_while_no_agent_runs_goes_to_the_next_agent(factory_repo, home, fake_gh,
+                                                                    monkeypatch):
+    """The gates are no agent: a message stored while they run waits, and the run's next agent —
+    here the reviewer — reads it at its first model call."""
+    _flow_config(factory_repo, "flow: steered\nflows:\n  steered:\n"
+                                "    - {kind: build, loop: [map, trim, nudge]}\n"
+                                "    - gates\n"
+                                "    - review\n"
+                                "    - verify\n")
+    text = "The greeting must stay lowercase."
+    plays = scripts(review_verdicts=["APPROVE"])
+    monkeypatch.setattr(agents, "build_model", lambda spec: SteeredModel(plays=plays))
+    real_gates = Pipeline.gates
+
+    def gates_with_a_message(self, s):
+        board = open_db(home)      # a second board connection, as factory say opens
+        board.add_message("demo-t01", text)
+        board.close()
+        return real_gates(self, s)
+
+    monkeypatch.setattr(Pipeline, "gates", gates_with_a_message)
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    # The builder was already done when it arrived, and no agent runs during the gates.
+    assert all(_steering(msgs) == [] for _, msgs in _requests(plays, "BUILDER"))
+    # The reviewer's first model call reads it, and it stays in that conversation.
+    review = _requests(plays, "REVIEWER")
+    assert [step for step, _ in review] == [0, 1]
+    assert _steering(review[0][1]) == [_human(text)] and _steering(review[1][1]) == [_human(text)]
+
+    db = open_db(home)
+    row = _rows(db)[0]
+    assert row["run_id"] == _run_of(db, "review")["id"]
+    assert row["before_step"] == 1 and row["delivered_at"] and not row["dropped_at"]
+
+
+def test_an_agent_at_its_step_limit_leaves_messages_for_the_next(factory_repo, home, fake_gh,
+                                                                  monkeypatch):
+    """ModelCallLimitMiddleware ends the agent before it can take a waiting message: the message
+    the agent's last model call stored stays waiting, and the next agent reads it first."""
+    _flow_config(factory_repo, "flow: steered\nflows:\n  steered:\n"
+                                "    - plan\n"
+                                "    - {kind: build, max_steps: 3, loop: [map, trim, nudge]}\n"
+                                "    - review\n"
+                                "    - gates\n"
+                                "    - verify\n")
+    text = "Say why the e2e test is missing."
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"] = [
+        call("write_file", path="src/greet.txt", content="hello\n"),
+        call("write_file", path="crates/e2e/tests/greet.rs", content=E2E),
+        call("write_file", path="docs/sessions/2026-10-09.md", content="## [12:00] demo-t01\n"),
+    ]
+    _steered(monkeypatch, home, plays, text, at=("BUILDER", 2))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    # The builder was cut off at its three-call limit, and no model call of its own read the
+    # message it stored during its last one.
+    build = _requests(plays, "BUILDER")
+    assert [step for step, _ in build] == [0, 1, 2] and all(_steering(msgs) == [] for _, msgs in build)
+    db = open_db(home)
+    assert "(step limit)" in _run_of(db, "build")["outcome"]
+
+    # It waited, and the run's next agent read it at its first model call.
+    review = _requests(plays, "REVIEWER")
+    assert _steering(review[0][1]) == [_human(text)]
+    row = _rows(db)[0]
+    assert row["run_id"] == _run_of(db, "review")["id"]
+    assert row["before_step"] == 1 and row["delivered_at"] and not row["dropped_at"]
+
+
+def test_two_waiting_messages_arrive_oldest_first(factory_repo, home, fake_gh, monkeypatch):
+    """Messages waiting together are handed over together at the next model call: oldest first,
+    each as its own human message, and each recorded and delivered on its own."""
+    texts = ["Read the failing output before you edit.", "Then keep the change to one file."]
+    plays = _steered(monkeypatch, home, scripts(review_verdicts=["APPROVE"]), texts, at=("BUILDER", 1))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    build = _requests(plays, "BUILDER")
+    assert _steering(build[2][1]) == [_human(texts[0]), _human(texts[1])]   # oldest first, each its own
+    assert _steering(build[3][1]) == [_human(texts[0]), _human(texts[1])]  # and both stay in the state
+
+    db = open_db(home)
+    rows = _rows(db)
+    assert [r["text"] for r in rows] == texts                          # oldest first on the board too
+    assert [_as_utc(r["sent_at"]) for r in rows] == sorted(_as_utc(r["sent_at"]) for r in rows)
+    assert all(r["run_id"] == _run_of(db, "build")["id"] and r["before_step"] == 3
+               and r["delivered_at"] and not r["dropped_at"] for r in rows)
+    said = [e for e in _events(_run_of(db, "build")) if e["type"] == "said"]
+    assert [(e["text"], e["before_step"]) for e in said] == [(texts[0], 3), (texts[1], 3)]
+
+
+def test_an_earlier_runs_message_never_reaches_this_run(factory_repo, home, fake_gh, monkeypatch):
+    """A waiting message belongs to the run it was sent to: one left over from an earlier run
+    waits on — no agent of this run reads it, and none marks it delivered."""
+    db = open_db(home)
+    db.conn.execute("INSERT INTO messages (task_id, run_started, text, sent_at) "
+                    "VALUES ('demo-t01', '2026-01-01T10:00:00+00:00', 'left over from the run before', "
+                    "'2026-01-01T10:00:05+00:00')")
+    db.conn.commit()
+    db.close()
+
+    text = "This one is for the run going on now."
+    plays = _steered(monkeypatch, home, scripts(review_verdicts=["APPROVE"]), text, at=("BUILDER", 1))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    # This run's message reached the builder; the earlier run's shows in no request at all.
+    build = _requests(plays, "BUILDER")
+    assert _steering(build[2][1]) == [_human(text)]
+    assert all(_steering(msgs) in ([], [_human(text)]) for _, _, msgs in plays["_requests"])
+
+    db = open_db(home)
+    rows = {r["text"]: r for r in _rows(db)}
+    assert rows["left over from the run before"]["delivered_at"] is None
+    assert rows[text]["delivered_at"] and rows[text]["run_id"] == _run_of(db, "build")["id"]
+
+
+def test_without_messages_the_agent_runs_as_before(factory_repo, home, fake_gh, monkeypatch):
+    """Ctx's inbox defaults to handing back nothing, and a run with no message on the board makes
+    the same requests, transcript and log it made before steering existed."""
+    ctx = agents.Ctx(task=None, worktree=Path(factory_repo), base_sha="fake", attempt=0, sandbox=None)
+    assert callable(ctx.inbox) and ctx.inbox(1) == [] and ctx.inbox(99) == []
+
+    plays = scripts(review_verdicts=["APPROVE"])
+    monkeypatch.setattr(agents, "build_model", lambda spec: SteeredModel(plays=plays))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    # No steering HumanMessage in any role's conversation.
+    assert not [msgs for _, _, msgs in plays["_requests"] if _steering(msgs)]
+    # No said event in any transcript, no `you said:` line in the run log.
+    db = open_db(home)
+    events = [e for r in db.runs("demo-t01") if r["transcript"] and Path(r["transcript"]).is_file()
+              for e in _events(r)]
+    assert not [e for e in events if e["type"] == "said"]
+    assert "you said:" not in (home / "logs/demo-t01.log").read_text()
+    # ... and the run still ends where it always did.
+    assert db.task("demo-t01")["status"] == "pr_open"
+    assert [(r["role"], r["outcome"]) for r in db.runs("demo-t01")] == [
+        ("plan", "done"), ("build", "committed"), ("review", "APPROVE"),
+        ("verify", "pass"), ("verify", "report"), ("pr", "opened")]
+
+
+def test_said_events_show_in_the_transcript_and_the_log(factory_repo, home, fake_gh, monkeypatch,
+                                                        capsys):
+    """The agent's transcript records the delivery, the run log shows it under the agent's tag
+    (clipped to 240 characters), and `factory transcript` prints it."""
+    text = "w" * 300          # long enough that the log line has to clip it
+    _steered(monkeypatch, home, scripts(review_verdicts=["APPROVE"]), text, at=("BUILDER", 1))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    row = _rows(db)[0]
+    said = [e for e in _events(_run_of(db, "build")) if e["type"] == "said"]
+    assert len(said) == 1
+    assert {k: said[0][k] for k in ("type", "text", "sent_at", "before_step")} == {
+        "type": "said", "text": text, "sent_at": row["sent_at"], "before_step": 3}
+
+    # The run log shows it under the agent's tag, clipped to 240 characters.
+    log = (home / "logs/demo-t01.log").read_text()
+    assert re.search(rf"^\d\d:\d\d:\d\d \[build#1\] you said: {text[:239]}…$", log, re.M), log
+
+    # `factory transcript` prints it as its own line, then the text.
+    assert main(["transcript", "demo-t01", "--role", "build", "--full"]) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"^\d\d:\d\d:\d\d \[you said, before step 3\]$", out, re.M), out
+    assert f"[you said, before step 3]\n{text}" in out, out
