@@ -164,7 +164,7 @@ on:
 
 ### Protect the two branches
 
-On `main`, require a pull request and an approving review, the CI checks, and the manually started `live smoke` check. On `dev`, require the CI checks but **no approving review** (`required_pull_request_reviews` is `null`), so the lander can merge through GitHub's API. These commands use this repository's check names; adapt the contexts to your own jobs.
+On `main`, require a pull request and an approving review, the CI checks, the manually started `live smoke` check, and the `release review` status. On `dev`, require the CI checks but **no approving review** (`required_pull_request_reviews` is `null`), so the lander can merge through GitHub's API. These commands use this repository's check names; adapt the contexts to your own jobs. The release-review requirement puts the releaser's PROMOTE/HOLD result at the human release merge; it does not make `factory land` pause on a HOLD.
 
 For `main`:
 
@@ -177,7 +177,8 @@ gh api --method PUT repos/{owner}/{repo}/branches/main/protection --input - <<'J
       "tests (incl. end-to-end pipeline with a scripted model)",
       "package",
       "end-to-end: a plan to the release branch through dev",
-      "live smoke"
+      "live smoke",
+      "release review"
     ]
   },
   "enforce_admins": true,
@@ -246,6 +247,8 @@ The token stays in the factory process's environment; agents do not receive secr
 
 First add `OPENROUTER_API_KEY` as an **Actions repository secret**. The live smoke needs it to run the repository's pinned models with `factory bench run --require-solved`.
 
+A hand-run `factory promote` also runs the read-only **releaser** on the whole promotion. Its shell needs `OPENROUTER_API_KEY` (or the key for its configured model provider), separate from the Actions secret. It spends **one review per trunk head**, reusing a PROMOTE or HOLD already recorded at that head; failed reviews can be retried. `factory land` promotes without running the releaser. Use `--no-review` to skip it explicitly, `--model SPEC` to override its model, or `factory promote --show` to read the newest full report. `--dry-run` runs no agent and changes nothing on GitHub.
+
 When `dev` is ready to release, open or update the promotion PR and start the live smoke on its head:
 
 ```sh
@@ -253,7 +256,7 @@ factory promote
 gh workflow run live-smoke.yml --ref dev
 ```
 
-Do not move `dev` between starting the smoke and merging its promotion PR: the smoke must belong to the PR's exact head. Wait for `live smoke` and the other required checks to pass, then have a human merge the promotion PR into `main` **with a merge commit** (not a squash or rebase), for example with `gh pr merge PROMOTION_PR --merge`. That merge is the human release approval. If `main` has commits `dev` lacks, merge `main` into `dev` first and repeat the checks.
+Do not move `dev` between starting the smoke and merging its promotion PR: the smoke must belong to the PR's exact head. Read the [Release review](docs/architecture.md#release-review) section and the PR's verdict before merging. Wait for `live smoke` and the other required checks to pass, then have a human merge the promotion PR into `main` **with a merge commit** (not a squash or rebase), for example with `gh pr merge PROMOTION_PR --merge`. That merge is the human release approval. If `main` has commits `dev` lacks, merge `main` into `dev` first and repeat the checks.
 
 This repository's [`.github/workflows/live-smoke.yml`](.github/workflows/live-smoke.yml) is an example for other projects: it is manual-only, checks out the ref on which it was started, uses a throwaway `$FACTORY_HOME`, and runs the shipped bench cases with the pinned models. Copy and adapt its case inputs and required secret when setting up another trunk.
 

@@ -536,6 +536,7 @@ def test_readme_required_checks_match_workflow_job_names(branch):
     if branch == "main":
         smoke = yaml.safe_load((workflows / "live-smoke.yml").read_text())
         expected.add(smoke["jobs"]["live-smoke"]["name"])
+        expected.add("release review")   # the commit status `factory promote` posts (release-review-t05)
 
     readme = (repo / "README.md").read_text()
     payload = re.search(rf"/branches/{branch}/protection[^\n]*\n(.*?)\nJSON$", readme, re.M | re.S)
@@ -1702,3 +1703,168 @@ def test_docs_describe_land_handoffs():
     # ------------------------------------------------------------------ the session log
     assert sorted((repo / "docs/sessions").glob("*-land-handoffs-t08.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-land-handoffs-t08.md)"
+
+
+# The release review (release-review-t05): the docs describe what t01…t04 shipped — the releaser and
+# its review in the architecture's `Watching and promotion` and its Policy and Roles table, the
+# reference's promote flags, `release` role and troubleshooting rows, the README's required
+# `release review` context and its promote walk-through, the factory-ops skill's HOLD answer in its
+# template and installed copy, and NEXT.md's item 26.
+
+
+def test_the_docs_describe_the_release_review():
+    """The release review is documented where its operator looks for it: the architecture's
+    `Watching and promotion` subsection covers the releaser — what it reads and writes, that it runs
+    only when `factory promote` is run by hand and once per trunk head, the out-of-date line after a
+    landing, and the `release review` status with its four states — and says factory land ignores
+    that status, so a HOLD doesn't pause landing; its Roles table has a releaser row and its Policy
+    calls the review advice and a check while a human still merges into the release branch; the
+    reference lists `factory promote` with all four flags, the `release` role for models and
+    max_steps, and troubleshooting rows for a failed review, the not-reviewed line and a promotion
+    PR blocked by the check; the README adds `release review` to main's required contexts and its
+    promote section says the releaser needs OPENROUTER_API_KEY and spends one review per trunk head,
+    read before merging; the factory-ops skill, shipped as a template and copied into this
+    repository, where it stays identical, answers a HOLD release review; and NEXT.md marks item 26
+    done."""
+    repo = PACKAGE.parent
+
+    # --------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    landing = _section(arch, "## Landing on the trunk")
+    watching = _section(landing, "### Watching and promotion")
+
+    # What the releaser reads and writes: the whole change, read-only, as release notes,
+    # findings and a verdict.
+    assert re.search(r"releaser", watching, re.I), \
+        "`Watching and promotion` doesn't name the releaser"
+    assert re.search(r"read[- ]only", watching, re.I), \
+        "`Watching and promotion` doesn't say the releaser is read-only"
+    assert re.search(r"whole (change|diff)", watching, re.I), \
+        "`Watching and promotion` doesn't say the releaser reads the whole change"
+    assert re.search(r"release notes", watching, re.I), \
+        "`Watching and promotion` doesn't say the releaser writes release notes"
+    assert re.search(r"findings", watching, re.I), \
+        "`Watching and promotion` doesn't say the releaser writes findings"
+    assert "PROMOTE" in watching and "HOLD" in watching, \
+        "`Watching and promotion` doesn't give the releaser's PROMOTE and HOLD verdicts"
+
+    # It runs only when `factory promote` is run by hand, and once per trunk head.
+    assert re.search(r"(by hand|manual)[\s\S]{0,200}review|review[\s\S]{0,200}(by hand|manual)",
+                     watching, re.I), \
+        "`Watching and promotion` doesn't tie the review to `factory promote` run by hand"
+    assert re.search(r"(once|one review|a single review) per (\S+ )?(head|commit)", watching, re.I), \
+        "`Watching and promotion` doesn't say the review runs once per trunk head"
+
+    # After a landing, the review is out of date and the body says the head wasn't reviewed.
+    assert re.search(r"out.of.date", watching, re.I), \
+        "`Watching and promotion` doesn't mark the review out of date after a landing"
+    assert re.search(r"not reviewed", watching, re.I), \
+        "`Watching and promotion` doesn't give the not-reviewed line"
+
+    # The `release review` status and its four states.
+    assert "release review" in watching, \
+        "`Watching and promotion` doesn't name the `release review` status"
+    assert re.search(r"PROMOTE[\s\S]{0,160}success|success[\s\S]{0,160}PROMOTE", watching), \
+        "`Watching and promotion` doesn't give the status's success state for PROMOTE"
+    assert re.search(r"HOLD[\s\S]{0,160}failure|failure[\s\S]{0,160}HOLD", watching), \
+        "`Watching and promotion` doesn't give the status's failure state for HOLD"
+    assert re.search(r"\berror\b", watching), \
+        "`Watching and promotion` doesn't give the status's error state"
+    assert re.search(r"pending", watching), \
+        "`Watching and promotion` doesn't give the status's pending state"
+
+    # factory land ignores the status, so a HOLD doesn't pause landing.
+    assert re.search(r"ignor", watching, re.I) and re.search(r"pause", watching, re.I), \
+        "`Watching and promotion` doesn't say factory land ignores the status, so a HOLD doesn't pause landing"
+
+    # The Roles table has a releaser row.
+    roles = _table(_section(arch, "### Roles"))
+    assert any(re.match(r"\| releaser \|", row) for row in roles), \
+        "the Roles table has no releaser row"
+
+    # The Policy: the release review is advice and a check; a human still merges into the
+    # release branch.
+    policy = _section(arch, "## Policy")
+    review = [line for line in policy.splitlines() if re.search(r"release review", line, re.I)]
+    assert review, "the Policy doesn't cover the release review"
+    assert any(re.search(r"advice", line, re.I) and re.search(r"check", line) for line in review), \
+        "the Policy doesn't say the release review is advice and a check"
+    assert any(re.search(r"human", line, re.I) and re.search(r"release branch", line, re.I)
+               for line in policy.splitlines()), \
+        "the Policy doesn't say a human still merges into the release branch"
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    commands = _table(_section(ref, "## Commands"))
+    promote_cmd = next((row for row in commands if row.startswith("| `factory promote")), None)
+    assert promote_cmd, "the Commands table has no `factory promote` row"
+    for flag in ("--dry-run", "--no-review", "--model SPEC", "--show"):
+        assert flag in promote_cmd, f"`factory promote` is documented without its {flag} flag"
+    assert "release review" in promote_cmd, \
+        "`factory promote` is documented without saying what its review flags do"
+
+    keys = _table(_section(ref, "## Configure a project"))
+    assert "release" in _row(keys, "models"), "the `models` row doesn't list the `release` role"
+    assert "release" in _row(keys, "max_steps"), "the `max_steps` row doesn't list the `release` role"
+
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any(re.search(r"release review failed", row) for row in trouble), \
+        "no troubleshooting row for `release review failed: …`"
+    assert any(re.search(r"Not reviewed at", row) for row in trouble), \
+        "no troubleshooting row for `Not reviewed at …`"
+    assert any(re.search(r"release review", row) and re.search(r"block", row, re.I)
+               and not re.search(r"release review failed|Not reviewed at", row)
+               for row in trouble), \
+        "no troubleshooting row for a promotion PR blocked by a failing `release review` check"
+
+    # ------------------------------------------------------------------------- README.md
+    readme = (repo / "README.md").read_text()
+    protect = _section(readme, "### Protect the two branches")
+    payload = re.search(r"/branches/main/protection[^\n]*\n(.*?)\nJSON$", protect, re.M | re.S)
+    assert payload, "`Protect the two branches` has no main branch-protection example"
+    assert "release review" in json.loads(payload[1])["required_status_checks"]["contexts"], \
+        "main's required contexts in the README don't include `release review`"
+
+    promote = _section(readme, "### Promote to the release branch")
+    assert re.search(r"releaser", promote, re.I), \
+        "`Promote to the release branch` doesn't say `factory promote` runs the releaser"
+    assert re.search(r"releaser[\s\S]{0,200}OPENROUTER_API_KEY"
+                     r"|OPENROUTER_API_KEY[\s\S]{0,200}releaser", promote, re.I), \
+        "`Promote to the release branch` doesn't say the releaser needs OPENROUTER_API_KEY"
+    assert re.search(r"(one|a single) review per|once per", promote, re.I), \
+        "`Promote to the release branch` doesn't say the releaser spends one review per trunk head"
+    assert re.search(r"\[[^\]]*[Rr]elease review[^\]]*\]\(docs/architecture\.md#[^)]+\)"
+                     r"[\s\S]{0,200}before"
+                     r"|before[\s\S]{0,200}\[[^\]]*[Rr]elease review[^\]]*\]"
+                     r"\(docs/architecture\.md#[^)]+\)", promote), \
+        "`Promote to the release branch` doesn't say to read the Release review section before merging"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    held = [row for row in requests if re.search(r"hold|held", row, re.I) and "release review" in row]
+    assert held, "no request row for a HOLD release review"
+    row = held[0]
+    assert "factory promote --show" in row, \
+        "the HOLD release review row doesn't answer with `factory promote --show`"
+    assert re.search(r"fix", row, re.I) and "trunk" in row, \
+        "the HOLD release review row doesn't say to fix on the trunk"
+    assert "again" in row, \
+        "the HOLD release review row doesn't say to run `factory promote` again"
+
+    # -------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    rows = [line for line in nxt.splitlines()
+            if line.startswith("|") and ("reviews a promotion as a whole" in line
+                                         or re.match(r"\| (?:✓ \| )?26[. |]", line))]
+    assert rows, "NEXT.md's table has no item 26 row (nothing reviews a promotion as a whole)"
+    assert rows[0].startswith("| ✓ |"), "NEXT.md's item 26 isn't marked done"
+    assert re.search(r"architecture\.md#(landing-on-the-trunk|watching-and-promotion|release-review)",
+                     rows[0]), \
+        "the done item doesn't link the architecture section that describes the release review"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-release-review-t05.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-release-review-t05.md)"
