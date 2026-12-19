@@ -25,7 +25,7 @@ from . import prbody
 from . import sandbox as S
 from . import observe
 from .db import ACTIVE, ROLES, open_db, pid_alive
-from .log import RunLog, log_path
+from .log import RunLog, clip, log_path
 from .verification import PASS, classify, tests_run
 
 
@@ -381,6 +381,8 @@ def cmd_run_one(a) -> int:
                     print(f"warning: could not end the claim: {e}", file=sys.stderr)
                 row = db.task(task.id)
         finally:
+            for message in db.drop_messages(task.id):
+                log("run", "not delivered, the run ended first: " + clip(message["text"], 240))
             log.close()
     summary = (f"{task.id}: {row['status']} after {row['attempts']} build(s)"
                + (f" — {row['pr_url']}" if row["pr_url"] else "")
@@ -1604,14 +1606,7 @@ def cmd_show(a) -> int:
         for message in messages:
             sent = dt.datetime.fromisoformat(message["sent_at"].replace("Z", "+00:00"))
             sent = sent.replace(tzinfo=dt.timezone.utc) if sent.tzinfo is None else sent.astimezone(dt.timezone.utc)
-            if message["dropped_at"]:
-                fate = "not delivered: the run ended first"
-            elif message["delivered_at"]:
-                received = db.conn.execute("SELECT * FROM runs WHERE id=?", (message["run_id"],)).fetchone()
-                label = received["step"] or received["role"]
-                fate = f"{label}#{received['attempt']} got it before step {message['before_step']}"
-            else:
-                fate = "waiting"
+            fate = db.message_fate(message)
             print(f"- {sent:%H:%M:%S} UTC — {fate} — {message['text']}")
     record = None
     if _land_configured():

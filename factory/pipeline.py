@@ -53,6 +53,12 @@ def stopped_note() -> str:
     return f"stopped by factory stop at {dt.datetime.now(dt.timezone.utc):%H:%M} UTC; run it again to start over"
 
 
+def _sent_at(message) -> dt.datetime:
+    """A message's sent time as UTC, including timestamps written without a timezone."""
+    sent = dt.datetime.fromisoformat(message["sent_at"].replace("Z", "+00:00"))
+    return sent.replace(tzinfo=dt.timezone.utc) if sent.tzinfo is None else sent.astimezone(dt.timezone.utc)
+
+
 @dataclass
 class Resolution:
     """An open PR's change replayed onto a base it conflicts with (see `replay_worktree`)."""
@@ -370,10 +376,15 @@ class Pipeline:
     # ------------------------------------------------------------ helpers
 
     def ctx(self, s: State, **extra) -> Ctx:
+        messages = tuple(
+            (f"{_sent_at(m):%H:%M} UTC", self.db.message_label(m), m["text"])
+            for m in self.db.run_messages(self.task.id) if m["delivered_at"]
+        )
         kw = dict(task=self.task, worktree=self.wt, base_sha=self.base_sha, attempt=s.get("attempt", 0),
                   sandbox=self.sandbox, plan=s.get("plan", ""), feedback=s.get("feedback", ""),
                   log=self._event, progress=self._progress, record=self._record, outputs=self._outputs,
-                  inbox=lambda before_step: self.db.deliver_messages(self.task.id, self.run_id, before_step))
+                  inbox=lambda before_step: self.db.deliver_messages(self.task.id, self.run_id, before_step),
+                  messages=messages)
         kw.update(extra)
         return Ctx(**kw)
 
@@ -1102,6 +1113,17 @@ class Pipeline:
                       + prbody.demote("## Gates\n\n" + s.get("gates_pr", "")) + "\n\n</details>")
         task_report = prbody.cap(prbody.demote(prbody.task_text(t)), prbody.BLOCK_LIMIT, f"factory show {t.id}")
         task_block = f"<details><summary>The task</summary>\n\n{task_report}\n\n</details>"
+        run_messages = self.db.run_messages(t.id)
+        message_pointer = f"factory show {t.id}"
+        message_block = ""
+        if run_messages:
+            entries = []
+            for message in run_messages:
+                quote = "\n".join("  > " + line for line in message["text"].split("\n"))
+                entries.append(f"- {_sent_at(message):%H:%M:%S} UTC — {self.db.message_fate(message)}\n\n{quote}")
+            report = prbody.cap("\n\n".join(entries), prbody.BLOCK_LIMIT, message_pointer)
+            message_block = (f"<details><summary>Messages during the run ({len(run_messages)})</summary>\n\n"
+                             f"{report}\n\n</details>")
         test_report = s.get("test_report", "")
         test_name = s.get("test_step", self.test_step.name if self.test_step else "test")
         test_pointer = f"factory show {t.id} --step {test_name}"
@@ -1131,6 +1153,7 @@ class Pipeline:
                 "## Checks\n\n" + checks,
                 gate_block,
                 task_block,
+                *([message_block] if run_messages else []),
                 *([test_block] if test_report else []),
                 *blocks.values(),
                 "---\n\n" + end + ("\n\n" + marker if with_marker else ""),
@@ -1152,6 +1175,10 @@ class Pipeline:
             nonlocal test_block
             test_block = f"Acceptance tests ({test_name}): `{test_pointer}`"
 
+        def replace_messages() -> None:
+            nonlocal message_block
+            message_block = f"Messages during the run ({len(run_messages)}): `{message_pointer}`"
+
         def replace_task() -> None:
             nonlocal task_block
             task_block = f"The task: `factory show {t.id}`"
@@ -1162,7 +1189,8 @@ class Pipeline:
 
         steps = [*(lambda step=step: shrink(step) for step in longest),
                  *(lambda step=step: replace(step) for step in longest),
-                 *([shrink_test, replace_test] if test_report else []), replace_task, replace_gates]
+                 *([shrink_test, replace_test] if test_report else []),
+                 *([replace_messages] if run_messages else []), replace_task, replace_gates]
 
         def last_resort() -> str:
             suffix = "\n\n" + tail + "\n\n" + marker
