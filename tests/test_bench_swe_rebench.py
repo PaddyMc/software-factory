@@ -1178,10 +1178,15 @@ def test_prepared_cases_are_holdout_in_the_suite_manifest(tmp_path, fake_docker)
     back."""
     row_a, _ = _good_row(fake_docker, "demo__alpha-1")
     row_b, _ = _good_row(fake_docker, LONG_INSTANCE)
+    # This row genuinely falls in the mine rule's dev bucket (hash byte 21).
+    row_c, _ = _good_row(fake_docker, "demo__beta-4")
     source = _source(tmp_path / "rows.jsonl", [row_a, row_b])
+    with source.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row_c) + "\n")
     out = tmp_path / "suite"
     assert main(_prepare(source, out)) == 0
     rows = {"demo__alpha-1": row_a, LONG_INSTANCE: row_b}
+    rows["demo__beta-4"] = row_c
     ids = sorted(_case_id(instance) for instance in rows)
     assert sorted(path.name for path in out.iterdir()
                    if (path / "case.yaml").is_file()) == ids
