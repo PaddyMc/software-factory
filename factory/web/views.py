@@ -840,7 +840,7 @@ def board(db: DB, cfg: Config, home: Path, port: int | None, token: str = "",
 
 
 def _next_step(db: DB, row, info: Status, contract, actions: str = "",
-               record: handoff.Handoff | None = None) -> str:
+               record: handoff.Handoff | None = None, say: str = "") -> str:
     kind = info.kind
     note = ""
     extra = ""
@@ -904,6 +904,7 @@ def _next_step(db: DB, row, info: Status, contract, actions: str = "",
     <p>{paragraph}</p>
 {extra}  </div>
   {actions_html}
+  {say}
   {note}
 </section>"""
 
@@ -1038,6 +1039,44 @@ def _role_word(run) -> str:
     return ROLE_WORDS.get(run["role"]) or run["step"] or run["role"]
 
 
+def _clock(value) -> str:
+    try:
+        return f"{dt.datetime.fromisoformat(str(value).replace('Z', '+00:00')):%H:%M:%S}"
+    except ValueError:
+        return str(value)[11:19]
+
+
+def _say_box(db: DB, task_id: str, token: str, runs, live) -> str:
+    role = _role_word(live) if live is not None else "agent"
+    task_href = f"/tasks/{quote(task_id, safe='')}"
+    by_id = {run["id"]: run for run in runs}
+    items = []
+    for message in db.run_messages(task_id):
+        if message["dropped_at"]:
+            fate, class_ = "not delivered: the run ended first", ""
+        elif message["delivered_at"]:
+            received = by_id.get(message["run_id"])
+            label = _run_name(received) if received is not None else "the agent"
+            fate, class_ = f"{label} got it before step {message['before_step']}", ""
+        else:
+            fate, class_ = "waiting for the next model call", " is-waiting"
+        sent_at = message["sent_at"]
+        items.append(f"""<li><time datetime="{esc(sent_at)}" title="{esc(sent_at)}">{esc(_clock(sent_at))}</time>
+  <span class="text">{esc(message['text'])}</span><span class="fate{class_}">{esc(fate)}</span></li>""")
+    messages = (f'<ol class="messages" aria-label="Your messages to this run">{"".join(items)}</ol>'
+                if items else "")
+    return f"""<form class="say" method="post" action="/actions/say">
+  <input type="hidden" name="token" value="{esc(token)}">
+  <input type="hidden" name="target" value="{esc(task_id)}">
+  <input type="hidden" name="next" value="{esc(task_href)}">
+  <label for="say-{esc(task_id)}">Tell the {esc(role)}</label>
+  <textarea id="say-{esc(task_id)}" name="message" maxlength="4000" required></textarea>
+  <div class="say-end"><span class="hint">Delivered before the agent’s next model call. It still follows its task contract.</span>
+  <button class="btn btn-primary" type="submit">Send</button></div>
+</form>
+{messages}"""
+
+
 def run_of(db: DB, task_id: str, run_text: str):
     """Find a run only within its task; a run id from another task is not a match."""
     try:
@@ -1157,6 +1196,19 @@ def _step(ai: dict, results: list[dict], row: dict) -> str:
 </div>"""
 
 
+def _said(event: dict, task_id: str) -> str:
+    at = event.get("at", "")
+    before_step = event.get("before_step", "")
+    return f"""<div class="step said">
+  <div>
+    <div class="step-n">You said</div>
+    <div class="step-facts">before step {esc(before_step)}<br><time datetime="{esc(at)}" title="{esc(at)}">{esc(_clock(at))}</time></div>
+  </div>
+  <div><p class="says">{esc(event.get('text', ''))}</p>
+    <p class="said-via">Sent at {esc(_clock(event.get('sent_at', '')))} with factory say {esc(task_id)}.</p></div>
+</div>"""
+
+
 def transcript(db: DB, home: Path, project: str, port: int | None, task_id: str, run,
                plan_links: dict[str, str] | None = None) -> str:
     plan_links = plan_links or {}
@@ -1240,7 +1292,17 @@ def transcript(db: DB, home: Path, project: str, port: int | None, task_id: str,
         folds.append(f'<details class="fold" id="t-task"><summary>The task it was given '
                      f'({len(message):,} characters)</summary><pre class="result">{esc(message)}</pre></details>')
     groups = _step_groups(events)
-    steps = "".join(_step(ai, results, row) for (ai, results), row in zip(groups, rows))
+    said = {}
+    for event in events:
+        if event.get("type") == "said":
+            said.setdefault(event.get("before_step"), []).append(event)
+    rendered = []
+    for (ai, results), row in zip(groups, rows):
+        rendered.extend(_said(event, task_id) for event in said.pop(row["step"], []))
+        rendered.append(_step(ai, results, row))
+    for pending in said.values():
+        rendered.extend(_said(event, task_id) for event in pending)
+    steps = "".join(rendered)
     stopped = next((event for event in events if event.get("type") == "stopped"), None)
     stopped_html = f'<p class="stopped">Stopped: {esc(stopped.get("reason", ""))}</p>' if stopped else ""
     content += f"""<section class="block" aria-labelledby="h-steps">
@@ -1306,6 +1368,8 @@ def task(db: DB, home: Path, project: str, port: int | None, task_id: str, token
     plan_name = observe.plan_name(row["plan"])
     plan_href = _plan_href(plan_links, row["plan"], task_id) or f"/#plan-{plan_name}"
     runs = list(reversed(db.runs(task_id)))
+    live = next((run for run in runs if run["ended_at"] is None), None)
+    say = _say_box(db, task_id, token, runs, live) if running else ""
     needed_by = [r["id"] for r in db.tasks() if task_id in db.contract(r["id"]).depends_on]
 
     facts = []
@@ -1334,7 +1398,7 @@ def task(db: DB, home: Path, project: str, port: int | None, task_id: str, token
   <h1 class="task-goal">{esc(contract.goal)}</h1>
   <dl class="facts">{facts_html}</dl>
 </div>
-{notice(job)}{_next_step(db, row, info, contract, "".join(actions), record=record)}
+{notice(job)}{_next_step(db, row, info, contract, "".join(actions), record=record, say=say)}
 <div class="cols">
   {_contract_block(db, contract, needed_by, plan_links)}
   {_runs_block(runs, task_id)}
