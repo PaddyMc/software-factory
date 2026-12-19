@@ -69,6 +69,20 @@ def test_unknown_status_and_role_rejected(db):
         db.start_run("demo-t01", "deploy", 0)
 
 
+def test_a_security_run_is_recorded_with_role_security(db):
+    """db.ROLES gains `security`, so a security step records its run like a review does."""
+    from factory import db as board
+
+    db.upsert_task(_tasks()["demo-t01"])
+    assert "security" in board.ROLES
+    run = db.start_run("demo-t01", "security", 1, "m", "default", "security")
+    db.finish_run(run, "CHANGES (2 blocking)", "## Findings\n\n1. [high] [confidence: high] src/greet.txt:1 — x\n"
+                                             "   Exploit: e\n   Fix: f\n")
+    row = db.runs("demo-t01")[-1]
+    assert (row["role"], row["step"], row["outcome"]) == ("security", "security", "CHANGES (2 blocking)")
+    assert "Exploit: e" in row["report"]
+
+
 def test_old_database_is_migrated(tmp_path):
     import sqlite3
     old = sqlite3.connect(tmp_path / "factory.db")

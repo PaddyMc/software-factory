@@ -1031,7 +1031,8 @@ def _runs_block(runs, task_id: str) -> str:
 </section>"""
 
 
-ROLE_WORDS = {"plan": "planner", "build": "builder", "review": "reviewer", "verify": "verifier"}
+ROLE_WORDS = {"plan": "planner", "build": "builder", "review": "reviewer", "security": "security reviewer",
+              "verify": "verifier"}
 
 
 def _role_word(run) -> str:

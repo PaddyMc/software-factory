@@ -2912,3 +2912,21 @@ def test_the_board_shows_the_worker(home, repo):
     _, _, body = _get(app)
     assert not re.search(r'class="[^"]*\bworker\b[^"]*"', body)
     assert "worker: pid" not in body
+
+
+def test_the_transcript_page_calls_a_security_run_the_security_reviewer(home, repo):
+    """A security run's page names its role `security reviewer`, as a review run's says `reviewer`."""
+    db = _board(home, [_contract("sec-t01")])
+    run = db.start_run("sec-t01", "security", 1, "test/model", step="security")
+    _write_transcript(db, home, "sec-t01", run, [
+        _system(0, "You are the SECURITY REVIEWER for one task."),
+        _human(1, "Security-review the change for task sec-t01."),
+        _ai(1, 2.0, "## Findings\n\nNone.\n"),
+    ])
+    db.finish_run(run, "APPROVE (1 below threshold)")
+    db.close()
+
+    status, _, body = _get(App(home, repo), f"/tasks/sec-t01/runs/{run}")
+    assert status == 200
+    assert '<h1 class="task-goal">What the security reviewer did, step by step.</h1>' in body
+    assert "APPROVE (1 below threshold)" in body
