@@ -1127,7 +1127,7 @@ def _land_live(a, root: Path, cfg: C.Config, ordered: list[contracts.Task]) -> i
             refused |= result.refused
             if result.merged:
                 try:
-                    promoted = promote.run(root, cfg, db)
+                    promoted = promote.run(root, cfg, db, review=False)
                     if promoted.warning:
                         land.event(promoted.warning)
                     if promoted.url:
@@ -1240,6 +1240,13 @@ def cmd_land(a) -> int:
 
 
 def cmd_promote(a) -> int:
+    if a.show:
+        db = _db()
+        try:
+            print(promote.show(db))
+            return 0
+        finally:
+            db.close()
     root = repo_root()
     cfg = C.load(root)
     if cfg.land is None:
@@ -1248,7 +1255,7 @@ def cmd_promote(a) -> int:
         return 1
     db = _db()
     try:
-        result = promote.run(root, cfg, db, dry_run=a.dry_run)
+        result = promote.run(root, cfg, db, dry_run=a.dry_run, review=not a.no_review, model=a.model)
     except Exception as e:
         print(f"factory promote failed: {e}", file=sys.stderr)
         return 1
@@ -1262,6 +1269,9 @@ def cmd_promote(a) -> int:
         print(f"{result.title}\n\n{result.body}")
     elif result.url:
         print(result.url)
+    if result.review_failed:
+        print(f"release review failed: {result.review_failed}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -2343,6 +2353,9 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("promote", help="open or update the PR from the land trunk to the release branch")
     s.add_argument("--dry-run", action="store_true", help="print the PR title and body without changing GitHub")
+    s.add_argument("--no-review", action="store_true", help="write the PR without running a release review")
+    s.add_argument("--model", default=None, metavar="SPEC", help="override the releaser's model")
+    s.add_argument("--show", action="store_true", help="print the newest release review in full")
     s.set_defaults(fn=cmd_promote)
 
     s = sub.add_parser("status", help="task board, grouped by plan")
