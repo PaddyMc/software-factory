@@ -24,8 +24,10 @@ _GIT_ENV = {
     "GIT_AUTHOR_EMAIL": "tag-gate@factory.invalid",
     "GIT_COMMITTER_NAME": "Factory Tag Gate",
     "GIT_COMMITTER_EMAIL": "tag-gate@factory.invalid",
-    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00+00:00",
-    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+00:00",
+    # Newer Git renders zero-offset %aI/%cI dates with a Z suffix, which Python 3.10
+    # cannot parse. This non-zero offset represents the same fixed midnight-UTC instant.
+    "GIT_AUTHOR_DATE": "2026-01-01T01:00:00+01:00",
+    "GIT_COMMITTER_DATE": "2026-01-01T01:00:00+01:00",
 }
 
 
