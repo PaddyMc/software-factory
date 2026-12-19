@@ -1016,6 +1016,7 @@ def test_a_prepared_case_hides_the_fix_and_its_tests(tmp_path, fake_docker):
     assert (case.repo_dir / ".factory/issue.md").read_text(encoding="utf-8") == PROBLEM
     guidance = (case.repo_dir / ".factory/guidance.md").read_text(encoding="utf-8")
     assert "/testbed" in guidance and "test_factory_issue.py" in guidance
+    assert "installed and offline" in guidance
 
     assert {path.relative_to(case.hidden_dir).as_posix()
             for path in case.hidden_dir.rglob("*") if path.is_file()} == \
@@ -1026,6 +1027,8 @@ def test_a_prepared_case_hides_the_fix_and_its_tests(tmp_path, fake_docker):
     assert (case.solution_dir / "calc/__init__.py").read_text(encoding="utf-8") == GOOD_CALC
 
     raw = yaml.safe_load((case.dir / "case.yaml").read_text(encoding="utf-8"))
+    assert raw["title"] == f"0b01001001/calc: {instance}"
+    assert raw["requires"] == []
     assert raw["kind"] == "swe-rebench"
     assert raw["swe_rebench"] == {"instance": instance, "image": row["docker_image"],
                                   "created_at": CREATED_AT,
@@ -1042,6 +1045,18 @@ def test_a_prepared_case_hides_the_fix_and_its_tests(tmp_path, fake_docker):
     assert "issue.md" in case.contract.goal
     assert case.contract.spec_refs == (".factory/issue.md",)
     assert case.contract.depends_on == ()
+    assert case.contract.non_goals == (
+        "Changing behaviour the issue doesn't ask to change",
+        "Editing or deleting existing tests to make them pass",
+    )
+    assert case.contract.acceptance == (
+        "The behaviour .factory/issue.md asks for is implemented",
+        "test_factory_issue.py has a test that fails on the base commit and passes with the change",
+        "Existing tests of the code you changed still pass",
+    )
+    assert case.contract.goal == (
+        f"Make the change .factory/issue.md asks for in 0b01001001/calc, with a test that shows it"
+    )
     assert case.contract.verification == (TEST_CMD + " test_factory_issue.py",)
     assert case.contract.risk == "medium"
     assert case.hidden == (TEST_CMD + " tests/test_hidden_add.py",)
@@ -1178,15 +1193,10 @@ def test_prepared_cases_are_holdout_in_the_suite_manifest(tmp_path, fake_docker)
     back."""
     row_a, _ = _good_row(fake_docker, "demo__alpha-1")
     row_b, _ = _good_row(fake_docker, LONG_INSTANCE)
-    # This row genuinely falls in the mine rule's dev bucket (hash byte 21).
-    row_c, _ = _good_row(fake_docker, "demo__beta-4")
     source = _source(tmp_path / "rows.jsonl", [row_a, row_b])
-    with source.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row_c) + "\n")
     out = tmp_path / "suite"
     assert main(_prepare(source, out)) == 0
     rows = {"demo__alpha-1": row_a, LONG_INSTANCE: row_b}
-    rows["demo__beta-4"] = row_c
     ids = sorted(_case_id(instance) for instance in rows)
     assert sorted(path.name for path in out.iterdir()
                    if (path / "case.yaml").is_file()) == ids
@@ -1194,11 +1204,15 @@ def test_prepared_cases_are_holdout_in_the_suite_manifest(tmp_path, fake_docker)
     entries = _manifest_entries(yaml.safe_load((out / "suite.yaml").read_text(encoding="utf-8")))
     ruled = {ident: ("dev" if hashlib.sha256(ident.encode()).digest()[0] < 77 else "holdout")
              for ident in ids}
+    # mine._split assigns low hashes to holdout and all other hashes to dev.
+    ruled = {ident: ("holdout" if hashlib.sha256(ident.encode()).digest()[0] < 77 else "dev")
+             for ident in ids}
     assert "dev" in ruled.values(), "one of these cases the mine rule would call dev"
     for ident in ids:
         entry = entries.get(ident)
         assert isinstance(entry, dict), f"{ident} has a suite.yaml entry"
         assert entry.get("split") == "holdout"
+        assert entry.get("merged_at") == CREATED_AT
         flat = [str(value) for value in _scalars(entry)]
         assert "dev" not in flat
         assert "swe-rebench" in flat, "the kind and the benchmark"
@@ -1208,3 +1222,43 @@ def test_prepared_cases_are_holdout_in_the_suite_manifest(tmp_path, fake_docker)
             "the row's created_at is the entry's date"
         assert "ok" in flat, "the case's check result"
         assert cases.case_split(cases.load_case(out / ident)) == "holdout"
+
+
+def test_prepare_preserves_repository_modes_and_symlinks(tmp_path, fake_docker):
+    row, image = _good_row(fake_docker, "demo__archive-1")
+    script = image / "testbed/run.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    (image / "testbed/calc-link").symlink_to("calc/__init__.py")
+    source = _source(tmp_path / "rows.jsonl", [row])
+    out = tmp_path / "suite"
+    assert main(_prepare(source, out)) == 0
+
+    repo = out / _case_id(row["instance_id"]) / "repo"
+    assert (repo / "run.sh").stat().st_mode & 0o111
+    assert (repo / "calc-link").is_symlink()
+    assert os.readlink(repo / "calc-link") == "calc/__init__.py"
+
+
+def test_prepare_retries_rows_refused_by_a_transient_image_failure(
+        tmp_path, fake_docker, monkeypatch):
+    import factory.bench.prepare as prepare_module
+
+    row, _ = _good_row(fake_docker, "demo__retry-1")
+    source = _source(tmp_path / "rows.jsonl", [row])
+    out = tmp_path / "suite"
+    ensure_image = prepare_module._ensure_image
+    attempts = []
+
+    def flaky_image(image):
+        attempts.append(image)
+        if len(attempts) == 1:
+            raise prepare_module.RowError("temporary docker pull failure")
+        return ensure_image(image)
+
+    monkeypatch.setattr(prepare_module, "_ensure_image", flaky_image)
+    assert main(_prepare(source, out)) == 1
+    assert json.loads((out / "prepare.json").read_text(encoding="utf-8"))["refused"]
+    assert main(_prepare(source, out)) == 0
+    assert len(attempts) == 2
+    assert (out / _case_id(row["instance_id"]) / "case.yaml").is_file()

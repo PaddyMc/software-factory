@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -18,10 +20,10 @@ import yaml
 from . import cases, mine, swe_rebench
 
 GUIDANCE = (
-    "Your sandbox shell starts in /testbed. Write the files the issue names there, and add one "
-    "passing test at test_factory_issue.py that names the behaviour you changed; run your "
-    "contract's verification command before you finish. The repository's own test suite is held "
-    "back as the benchmark's hidden tests.\n"
+    "The environment is installed and offline. Your sandbox shell starts in /testbed. Write the "
+    "files the issue names there, and add one passing test at test_factory_issue.py that names "
+    "the behaviour you changed; run your contract's verification command before you finish. The "
+    "repository's own test suite is held back as the benchmark's hidden tests.\n"
 )
 DATA_SUFFIXES = (".json", ".png", ".csv", ".txt", ".md", ".jpg", ".jpeg", ".pkl",
                  ".yml", ".yaml", ".toml")
@@ -223,16 +225,23 @@ def _repository(image: str, destination: Path) -> None:
     for relative in paths:
         if not _safe_path(relative):
             raise RowError(f"the repository lists unsafe path {relative!r}")
-        # --workdir belongs before the image, so issue the full run command here rather than
-        # passing it as an image command to _image_run.
-        result = _docker(["run", "--rm", "--pull", "never", "--network", "none",
-                          "--workdir", "/testbed", "--entrypoint", "", image,
-                          "cat", "--", relative])
-        if result.returncode:
-            raise RowError(f"could not read repository file {relative}: {_output(result)}")
-        target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(result.stdout)
+    # Stream exactly the same listing through one archive so executable bits and symlinks survive.
+    script = ("git -c safe.directory=/testbed -C /testbed ls-files --cached --others "
+              "--exclude-standard -z | tar -cf - --null --verbatim-files-from --files-from=-")
+    archived = _docker(["run", "--rm", "--pull", "never", "--network", "none",
+                        "--workdir", "/testbed", "--entrypoint", "", image, "sh", "-c", script])
+    if archived.returncode:
+        raise RowError(f"could not archive /testbed repository files: {_output(archived)}")
+    destination.mkdir(parents=True, exist_ok=True)
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archived.stdout), mode="r:*") as archive:
+            members = archive.getmembers()
+            names = [member.name for member in members]
+            if len(names) != len(paths) or set(names) != set(paths):
+                raise RowError("the repository archive does not match git ls-files")
+            archive.extractall(destination, members=members, filter="data")
+    except (tarfile.TarError, OSError, ValueError) as e:
+        raise RowError(f"could not unpack the /testbed repository: {e}") from None
 
 
 def _clean_patch_targets(image: str, work: Path, paths: tuple[str, ...]) -> None:
@@ -277,13 +286,13 @@ def _apply_patch(image: str, base: Path, patch: Patch, destination: Path, key: s
 def _case_document(row: dict, ident: str, image: str, fail_to_pass: list[str],
                    pass_to_pass: list[str], hidden: str, conda: bool) -> dict:
     instance = row["instance_id"]
-    sandbox = {"image": image, "mount": "/testbed"}
-    if conda:
-        sandbox["path"] = [CONDA_BIN]
+    repository = re.sub(r"-\d+$", "", instance).replace("__", "/", 1)
+    sandbox = {"image": image, "mount": "/testbed", "path": [CONDA_BIN] if conda else [],
+               "env": {}}
     return {
-        "title": f"SWE-rebench {instance}",
+        "title": f"{repository}: {instance}",
         "kind": "swe-rebench",
-        "requires": ["python3"],
+        "requires": [],
         "swe_rebench": {
             "instance": instance,
             "image": image,
@@ -300,11 +309,16 @@ def _case_document(row: dict, ident: str, image: str, fail_to_pass: list[str],
         },
         "contract": {
             "id": f"{ident}-t01",
-            "goal": "Fix the issue described in .factory/issue.md",
+            "goal": f"Make the change .factory/issue.md asks for in {repository}, with a test that shows it",
             "spec_refs": [".factory/issue.md"],
             "depends_on": [],
-            "non_goals": [],
-            "acceptance": ["The issue is fixed and test_factory_issue.py passes"],
+            "non_goals": ["Changing behaviour the issue doesn't ask to change",
+                          "Editing or deleting existing tests to make them pass"],
+            "acceptance": [
+                "The behaviour .factory/issue.md asks for is implemented",
+                "test_factory_issue.py has a test that fails on the base commit and passes with the change",
+                "Existing tests of the code you changed still pass",
+            ],
             "verification": [f"{row['test_cmd']} test_factory_issue.py"],
             "risk": "medium",
         },
@@ -387,8 +401,8 @@ def prepare(source: Path, month: str, out: Path, instances: list[str] | None = N
         raise PrepareError("month must be YYYY-MM")
     rows, source_sha256 = _rows(source)
     previous_report = _report_matches(out / "prepare.json", source_sha256, month, instances)
-    if previous_report is not None:
-        return 1 if previous_report.get("refused") else 0
+    if previous_report is not None and not previous_report.get("refused"):
+        return 0
     month_rows = [row for row in rows
                   if isinstance(row.get("created_at"), str) and row["created_at"].startswith(month)]
     if instances:
@@ -437,7 +451,7 @@ def prepare(source: Path, month: str, out: Path, instances: list[str] | None = N
                 "kind": "swe-rebench",
                 "source": {"benchmark": "swe-rebench", "instance": instance,
                            "image": case.swe_rebench.image},
-                "date": row["created_at"],
+                "merged_at": row["created_at"],
                 "check": {"case": ident, "verdict": "ok", "killed": 0, "mutants": 0,
                           "rate": 0.0, "reason": ""},
             }
