@@ -74,7 +74,8 @@ def test_cost_from_cached_openrouter_prices(home):
     prices._memo.clear()
 
 
-def test_top_and_status_group_tasks_by_plan_with_a_task_counter(home, capsys):
+def test_top_and_status_group_tasks_by_plan_with_a_task_counter(home, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)                         # assert the no-land board's lines
     import os
     from conftest import TASK
     db = _db(home)

@@ -319,8 +319,7 @@ def test_after_max_holds_the_pr_waits_for_a_human(land_repo, home, fake_gh, monk
     capsys.readouterr()
     assert main(["land", "--dry-run"]) == 0
     out = capsys.readouterr()
-    assert re.search(r"demo-t01\s+waits for a human: held 3 times by the lander\s+"
-                     +
+    assert re.search(r"demo-t01\s+needs you: The lander held it 3 times \(land.max_holds is 2\)\.\s+" +
                      re.escape(url), out.out + out.err)
 
 
@@ -340,7 +339,10 @@ def test_a_fresh_build_resets_the_hold_count(land_repo, home, fake_gh, monkeypat
     assert row["status"] == "failed" and row["land_holds"] == 1
     assert "lander" in row["note"], row["note"]
     assert row["candidate_sha"] == head
-    assert git(land_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0] == head
+    # A failed rework's claim is the only thing left on the branch — an empty commit on the old
+    # head, which devbox-t09 puts back — so the PR's commits are still just the old candidate's.
+    on_origin = git(land_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0]
+    assert on_origin == head or git(land_repo, "rev-parse", f"{on_origin}^") == head
 
     # a run from failed is a fresh build: the planner builds from scratch, and the hold count
     # starts over

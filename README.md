@@ -44,13 +44,16 @@ uv sync                         # or cargo fetch, npm ci, …: the sandbox is of
 
 factory validate-plan           # check the contracts
 factory sync                    # load them into the db
-factory status                  # the board: ready / waiting / running / PR open / failed
+factory status                  # compact board: work that needs attention, with full plan counters
+factory status -v               # every plan and task (also --verbose)
 
 factory run <plan>              # every task in a plan, one PR each (a plan's file name or path)
 factory run <task-id>           # one task, in the foreground
 factory top                     # live dashboard, in another terminal
 factory web                     # the board as a page on 127.0.0.1:8765, with a button per command
 ```
+
+Plain `factory status` lists running, ready, PR-bearing and problem tasks, and keeps queued tasks with live or silent claims visible even when their dependencies are unmet. Merged, held and merely waiting rows are counted in a closing hidden line, with wholly finished plans grouped on one `done:` line. Use `-v` or `--verbose` for the full board; `factory status <plan>` always prints the full selected plan, even when finished. `--json` emits every selected row without text lines in either mode.
 
 `factory web` opens a page that says what needs you, where every button runs the `factory` command you'd type ([the web page](docs/reference.md#the-web-page)); `factory stop <task>` stops one running task.
 
@@ -61,6 +64,74 @@ factory status --refresh        # records the merge, moves the PRs stacked on it
 ```
 
 If a task fails, `factory show <task-id>` shows each step's report and `factory logs <task-id> -f` follows its log. Run the task or its plan again to retry. More in [troubleshooting](docs/reference.md#troubleshooting).
+
+## Run it on a devbox
+
+`factory deploy` provisions and bootstraps a Hetzner Cloud devbox for you. It spends real money and must be run by you, never by an agent. Add the provider to `.factory/config.yaml`; the other settings default to a `cx33` server named `factory-devbox` in `fsn1`, running Ubuntu 24.04:
+
+```yaml
+deploy:
+  provider: hetzner
+```
+
+Install Terraform or OpenTofu on your machine and make sure the public key at `~/.ssh/id_ed25519.pub` exists (or set `deploy.ssh_key`). Export `HCLOUD_TOKEN` with a Hetzner Cloud API token. For the box's GitHub login, create a fine-grained personal access token scoped to this repository with **Contents, Pull requests and Workflows read and write**, and **Actions, Checks and Commit statuses read**, then export it as `FACTORY_DEPLOY_GH_TOKEN`. Also export the key for each configured model provider. Then preview and apply:
+
+```bash
+export HCLOUD_TOKEN=...
+export FACTORY_DEPLOY_GH_TOKEN=...
+export OPENROUTER_API_KEY=sk-or-...   # or your configured provider's key
+factory deploy --dry-run              # render, init and plan; no box and no bootstrap
+factory deploy
+```
+
+The command prints the box's IPv4 address and the cloned repository path. It installs the dependencies, authenticates `gh`, writes the provider environment, clones the repository, installs the matching factory, checks bubblewrap and runs `factory sync`. Starting the worker remains a separate, deliberate step:
+
+```bash
+ssh factory@IPV4
+cd REPO
+factory start --budget USD
+```
+
+See [Deploying a devbox](docs/architecture.md#deploying-a-devbox) for the bootstrap and secret-handling details, defaults, re-runs and the web tunnel. To delete the server and its local board, run `factory deploy --destroy --yes`; its PRs stay on GitHub.
+
+For a by-hand setup instead, a box needs Linux, bubblewrap (`bwrap`), `uv`, `git`, an authenticated `gh`, the project's toolchain and cached dependencies, and the provider key for its configured models in the worker's environment. Keep `OPENROUTER_API_KEY` (or the configured provider's key) in the shell that starts the worker; agents never receive it.
+
+Clone the factory and install the factory itself as editable so a checkout update takes effect straight away. Then clone and prepare the target repository in the usual way:
+
+```bash
+git clone https://github.com/PaddyMc/software-factory.git
+uv tool install --editable ./software-factory
+
+git clone https://github.com/OWNER/REPO.git
+cd REPO
+gh auth login                     # skip when gh is already authenticated
+export OPENROUTER_API_KEY=sk-or-...
+uv sync                           # or the target project's own dependency fetch
+factory sync                      # load every configured plan into this box's board
+```
+
+Start `factory start --budget USD` inside a terminal multiplexer. For example, this worker covers every plan on this board with a daily budget of 20 USD:
+
+```bash
+tmux
+factory start --budget 20
+```
+
+The worker is a foreground process. Keeping it alive is up to the box: use tmux, screen, or a service you write. The factory ships no service unit or container setup. `factory stop worker` stops the worker and its task children; Ctrl-C leaves the children running so they can finish their PRs.
+
+To watch from another machine, serve the board on the box without opening a browser there:
+
+```bash
+factory web --no-open
+```
+
+Then tunnel the loopback-only page from the other machine and open `http://127.0.0.1:8765` locally:
+
+```bash
+ssh -L 8765:127.0.0.1:8765 HOST
+```
+
+Several boxes can work one backlog, each with its own board, because every run claims its task with a draft PR before agents start. A live claim keeps the other boards from starting a duplicate, and a claim silent for 30 minutes can be taken over. Each box's `--budget` counts only that box's spend, not the other boxes' runs. See [the worker](docs/architecture.md#the-worker) and [claims](docs/architecture.md#claims) for polling, updates, retries, signals and claim cleanup.
 
 ## Land on a dev branch
 
@@ -93,7 +164,7 @@ on:
 
 ### Protect the two branches
 
-On `main`, require a pull request and an approving review, the CI checks, and the manually started `live smoke` check. On `dev`, require the CI checks but **no approving review** (`required_pull_request_reviews` is `null`), so the lander can merge through GitHub's API. These commands use this repository's check names; adapt the contexts to your own jobs.
+On `main`, require a pull request and an approving review, the CI checks, the manually started `live smoke` check, and the `release review` status. On `dev`, require the CI checks but **no approving review** (`required_pull_request_reviews` is `null`), so the lander can merge through GitHub's API. These commands use this repository's check names; adapt the contexts to your own jobs. The release-review requirement puts the releaser's PROMOTE/HOLD result at the human release merge; it does not make `factory land` pause on a HOLD.
 
 For `main`:
 
@@ -106,7 +177,8 @@ gh api --method PUT repos/{owner}/{repo}/branches/main/protection --input - <<'J
       "tests (incl. end-to-end pipeline with a scripted model)",
       "package",
       "end-to-end: a plan to the release branch through dev",
-      "live smoke"
+      "live smoke",
+      "release review"
     ]
   },
   "enforce_admins": true,
@@ -157,6 +229,10 @@ factory land --watch
 
 A watcher polls every 120 seconds by default (`--poll SECONDS` changes this), and only one `factory land` process can run on a board. Each ready head needs green PR checks, a gate pass at that head, and the read-only lander's `VERDICT: MERGE`. High-risk contracts and changes to `.factory/`, `.github/` or guidance files stay with a human. A `HOLD` goes back for rework up to `land.max_holds`; see [Landing on the trunk](docs/architecture.md#landing-on-the-trunk) for all readiness rules.
 
+**Several machines can run `factory land` against one repository.** They share each PR's handoff, their instance state and the hold/fix caps through the git refs under `refs/factory/land`; each board's refresh caches those records. When land **needs you**, run `factory status --refresh`: its `land on HOST` lines show each land's freshness and its **needs you** section gives the reason and next step. The web page's **Needs you** section shows the same records, and the PR carries a `factory: needs you` label and a land comment with the `do:` instruction. `factory show TASK` has the full record under `## land`.
+
+Land fixes **conflicts, failing CI and its own HOLDs** by itself: it starts background `fixer → gates → fix-review` runs on the existing PRs, then lands a fixed head only after fresh CI, gates and lander review. A PR that is merely behind the trunk gets a no-agent replay instead. `land.max_fixes` (default **2** per fresh build) and `land.max_holds` (default **2**) bound automatic rework; `land.fix_max_cost` (default **3 USD per fix**) bounds its spend and `land.fix_parallel` (default **2**) bounds concurrent fix children. Human review requests, someone else's push and a PR at either rework cap still wait for a person. The fixer and fix reviewer spend from the **same `OPENROUTER_API_KEY`** and credits as the factory's other model calls; no extra key or service is needed. See [Fixes](docs/architecture.md#fixes) for the flow and handoff rules.
+
 If `dev` is **red**, landing stops altogether—even for PRs whose own checks are green. Fix the failure, then use the check run's **Re-run failed jobs** action or `gh run rerun RUN_ID --failed` to re-run a failed check. Wait for every check on the current `dev` head to pass. If there are no checks yet, confirm the workflow runs on pushes to `dev`.
 
 To make the lander's merges and comments appear under a separate GitHub identity, give the maintainer-started command that identity's token:
@@ -171,6 +247,8 @@ The token stays in the factory process's environment; agents do not receive secr
 
 First add `OPENROUTER_API_KEY` as an **Actions repository secret**. The live smoke needs it to run the repository's pinned models with `factory bench run --require-solved`.
 
+A hand-run `factory promote` also runs the read-only **releaser** on the whole promotion. Its shell needs `OPENROUTER_API_KEY` (or the key for its configured model provider), separate from the Actions secret. It spends **one review per trunk head**, reusing a PROMOTE or HOLD already recorded at that head; failed reviews can be retried. `factory land` promotes without running the releaser. Use `--no-review` to skip it explicitly, `--model SPEC` to override its model, or `factory promote --show` to read the newest full report. `--dry-run` runs no agent and changes nothing on GitHub.
+
 When `dev` is ready to release, open or update the promotion PR and start the live smoke on its head:
 
 ```sh
@@ -178,7 +256,7 @@ factory promote
 gh workflow run live-smoke.yml --ref dev
 ```
 
-Do not move `dev` between starting the smoke and merging its promotion PR: the smoke must belong to the PR's exact head. Wait for `live smoke` and the other required checks to pass, then have a human merge the promotion PR into `main` **with a merge commit** (not a squash or rebase), for example with `gh pr merge PROMOTION_PR --merge`. That merge is the human release approval. If `main` has commits `dev` lacks, merge `main` into `dev` first and repeat the checks.
+Do not move `dev` between starting the smoke and merging its promotion PR: the smoke must belong to the PR's exact head. Read the [Release review](docs/architecture.md#release-review) section and the PR's verdict before merging. Wait for `live smoke` and the other required checks to pass, then have a human merge the promotion PR into `main` **with a merge commit** (not a squash or rebase), for example with `gh pr merge PROMOTION_PR --merge`. That merge is the human release approval. If `main` has commits `dev` lacks, merge `main` into `dev` first and repeat the checks.
 
 This repository's [`.github/workflows/live-smoke.yml`](.github/workflows/live-smoke.yml) is an example for other projects: it is manual-only, checks out the ref on which it was started, uses a throwaway `$FACTORY_HOME`, and runs the shipped bench cases with the pinned models. Copy and adapt its case inputs and required secret when setting up another trunk.
 

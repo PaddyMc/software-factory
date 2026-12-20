@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.resources
 import re
 import secrets
+import shlex
 import sys
 import threading
 import time
@@ -31,7 +32,7 @@ STATIC_TYPES = {
 }
 QUICK_WAIT = 15.0
 MAX_FORM_BODY = 16 * 1024
-ACTIONS = {"sync", "status", "abandon", "requeue", "clean", "stop", "run"}
+ACTIONS = {"sync", "status", "abandon", "requeue", "clean", "stop", "run", "say"}
 
 
 class App:
@@ -236,7 +237,7 @@ class App:
                 valid_attempts = False
             if not valid_attempts:
                 errors["max_attempts"] = "Enter a whole number from 1 to 5."
-            if flow not in self.config.flows:
+            if flow not in self.config.flows and flow != "fix":
                 errors["flow"] = "Pick a flow from the list."
             if errors:
                 page = views.run_page(db, self.config, self.home, self.root, self.port, self.token,
@@ -253,40 +254,7 @@ class App:
         job_id = jobs.start(self.home, self.root, argv, command, "run", target, self.launch, notice=notice)
         return self._redirect(f"/activity?job={job_id}")
 
-    def _post(self, action: str, headers: dict[str, str], body: bytes):
-        if not self._origin_allowed(headers):
-            return self._error(403, "Forbidden.", "This form came from another origin.")
-        if "sec-fetch-site" in headers and headers["sec-fetch-site"] != "same-origin":
-            return self._error(403, "Forbidden.", "Cross-site forms are not accepted.")
-        media_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if media_type != "application/x-www-form-urlencoded":
-            return self._error(415, "Unsupported media type.", "POST a URL-encoded factory form.")
-        if len(body) > MAX_FORM_BODY:
-            return self._error(413, "Content too large.", "A factory form is at most 16 KB.")
-        form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
-        token = self._field(form, "token")
-        if not token or not secrets.compare_digest(token, self.token):
-            return self._error(403, "Forbidden.", "This form was not served by this factory web server.")
-        if action not in ACTIONS:
-            return self._error(404, "Page not found.", "That action isn't served by factory web.")
-        if action == "run":
-            return self._post_run(form)
-
-        target = self._field(form, "target")
-        db = open_db(self.home, readonly=True)
-        try:
-            applies, why, back = self._validate(db, action, target)
-        finally:
-            db.close()
-        if not applies:
-            return self._error(409, "Action doesn't apply.", why, back=back)
-
-        args, command, kind, job_target = self._command(action, target)
-        argv = [sys.executable, "-m", "factory.cli", *args]
-        job_id = jobs.start(self.home, self.root, argv, command, kind, job_target, self.launch)
-        if kind == "stop":
-            return self._redirect(f"/activity?job={job_id}")
-
+    def _quick_redirect(self, form: dict[str, list[str]], job_id: str):
         deadline = time.monotonic() + QUICK_WAIT
         while True:
             job = jobs.get(self.home, job_id)
@@ -307,6 +275,71 @@ class App:
             next_ = "/"
         separator = "&" if "?" in next_ else "?"
         return self._redirect(f"{next_}{separator}job={job_id}")
+
+    def _post_say(self, form: dict[str, list[str]]):
+        target = self._field(form, "target")
+        back = self._task_back(target) if target else ("Back to the board", "/")
+        if not target or "message" not in form:
+            return self._error(400, "Message not sent.", "the say form needs both a target and a message", back=back)
+        message = self._field(form, "message")
+        db = open_db(self.home, readonly=True)
+        try:
+            row = db.task(target)
+            if row is None:
+                return self._error(404, "Message not sent.", f"{target} isn't on this board")
+            if row["status"] not in ACTIVE or not pid_alive(row["pid"]):
+                return self._error(409, "Message not sent.",
+                                   f"{target} isn't running ({row['status']}); there's nothing to tell", back=back)
+            text = message.strip()
+            if not text:
+                return self._error(400, "Message not sent.", "the message is empty", back=back)
+            if len(text) > 4_000:
+                return self._error(400, "Message not sent.",
+                                   f"the message is {len(text):,} characters; the limit is 4,000", back=back)
+        finally:
+            db.close()
+
+        argv = [sys.executable, "-m", "factory.cli", "say", target, message]
+        command = shlex.join(["factory", "say", target, message[:80]])
+        job_id = jobs.start(self.home, self.root, argv, command, "quick", target, self.launch)
+        return self._quick_redirect(form, job_id)
+
+    def _post(self, action: str, headers: dict[str, str], body: bytes):
+        if not self._origin_allowed(headers):
+            return self._error(403, "Forbidden.", "This form came from another origin.")
+        if "sec-fetch-site" in headers and headers["sec-fetch-site"] != "same-origin":
+            return self._error(403, "Forbidden.", "Cross-site forms are not accepted.")
+        media_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media_type != "application/x-www-form-urlencoded":
+            return self._error(415, "Unsupported media type.", "POST a URL-encoded factory form.")
+        if len(body) > MAX_FORM_BODY:
+            return self._error(413, "Content too large.", "A factory form is at most 16 KB.")
+        form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        token = self._field(form, "token")
+        if not token or not secrets.compare_digest(token, self.token):
+            return self._error(403, "Forbidden.", "This form was not served by this factory web server.")
+        if action not in ACTIONS:
+            return self._error(404, "Page not found.", "That action isn't served by factory web.")
+        if action == "run":
+            return self._post_run(form)
+        if action == "say":
+            return self._post_say(form)
+
+        target = self._field(form, "target")
+        db = open_db(self.home, readonly=True)
+        try:
+            applies, why, back = self._validate(db, action, target)
+        finally:
+            db.close()
+        if not applies:
+            return self._error(409, "Action doesn't apply.", why, back=back)
+
+        args, command, kind, job_target = self._command(action, target)
+        argv = [sys.executable, "-m", "factory.cli", *args]
+        job_id = jobs.start(self.home, self.root, argv, command, kind, job_target, self.launch)
+        if kind == "stop":
+            return self._redirect(f"/activity?job={job_id}")
+        return self._quick_redirect(form, job_id)
 
     def handle(self, method: str, path: str, headers, body: bytes):
         """Answer one request without creating or accepting a socket."""
@@ -342,8 +375,9 @@ class App:
             if path == "/plans":
                 db = open_db(self.home, readonly=True)
                 try:
+                    query = self._field(self._query(request_path), "q").strip()
                     page = plans.plans_page(db, docs, self.config, self.home, self.port,
-                                            self.token).encode()
+                                            self.token, query=query).encode()
                 finally:
                     db.close()
                 return self._response(200, "text/html; charset=utf-8", page)
@@ -437,7 +471,7 @@ class App:
                     return self._error(404, "Page not found.", f"{task_id} isn't on this board")
                 page = views.task(db, self.home, self.project, self.port, task_id, self.token,
                                   self._notice_job(request_path),
-                                  plan_links=self._plan_links()).encode()
+                                  plan_links=self._plan_links(), cfg=self.config).encode()
             finally:
                 db.close()
             return self._response(200, "text/html; charset=utf-8", page)

@@ -10,7 +10,7 @@
 
 | Decision | Choice |
 |---|---|
-| Scope | **A security step in the task flow.** The factory ships a security reviewer as a new step kind, adds two deterministic security gates, and adds a built-in flow `secure`, so a task's PR can carry a security verdict before it opens. A command that reviews any ref or PR, and a crew that audits the existing codebase and writes fix contracts, are out of scope |
+| Scope | **A security step in the task flow.** The factory ships a security reviewer as a new step kind, adds two deterministic security gates, and offers a flow `secure` in the shipped config template (no flow is built in since [flows-config](flows-config.md)), so a task's PR can carry a security verdict before it opens. A command that reviews any ref or PR, and a crew that audits the existing codebase and writes fix contracts, are out of scope |
 | What a finding does | **The verdict is the factory's, computed from structured findings, and it blocks only above a threshold.** A security step sends the build back only for a critical or high finding with high confidence and an exploit scenario, and the builder gets only those findings. Everything below the threshold goes to a visible Security section in the PR, for the human who merges |
 | Deterministic gates | **`secrets` and `guarded_paths`, both on when `security:` is set in `.factory/config.yaml`.** `secrets` fails on credential-shaped strings in added lines. `guarded_paths` fails on changes to files that steer agents or run with secrets after merge (CI, `.factory/`, skills, guidance, lockfiles, configured globs) unless the task's contract names the path. A contract is written by a human and kept from the agents by `plan_untouched`, so naming a path there is the human's authorization |
 | Sequencing | **After [strict-flow](strict-flow.md) and [flow-tuning](flow-tuning.md), before [wiki](wiki.md).** strict-flow has merged. flow-tuning fills the same slot, after strict-flow and before wiki, and its candidate and selector tasks change the same `flows.py`, `agents.py`, `pipeline.py`, `config.py`, `db.py` and `cli.py`. So t01 and t02 depend on `flow-tuning-t04`, its last code task, and the docs task on `flow-tuning-t05`. `wiki-t01` now also depends on this plan's last code task (`security-review-t06`), and `wiki-t07` on its docs task |
@@ -25,7 +25,7 @@
 | **M3** | The `guarded_paths` gate | The t03 tests in `tests/test_security_gates.py` pass | — |
 | **M4** | The security reviewer agent | `tests/test_security_review.py` passes | — |
 | **M5** | Security steps in flows, the pipeline and the PR | The t05 tests in `tests/test_flows.py`, `tests/test_pipeline.py` and `tests/test_stats.py` pass; flows without a security step run as before | — |
-| **M6** | The built-in `secure` flow | The t06 tests in `tests/test_flows.py` and `tests/test_pipeline.py` pass | — |
+| **M6** | The `secure` flow and its pre-run checks | The t06 tests in `tests/test_flows.py` and `tests/test_pipeline.py` pass | — |
 | **M7** | Docs and this repository's threat model | Architecture, reference, NEXT.md, the config template, the factory-ops skill and `docs/security.md` describe it; `tests/test_templates.py` passes | — |
 
 **Sequence:** `flow-tuning-t04 → (M1 ∥ (M2 → M3)) → M4 → M5 → M6 → [flow-tuning-t05 →] M7`, then `M6 → wiki-t01` and `M7 → wiki-t07`. M1 changes only `agents.py`'s guidance read and M2 and M3 only `config.py`, `gates.py` and the new `security.py`, so M1 runs beside them. From M4 on, every task changes `agents.py`, `pipeline.py`, `flows.py` or `cli.py`, so they run one after another.
@@ -39,7 +39,7 @@
 | **M3** | `security-review-t03` | The guarded globs and the naming rule in `factory/security.py`; the `guarded_paths` gate in `factory/gates.py`; tests in `tests/test_security_gates.py` |
 | **M4** | `security-review-t04` | `factory/prompts/security.md`; the `security` role in `factory/agents.py` and `factory/config.py`; the security rules and threat-model blocks; findings parsing and the verdict in `factory/security.py`; `tests/fake_model.py`; new `tests/test_security_review.py` |
 | **M5** | `security-review-t05` | The `security` kind in `factory/flows.py`; security nodes, feedback and the PR's Security section in `factory/pipeline.py` and `factory/prbody.py`; the `security` run role in `factory/db.py`, `factory/cli.py` and `factory/web/views.py`; the rate in `factory/stats.py`; tests in `tests/test_flows.py`, `tests/test_pipeline.py`, `tests/test_stats.py` |
-| **M6** | `security-review-t06` | `flows.SECURE` and its place in `factory/config.py`; the pre-run checks in `factory/cli.py`; tests in `tests/test_flows.py` and `tests/test_pipeline.py` |
+| **M6** | `security-review-t06` | `secure` as a commented `flows:` entry in `factory/templates/config.yaml`; the pre-run checks in `factory/cli.py`; tests in `tests/test_flows.py` and `tests/test_pipeline.py` |
 | **M7** | `security-review-t07` | `docs/architecture.md`, `docs/reference.md`, `NEXT.md`, new `docs/security.md`, `factory/templates/config.yaml`, the factory-ops skill template and its installed copy, the config comments in `.factory/config.yaml` |
 
 ```yaml
@@ -156,7 +156,7 @@
   depends_on:
     - security-review-t04
   non_goals:
-    - "A built-in flow with a security step, or warnings about how one is set up (security-review-t06)"
+    - "The `secure` flow, or warnings about how a security step is set up (security-review-t06)"
     - "Giving the security step the human review brief in a human-review rework: it judges security only"
     - "Asking a security step again when its report has no findings section, as flow-tuning-t01 asks a reviewer again for a missing verdict: such a report counts as CHANGES (unparsed) at once"
     - "Changing how review steps, the gates or the verifier decide"
@@ -176,26 +176,27 @@
   risk: high
 
 - id: security-review-t06
-  goal: "A built-in flow `secure` runs plan, build, gates, review, a security step and verify. Before any work, `factory run` refuses a threat model file that doesn't exist, and warns when the security gates are off or a security step shares a build step's model"
+  goal: "The shipped config template offers a flow `secure` to copy into `flows:`: plan, build, gates, review, a security step and verify. Before any work, `factory run` refuses a threat model file that doesn't exist, and warns when the security gates are off or a security step shares a build step's model"
   spec_refs:
     - "docs/plans/security-review.md#the-secure-flow"
     - "factory/flows.py"
     - "factory/cli.py"
   depends_on:
     - security-review-t05
+    - flows-config-t01
   non_goals:
-    - "Making secure the flow used when none is configured, or changing default or strict"
+    - "Making secure the fallback flow, building it into the code, or changing the default or strict flows"
     - "Turning on `security` or `flow: secure` in this repository's .factory/config.yaml, which is done by hand (see the plan's Verification)"
-    - "Changing factory/bench/ or any documentation"
+    - "Changing factory/bench/, or any documentation besides the template's commented `secure` entry"
   acceptance:
-    - "flows.SECURE is the flow `secure`: plan, build, gates, review, security, verify, each step named after its kind and taking its model and step limit from its kind. Config.flows always holds default, strict and secure, and defining a flow named `secure` raises ConfigError, as redefining default or strict does. `flow: secure` and `factory run --flow secure` select it, a plan run passes it to its child runs, and `factory config` prints it"
+    - "factory/templates/config.yaml's commented `flows:` entries include `secure`: plan, build, gates, review, security, verify. Copied into a config's `flows:`, it parses to those six steps, each named after its kind and taking its model and step limit from its kind; `flow: secure` and `factory run --flow secure` select it, a plan run passes it to its child runs, and `factory config` prints it. No flow named secure exists unless a config defines it"
     - "`factory run` refuses, before any work, a run whose config sets `security.threat_model` to a path that isn't a file in the main checkout, with `security.threat_model: PATH is not a file in the main checkout`"
     - "`factory run` warns in the run log and on stderr when the run's flow has a security step and `security` is unset (`flow NAME has a security step but security is not configured: the secrets and guarded_paths gates won't run`), and when a security step resolves to the same model as one of the flow's build steps. The run goes ahead"
-    - "A fresh build under secure on the test suite's demo repository, with `security: {}` set, ends in an open PR. Its runs are, in order: plan, build, gates (with secrets and guarded_paths passing), review, security, verify and the PR, and its body has the Security section"
-    - "tests/test_flows.py::test_without_flows_the_default_flow_is_todays_pipeline and tests/test_pipeline.py::test_an_unknown_flow_is_refused_before_any_work are updated for the third built-in flow. Every other existing test passes unmodified"
+    - "A fresh build under secure on the test suite's demo repository, with `security: {}` set and `secure` defined in its `flows:`, ends in an open PR. Its runs are, in order: plan, build, gates (with secrets and guarded_paths passing), review, security, verify and the PR, and its body has the Security section"
+    - "Every existing test passes unmodified apart from the tests this task adds"
     - "docs/sessions/ has this task's session log entry, as the project rules require"
   verification:
-    - "uv run pytest -q tests/test_flows.py::test_secure_is_built_in_and_cannot_be_redefined tests/test_flows.py::test_without_flows_the_default_flow_is_todays_pipeline tests/test_pipeline.py::test_the_secure_flow_gates_reviews_and_security_reviews_before_a_pr tests/test_pipeline.py::test_a_missing_threat_model_is_refused_before_any_work tests/test_pipeline.py::test_a_security_step_without_security_config_is_warned_about tests/test_pipeline.py::test_a_security_step_on_the_builders_model_is_warned_about tests/test_pipeline.py::test_an_unknown_flow_is_refused_before_any_work tests/test_scheduler.py::test_a_plan_run_passes_its_flow_to_each_task"
+    - "uv run pytest -q tests/test_flows.py::test_the_template_offers_the_secure_flow tests/test_pipeline.py::test_the_secure_flow_gates_reviews_and_security_reviews_before_a_pr tests/test_pipeline.py::test_a_missing_threat_model_is_refused_before_any_work tests/test_pipeline.py::test_a_security_step_without_security_config_is_warned_about tests/test_pipeline.py::test_a_security_step_on_the_builders_model_is_warned_about tests/test_pipeline.py::test_an_unknown_flow_is_refused_before_any_work tests/test_scheduler.py::test_a_plan_run_passes_its_flow_to_each_task"
     - "uv run pytest -q tests/test_flows.py tests/test_pipeline.py tests/test_scheduler.py"
   risk: medium
 
@@ -243,7 +244,7 @@ Planned test additions:
 | t03 | `tests/test_security_gates.py`: six tests | unit |
 | t04 | `tests/test_security_review.py` (new file): nine tests | unit |
 | t05 | `tests/test_flows.py`: one test; `tests/test_pipeline.py`: four tests; `tests/test_stats.py`: one test | unit, CLI end to end |
-| t06 | `tests/test_flows.py::test_secure_is_built_in_and_cannot_be_redefined`; `tests/test_pipeline.py`: four tests; two existing tests updated | unit, CLI end to end |
+| t06 | `tests/test_flows.py::test_the_template_offers_the_secure_flow`; `tests/test_pipeline.py`: four tests | unit, CLI end to end |
 | t07 | `tests/test_templates.py::test_the_docs_describe_the_security_review`; `tests/test_templates.py` (existing) | unit, regression |
 
 Every verification filter names a test the task adds or an existing test file, so a filter that selects zero tests fails the gate. `tests/test_scheduler.py::test_a_plan_run_passes_its_flow_to_each_task`, `tests/test_pipeline.py::test_an_unknown_flow_is_refused_before_any_work` and `tests/test_flows.py::test_without_flows_the_default_flow_is_todays_pipeline` exist on main today.
@@ -272,7 +273,7 @@ The factory now lets a repository reshape its agent flow ([agent-flows](agent-fl
 
 ## Goal
 
-A repository can opt in to a security review of every task. Gates fail a candidate that adds a credential, or that changes a file steering agents or CI that its contract doesn't name. A security reviewer, on its own model, sends the build back only for a confident, exploitable, high-severity finding, and puts everything else in front of the human in the PR. The built-in `secure` flow turns it on, and no agent can change the instructions of the agents that judge it. With none of it configured, the factory behaves as today, apart from the guidance fix.
+A repository can opt in to a security review of every task. Gates fail a candidate that adds a credential, or that changes a file steering agents or CI that its contract doesn't name. A security reviewer, on its own model, sends the build back only for a confident, exploitable, high-severity finding, and puts everything else in front of the human in the PR. The `secure` flow, copied from the shipped template into `flows:`, turns it on, and no agent can change the instructions of the agents that judge it. With none of it configured, the factory behaves as today, apart from the guidance fix.
 
 ## Design
 
@@ -403,7 +404,7 @@ The Security section is visible because it lists what the factory let through. T
 ### The secure flow
 
 ```yaml
-secure:                     # built in, like default and strict; it can't be redefined
+secure:                     # offered, commented, in the shipped template; copy it into flows: to use it
   - plan
   - build
   - gates
@@ -433,10 +434,11 @@ Before any work, `factory run` refuses a missing threat model file. It warns whe
 |---|---|
 | `factory/agents.py` | Guidance from `root` (t01); the `security` role, its tools, task message, rules and threat-model blocks, and verdict (t04) |
 | `factory/security.py` | New: secret patterns and diff scan (t02); guarded globs and the naming rule (t03); findings parser and verdict (t04); PR findings cap (t05) |
-| `factory/config.py` | `SecurityConfig` (t02); the `security` role in `models` and `max_steps` (t04); `secure` among the built-in flows (t06) |
+| `factory/config.py` | `SecurityConfig` (t02); the `security` role in `models` and `max_steps` (t04) |
 | `factory/gates.py` | The `secrets` (t02) and `guarded_paths` (t03) gates |
 | `factory/prompts/security.md` | New: the security reviewer (t04) |
-| `factory/flows.py` | The `security` kind and order rule (t05); `SECURE` (t06) |
+| `factory/flows.py` | The `security` kind and order rule (t05) |
+| `factory/templates/config.yaml` | The commented `secure` flow (t06); the `security:` block and `flow: secure` comments (t07) |
 | `factory/pipeline.py` | Security nodes, feedback, the verifier's input and the PR's Security section and block (t05) |
 | `factory/prbody.py` | The Security section and the security block in the body's shrink order (t05) |
 | `factory/db.py` | The `security` run role (t05) |
@@ -445,7 +447,7 @@ Before any work, `factory run` refuses a missing threat model file. It warns whe
 | `factory/web/views.py` | The role's display name (t05) |
 | `tests/fake_model.py` | A SECURITY script (t04) |
 | `tests/test_prompt_isolation.py`, `tests/test_security_gates.py`, `tests/test_security_review.py` | New test files (t01, t02–t03, t04) |
-| `tests/test_pipeline.py`, `tests/test_flows.py`, `tests/test_stats.py` | Added tests (t01, t05, t06); two existing tests updated for the third built-in flow (t06) |
+| `tests/test_pipeline.py`, `tests/test_flows.py`, `tests/test_stats.py` | Added tests (t01, t05, t06) |
 | `docs/architecture.md`, `docs/reference.md`, `NEXT.md`, `docs/security.md` | Docs and this repository's threat model (t07) |
 | `factory/templates/config.yaml`, `factory/templates/skills/factory-ops/SKILL.md`, `.claude/skills/factory-ops/SKILL.md`, `.factory/config.yaml` (comments only) | Template text and its installed copies (t07) |
 
@@ -483,7 +485,7 @@ Before any work, `factory run` refuses a missing threat model file. It warns whe
 - **t05**:
   - `tests/test_flows.py::test_a_security_step_goes_with_the_review_steps`: the order rule, `loop` accepted, `prove` refused, gates inserted after it.
   - `tests/test_stats.py::test_stats_report_the_security_changes_rate`
-- **t06** `tests/test_flows.py::test_secure_is_built_in_and_cannot_be_redefined`
+- **t06** `tests/test_flows.py::test_the_template_offers_the_secure_flow`
 - **t07** `tests/test_templates.py::test_the_docs_describe_the_security_review`: the architecture and reference sections, `docs/security.md` under 8000 characters, NEXT.md's link, and the template and skill text.
 
 ### End-to-end tests
@@ -507,7 +509,7 @@ These run in `tests/test_pipeline.py`, driving the real CLI, pipeline, agents, g
 - Each task's verification commands, then `uv run pytest -q` (the unit gate).
 - By hand after t06 merges, with real models and real money:
   1. `factory prompt security --flow secure` prints the shipped prompt, and `factory config` shows the flow and no `security` yet.
-  2. Turn it on for this repository by hand (this edits `.factory/`, which the gate guards, so an agent can't): `security: {threat_model: docs/security.md}` after t07 lands, and keep `flow: gates-first`.
+  2. Turn it on for this repository by hand (this edits `.factory/`, which the gate guards, so an agent can't): `security: {threat_model: docs/security.md}` after t07 lands, copy `secure` from the template into `flows:`, and keep `flow:` as it is.
   3. Run one real task with `factory run TASK --flow secure` and read its PR: the gate table with secrets and guarded_paths, the Security section and the security report.
   4. Plant a known flaw in a scratch task (a path built from request input in `factory/web/`), run it under secure, and check that it comes back `CHANGES (1 blocking)` and is fixed on attempt 2.
   5. After a week of real runs, read `factory stats` for the security CHANGES rate, and the PRs' Security sections for findings that should have blocked or shouldn't have been raised.
@@ -517,9 +519,10 @@ These run in `tests/test_pipeline.py`, driving the real CLI, pipeline, agents, g
 
 - **Depends on:**
   - [flow-tuning](flow-tuning.md). `security-review-t01` and `t02` depend on `flow-tuning-t04`, the last task there to change `flows.py`, `agents.py`, `pipeline.py`, `config.py`, `db.py` and `cli.py`, and `security-review-t07` on `flow-tuning-t05`, which edits the same docs. The `security` role joins `config.py`'s roles beside its `select` role. Its re-ask for a missing verdict applies to review steps only.
-  - [strict-flow](strict-flow.md), merged, reached through flow-tuning. This plan's order rule includes strict's `test` kind. Its gate order places `secrets` after `acceptance_untouched`. Its security kind refuses `prove` and accepts `loop`. Its built-in `secure` sits beside `strict`, and t06 updates the two tests that strict-flow-t07 updates for `strict`.
+  - [strict-flow](strict-flow.md), merged, reached through flow-tuning. This plan's order rule includes strict's `test` kind. Its gate order places `secrets` after `acceptance_untouched`. Its security kind refuses `prove` and accepts `loop`. Its `secure` flow is configured like `strict`.
   - [agent-flows](agent-flows.md), merged. A security step is a flow step; custom steps and per-step models work as for any kind.
   - [measure](measure.md), merged. The security rules and threat model count toward the prompt version, and `factory stats` gains the security CHANGES rate.
+  - [flows-config](flows-config.md). `security-review-t06` waits for `flows-config-t01`, which removes the built-in flows, so `secure` is offered in the template and defined in a config like every other flow.
   - [pr-descriptions](pr-descriptions.md), merged. The Security section and block are placed in, and shrink with, its body layout.
 - **Required by:**
   - [web-tools](web-tools.md). `web-tools-t01` depends on `security-review-t06` and `web-tools-t05` on `security-review-t07`: web-tools changes the same `agents.py`, `flows.py`, `config.py`, `cli.py` and docs, adding web and shell tools to plan, test and build steps (never to review, verify or security steps).

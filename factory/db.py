@@ -8,6 +8,7 @@ runs:  one row per role invocation (plan/test/build/select/review/verify/pr/merg
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -31,6 +32,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     base_sha      TEXT,
     candidate_sha TEXT,
     pr_url        TEXT,
+    claim         TEXT,
+    claim_failed_at TEXT,
     attempts      INTEGER NOT NULL DEFAULT 0,
     note          TEXT,
     progress      TEXT,
@@ -52,13 +55,62 @@ CREATE TABLE IF NOT EXISTS runs (
     tokens_out INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id, id);
+CREATE TABLE IF NOT EXISTS release_reviews (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    trunk         TEXT NOT NULL,
+    release       TEXT NOT NULL,
+    head          TEXT NOT NULL,
+    base          TEXT NOT NULL,
+    pr_url        TEXT,
+    model         TEXT,
+    prompt_version TEXT,
+    outcome       TEXT,
+    notes         TEXT NOT NULL DEFAULT '',
+    report        TEXT NOT NULL DEFAULT '',
+    steps         INTEGER NOT NULL DEFAULT 0,
+    tokens_in     INTEGER NOT NULL DEFAULT 0,
+    tokens_out    INTEGER NOT NULL DEFAULT 0,
+    cost_usd      REAL,
+    started_at    TEXT NOT NULL,
+    ended_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS release_reviews_head ON release_reviews(head, id);
+CREATE INDEX IF NOT EXISTS release_reviews_promotion ON release_reviews(trunk, release, id);
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY,
+    task_id      TEXT NOT NULL,
+    run_started  TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    sent_at      TEXT NOT NULL,
+    run_id       INTEGER,
+    before_step  INTEGER,
+    delivered_at TEXT,
+    dropped_at   TEXT
+);
+CREATE TABLE IF NOT EXISTS land_tasks (
+    task_id    TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    code       TEXT NOT NULL,
+    checked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS land_instances (
+    board      TEXT PRIMARY KEY,
+    record     TEXT NOT NULL,
+    checked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS land_cache (
+    id         INTEGER PRIMARY KEY CHECK (id=1),
+    fetched_at TEXT NOT NULL
+);
 """
 # Columns added after the first release; ALTERed into older databases on open.
 MIGRATIONS = {
     "tasks": [("progress", "TEXT"), ("pid", "INTEGER"), ("started_at", "TEXT"), ("heartbeat_at", "TEXT"),
               ("activity", "TEXT"), ("cost_usd", "REAL"), ("trunk", "TEXT"), ("stacked_on", "TEXT"),
               ("reviews_addressed", "INTEGER"), ("land_hold", "INTEGER"),
-              ("land_holds", "INTEGER NOT NULL DEFAULT 0")],
+              ("land_holds", "INTEGER NOT NULL DEFAULT 0"),
+              ("land_fixes", "INTEGER NOT NULL DEFAULT 0"), ("claim", "TEXT"), ("claim_failed_at", "TEXT")],
     "runs": [("steps", "INTEGER NOT NULL DEFAULT 0"), ("tokens_in", "INTEGER NOT NULL DEFAULT 0"),
              ("tokens_out", "INTEGER NOT NULL DEFAULT 0"), ("cost_usd", "REAL"),
              ("refused", "INTEGER NOT NULL DEFAULT 0"), ("transcript", "TEXT"),
@@ -144,6 +196,135 @@ class DB:
         """Every dependency is merged or has an open PR to build on."""
         return not self.deps(self.contract(task_id))[1]
 
+    # ------------------------------------------------------------ release reviews
+
+    def record_release_review(self, trunk: str, release: str, head: str, base: str, outcome: str,
+                              notes: str = "", report: str = "", model: str | None = None,
+                              prompt_version: str | None = None, pr_url: str | None = None,
+                              steps: int = 0, tokens_in: int = 0, tokens_out: int = 0,
+                              cost_usd: float | None = None, started_at: str | None = None,
+                              ended_at: str | None = None) -> int:
+        """Store one completed (or interrupted) review of a promotion head."""
+        cur = self.conn.execute(
+            "INSERT INTO release_reviews "
+            "(trunk, release, head, base, pr_url, model, prompt_version, outcome, notes, report, "
+            "steps, tokens_in, tokens_out, cost_usd, started_at, ended_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (trunk, release, head, base, pr_url, model, prompt_version, outcome, notes, report,
+             steps, tokens_in, tokens_out, cost_usd, started_at or now(), ended_at or now()))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def last_release_review(self, trunk: str, release: str) -> sqlite3.Row | None:
+        """The newest review for this trunk/release pair, regardless of outcome."""
+        return self.conn.execute(
+            "SELECT * FROM release_reviews WHERE trunk=? AND release=? ORDER BY id DESC LIMIT 1",
+            (trunk, release)).fetchone()
+
+    def latest_release_review(self, trunk: str, release: str) -> sqlite3.Row | None:
+        return self.last_release_review(trunk, release)
+
+    def release_review(self, trunk: str, release: str) -> sqlite3.Row | None:
+        return self.last_release_review(trunk, release)
+
+    def release_review_at(self, head: str) -> sqlite3.Row | None:
+        """The newest review recorded for one exact trunk head."""
+        return self.conn.execute(
+            "SELECT * FROM release_reviews WHERE head=? ORDER BY id DESC LIMIT 1", (head,)).fetchone()
+
+    def release_review_of_head(self, head: str) -> sqlite3.Row | None:
+        return self.release_review_at(head)
+
+    # ------------------------------------------------------------ messages
+
+    def add_message(self, task_id: str, text: str) -> int:
+        """Store a message for the task's current run and return its id."""
+        row = self.task(task_id)
+        if row is None:
+            raise KeyError(task_id)
+        cur = self.conn.execute(
+            "INSERT INTO messages (task_id, run_started, text, sent_at) VALUES (?, ?, ?, ?)",
+            (task_id, row["started_at"], text, now()))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def run_messages(self, task_id: str) -> list[sqlite3.Row]:
+        """The task's current run's messages, oldest first."""
+        row = self.task(task_id)
+        if row is None:
+            return []
+        return self.conn.execute(
+            "SELECT * FROM messages WHERE task_id=? AND run_started=? ORDER BY id",
+            (task_id, row["started_at"])).fetchall()
+
+    def message_label(self, message: sqlite3.Row) -> str:
+        """The receiving run's label, as `factory show` and later agents' message histories name it."""
+        received = self.conn.execute("SELECT * FROM runs WHERE id=?", (message["run_id"],)).fetchone()
+        return f"{received['step'] or received['role']}#{received['attempt']}"
+
+    def message_fate(self, message: sqlite3.Row) -> str:
+        """What became of one of this run's messages, in the wording `factory show` uses."""
+        if message["dropped_at"]:
+            return "not delivered: the run ended first"
+        if message["delivered_at"]:
+            return f"{self.message_label(message)} got it before step {message['before_step']}"
+        return "waiting"
+
+    def deliver_messages(self, task_id: str, run_id: int | None, before_step: int) -> list[tuple[str, str]]:
+        """Mark the current run's waiting messages delivered to one agent call, oldest first."""
+        if run_id is None:
+            return []
+        try:
+            # One transaction keeps parallel board connections from delivering the same message twice.
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.task(task_id)
+            if row is None:
+                self.conn.rollback()
+                return []
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE task_id=? AND run_started=? "
+                "AND delivered_at IS NULL AND dropped_at IS NULL ORDER BY id",
+                (task_id, row["started_at"])).fetchall()
+            if rows:
+                self.conn.execute(
+                    "UPDATE messages SET run_id=?, before_step=?, delivered_at=? "
+                    "WHERE task_id=? AND run_started=? AND delivered_at IS NULL AND dropped_at IS NULL",
+                    (run_id, before_step, now(), task_id, row["started_at"]))
+            self.conn.commit()
+            return [(r["sent_at"], r["text"]) for r in rows]
+        except sqlite3.OperationalError as e:
+            self.conn.rollback()
+            if "database is locked" in str(e):
+                return []                    # leave the messages waiting for the next model call
+            raise
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def drop_messages(self, task_id: str) -> list[sqlite3.Row]:
+        """Mark this run's still-waiting messages dropped, oldest first, and return them for logging."""
+        try:
+            # The same write lock as delivery keeps a message from being both delivered and dropped.
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.task(task_id)
+            if row is None:
+                self.conn.rollback()
+                return []
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE task_id=? AND run_started=? "
+                "AND delivered_at IS NULL AND dropped_at IS NULL ORDER BY id",
+                (task_id, row["started_at"])).fetchall()
+            if rows:
+                self.conn.execute(
+                    "UPDATE messages SET dropped_at=? WHERE task_id=? AND run_started=? "
+                    "AND delivered_at IS NULL AND dropped_at IS NULL",
+                    (now(), task_id, row["started_at"]))
+            self.conn.commit()
+            return rows
+        except Exception:
+            self.conn.rollback()
+            raise
+
     # ------------------------------------------------------------ runs
 
     def start_run(self, task_id: str, role: str, attempt: int, model: str | None = None,
@@ -217,7 +398,33 @@ class DB:
         return added, updated, orphaned
 
     def readiness(self, task_id: str) -> str:
-        """For a queued/failed task: 'ready', 'ready, stacks on <open PRs>', or what it waits for."""
+        """A claim's holder, or 'ready', 'ready, stacks on <open PRs>', or what a task waits for."""
+        row = self.task(task_id)
+        if row is not None and row["claim"]:
+            try:
+                block = json.loads(row["claim"])
+            except json.JSONDecodeError:
+                block = {}
+
+            def clock(value) -> tuple[str, dt.datetime | None]:
+                text = str(value or "")
+                try:
+                    when = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+                    when = when.replace(tzinfo=dt.timezone.utc) if when.tzinfo is None \
+                        else when.astimezone(dt.timezone.utc)
+                    return f"{when:%H:%M}", when
+                except ValueError:
+                    return text[11:16], None
+
+            host = block.get("host") or "another board"
+            since, _ = clock(block.get("since"))
+            heartbeat, heard = clock(block.get("heartbeat") or block.get("since"))
+            from .claims import TTL             # claims imports DB; resolve the cycle only when needed
+            silent = heard is not None and (dt.datetime.now(dt.timezone.utc) - heard).total_seconds() > TTL
+            if silent:
+                return f"claim on {host} silent since {heartbeat} UTC; a run takes it over"
+            url = block.get("url") or row["pr_url"]
+            return f"claimed on {host} since {since} UTC" + (f": {url}" if url else "")
         open_, unmet = self.deps(self.contract(task_id))
         if unmet:
             return "waits for " + ", ".join(unmet)
@@ -225,6 +432,15 @@ class DB:
 
     def runs(self, task_id: str) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM runs WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
+
+    def spent_today(self) -> float:
+        """USD spent by every run on this board since 00:00 UTC today; unpriced runs count as zero."""
+        midnight = dt.datetime.now(dt.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0) AS spent FROM runs WHERE started_at >= ?",
+            (midnight.isoformat(timespec="seconds"),),
+        ).fetchone()
+        return float(row["spent"])
 
     def last_report(self, task_id: str, role: str, outcome: str) -> str:
         """The newest report of `role` that ended with `outcome`, e.g. the plan a PR was built from."""

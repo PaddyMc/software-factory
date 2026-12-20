@@ -1,11 +1,11 @@
 """Named agent flows: the ordered list of steps a task goes through.
 
-A repository defines flows under `flows:` in `.factory/config.yaml` and picks one with `flow:`;
-without either, the built-in `default` flow runs, which is today's plan -> build -> review ->
-gates -> verify pipeline. Each step has a kind, which fixes the agent's tools and how its output
-is used, plus an optional name, model, step limit and loop behaviours. An optional test step writes
-acceptance tests directly before the builds. A flow without a `gates` step gets one
-inserted after its last review step (or its last build step), so gates always decide the PR.
+A repository defines flows under `flows:` in `.factory/config.yaml` and must pick one with `flow:`.
+Without `flows:`, the FALLBACK flow runs: build, review and gates. `default` and `strict` are
+ordinary configured names, not built-ins. Each step has a kind, which fixes the agent's tools and
+how its output is used, plus an optional name, model, step limit and loop behaviours. An optional
+test step writes acceptance tests directly before the builds. A flow without a `gates` step gets
+one inserted after its last review step (or its last build step), so gates always decide the PR.
 This module only parses and validates the config; running a flow lives in the pipeline.
 """
 
@@ -20,7 +20,7 @@ KINDS = ("plan", "test", "build", "review", "verify", "gates")
 LOOP = ("trim", "map", "nudge", "resume")
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 RESERVED = ("resolve", "ci", "pr", "human_review", "planner", "tester", "builder", "reviewer", "verifier",
-            "select", "selector", "land", "lander")
+            "select", "selector", "land", "lander", "release", "releaser", "fixer", "fix-review")
 
 
 @dataclass(frozen=True)
@@ -41,18 +41,14 @@ class Flow:
     steps: tuple[Step, ...]
 
 
-# Today's pipeline: plan, build, review, gates, verify, each step named after its kind.
-DEFAULT = Flow("default", (Step("plan", "plan"), Step("build", "build"), Step("review", "review"),
-                           Step("gates", "gates"), Step("verify", "verify")))
+# The smallest useful task flow when a repository has no `flows:` map.
+FALLBACK = Flow("default", (Step("build", "build"), Step("review", "review"), Step("gates", "gates")))
 
-# Every stricter behaviour together: independently written tests, bounded and resumed builds,
-# gates before a proving review, and the verifier's report. No planner: the builder plans.
-STRICT = Flow("strict", (
-    Step("test", "test", loop=("map", "trim", "nudge")),
-    Step("build", "build", loop=("map", "trim", "nudge", "resume")),
+# A rework of an existing PR: one small fix, the gates, then a review of that fix. No verifier.
+FIX = Flow("fix", (
+    Step("fixer", "build", max_steps=60, loop=("map", "trim", "nudge")),
     Step("gates", "gates"),
-    Step("review", "review", prove=True, loop=("trim",)),
-    Step("verify", "verify"),
+    Step("fix-review", "review", max_steps=40, loop=("trim",)),
 ))
 
 
@@ -113,8 +109,6 @@ def validate(flow: str, steps: tuple[Step, ...]) -> None:
     """The rules a flow's steps must satisfy; every error names the flow and the offending step."""
     if not NAME_RE.match(flow):
         raise ConfigError(f"flows.{flow}: flow names must match {NAME_RE.pattern}")
-    if flow in ("default", "strict"):
-        raise ConfigError(f"flows.{flow}: the built-in `{flow}` flow cannot be redefined")
     seen: set[str] = set()
     for s in steps:
         where = f"flows.{flow}.{s.name}"
@@ -188,7 +182,9 @@ def parse_flow(name: str, raw) -> Flow:
 
 
 def parse_flows(raw) -> dict[str, Flow]:
-    """The `flows:` mapping: name -> Flow."""
+    """The `flows:` mapping: name -> Flow, or the fallback when there are none."""
     if not isinstance(raw, dict):
         raise ConfigError("flows must be a mapping of flow names to lists of steps")
+    if not raw:
+        return {"default": FALLBACK}
     return {str(name): parse_flow(str(name), steps) for name, steps in raw.items()}

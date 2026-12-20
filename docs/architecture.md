@@ -7,10 +7,13 @@ How the factory takes a task contract to a pull request. To install and run it, 
 ## Policy
 
 - **Merging is the approval.** With `land:` configured, the factory's own code—not an agent—merges a factory PR into the trunk after the lander's `MERGE`, pinned to the exact reviewed head. Merging the promotion PR into the release branch is the human approval; without `land:`, merging each factory PR is the human approval. Agents never merge, push, call `gh`, commit to your checkout, or see secrets. A passing check alone approves nothing, and branch protection is a GitHub setting you own.
+- **The release review is advice and a check, never the release approval.** The read-only releaser reports on a promotion, but a human still merges the promotion PR into the release branch after its checks and live smoke pass.
 - **Gates decide.** A PR is opened only when every deterministic gate passes at the exact candidate commit. The verifier agent writes the PR's title and summary; it can't override a gate.
+- **`factory deploy` spends money and is run by you, never by an agent.** Provisioning, updating and destroying a devbox are operator actions; agents do not receive the cloud or deploy tokens.
 - **Isolation.** Agent commands and gates run under bubblewrap: read-only host, empty `$HOME`, `/tmp` and `/run`, cleared environment, no network unless asked. File tools stay in the worktree (reads also reach `dependency_sources`), and never write `.git`.
 - **Scope is the reviewer's call.** The builder may edit any file in the worktree; the contract's goal and non-goals bound the change, and unrelated edits are findings.
 - **Settings come from the main checkout,** never from a task worktree, so an agent can't weaken its own gates or change its own prompt.
+- **The worker maintains the checkout unattended.** `factory start` fast-forwards the main checkout's trunk and spends within its daily `--budget` without supervision. Agents themselves still never commit to the checkout, push, merge or see secrets; the foreground worker owns the checkout update and the task children own their worktrees.
 
 ---
 
@@ -75,7 +78,7 @@ Dotted lines are observability data, not control flow.
 |---|---|---|
 | Entry | `cli.py` | Commands, pre-run checks (contract valid, factory-runnable, API keys present, dependencies merged or with open PRs), worktree setup, `status --refresh`, `init` and `config` |
 | Settings | `config.py` | Load and validate `.factory/config.yaml` from the **main checkout** (never a task worktree, so an agent can't weaken its own gates) |
-| Flows | `flows.py` | Parse and validate named flows from `flows:` (step kinds, names, models, step limits, `loop`, `prove` and order rules), hold the built-in `default` and `strict` flows, and insert a gates step when one is omitted |
+| Flows | `flows.py` | Parse and validate named flows from `flows:` (step kinds, names, models, step limits, `loop`, `prove` and order rules), provide the build → review → gates fallback when `flows:` is absent, and insert a gates step when one is omitted |
 | Contracts | `contracts.py` | Read the fenced YAML in plans into `Task` objects (8 keys). Validate schema, IDs, dependencies across plans, command selection, placeholders |
 | Scheduling | `scheduler.py` | Run one plan's tasks as child `factory run` processes, up to `--parallel`. A task starts once each dependency is merged or has an open PR |
 | Stacking | `stack.py` | After a merge, rebase the PRs stacked on it onto the trunk and retarget them; edit PRs through the GitHub REST API |
@@ -154,7 +157,7 @@ What moves between agents is only what the pipeline hands over:
 | From | To | What |
 |---|---|---|
 | Planner | Builder | The plan text |
-| Test step | Builder | The `# Acceptance tests (locked)` block: the test files, the commands that were red at the test commit, and the rule that the files may gain lines but no tester-written line may change or be removed |
+| Test step | Builder | The `# Acceptance tests (locked)` block lists the test files and red commands. The builder may add lines. Every line already in those files at the test commit is locked |
 | Reviewer (`VERDICT: CHANGES`) | Builder | The review, as feedback to address first; a proving review includes its `## Proof` section |
 | Gates (fail) | Builder | The failing gates' output, as feedback |
 | Gates (pass) | Verifier | The gate table, plus each review step's report from this attempt (cleaned and capped), for the PR summary |
@@ -274,6 +277,84 @@ The run ends when nothing more can start, and prints each task's outcome and the
 
 ---
 
+## Deploying a devbox
+
+`factory deploy` is the Hetzner Cloud path from an empty server to a ready worker. It is an operator command, not part of a task run: it spends money, so you run it yourself and an agent never does. Add at least `deploy: {provider: hetzner}` to `.factory/config.yaml`; the [reference](reference.md#configure-a-project) lists every setting and default. Install Terraform or OpenTofu locally, provide an SSH public key, and export `HCLOUD_TOKEN`. A real deploy also needs `FACTORY_DEPLOY_GH_TOKEN` and the configured model-provider keys.
+
+### Module, state and cloud-init
+
+The implementation is in `factory/deploy.py`. It renders the shipped `factory/templates/deploy` module for the selected provider into `$FACTORY_HOME/deploy/NAME/`, where NAME is `deploy.name`. That directory holds the Terraform or OpenTofu configuration, `terraform.tfvars.json`, the provisioner's state and the SSH `known_hosts` file. Re-rendering replaces the module and variables but preserves the state.
+
+The module creates the server, a firewall that permits only the configured SSH sources, and the cloud-init configuration. cloud-init creates a `factory` user with no sudo, locked password and your SSH public key; it disables password and root SSH login. It installs git, curl, CA certificates, bubblewrap with AppArmor support, `gh` and `uv`, and installs AppArmor's bwrap profile where the OS provides one. The ready marker is written only after package installation finishes.
+
+`HCLOUD_TOKEN` stays in the local provisioner's environment. The model-provider keys and `FACTORY_DEPLOY_GH_TOKEN` travel to the box only on SSH standard input. The rendered `user_data` and the Terraform state contain no secrets: the variables and cloud-init template contain only settings and the public SSH key.
+
+### Bootstrap and running the worker
+
+`factory deploy --dry-run` initializes the selected engine and stops after `plan`; it does not apply the plan or bootstrap a box. A real deploy applies the plan, prints its IPv4 address and then bootstraps over SSH:
+
+1. Bootstrap waits for the cloud-init ready marker, retrying SSH every five seconds for up to 10 minutes. A timeout or an early refusal that persists is an error, not a successful deploy.
+2. The provider keys arrive on standard input and are written to `~/.config/factory/env` with mode 600. A guarded line in `.profile` sources that file for the worker's login shell.
+3. `FACTORY_DEPLOY_GH_TOKEN` is piped directly to `gh auth login --with-token`; `gh auth setup-git` then configures git authentication. Bootstrap copies the local checkout's `git user.name` and `git user.email`, which must both be set.
+4. It clones the checkout's `origin` URL at the configured `trunk` (or the checkout's current branch). An existing checkout is fetched, checked out on that branch and fast-forwarded instead.
+5. It installs the factory. An editable install is used when the origin is the factory's own repository; a release install is pinned to the exact factory version or source commit so the box matches the operator's code. A built-in sandbox sanity check runs `bwrap` as the unprivileged user and then `factory sync` loads the plans.
+
+The command does not start spending on model calls. After inspecting the result, log in and start the worker yourself:
+
+```sh
+ssh factory@IPV4
+cd REPO
+factory start --budget USD
+```
+
+`factory web --no-open` serves the board on the box's loopback interface. From another machine, `ssh -N -L 8765:127.0.0.1:8765 factory@IPV4` makes it available at `http://127.0.0.1:8765` without exposing the web port.
+
+### Updating and destroying
+
+Running `factory deploy` again updates the box in place: it applies module changes, refreshes the provider environment and checkout, reinstalls the matching factory, checks bubblewrap and syncs the board. It does not destroy and recreate the server merely because the command was rerun.
+
+`factory deploy --destroy --yes` deletes the box and everything on it, including that box's local board. The `--yes` is mandatory because the board and its logs cannot be recovered from the server afterwards. The box's PRs stay on GitHub. Another board's `factory status --refresh` takes up those open or merged PRs, so work already proposed is not lost with the machine. The rendered deploy directory remains local for the provisioner's state and a later deploy.
+
+---
+
+## The worker
+
+`factory start --budget USD` is one foreground worker for a board, not a daemon or a service manager. At startup and every `--poll` seconds (120 by default) it loads and syncs the contracts, refreshes GitHub, and selects the plans named by repeated `--plan` options, or every plan by default. Only one live worker may own a board; `worker.json` identifies it, but a file whose pid is dead is stale rather than a lock.
+
+A selected task can start when it is `queued`, `conflict`, `ci_failed` or `changes_requested`, when every dependency is merged or has an open PR, and when it is not held, already running here or elsewhere, or covered by another board's live claim. A `failed` task is also eligible for its daily retry, described below. The worker starts ready tasks in plan order, up to `--parallel` child processes at once. Each child is the same `factory run TASK --quiet` pipeline as a foreground run: it makes one worktree and one PR, including conflict resolution and CI or review rework.
+
+Each task uses its plan's flow from `plan_flows`, falling back to `flow`; the worker's `--flow` overrides both. `--base`, `--model`, `--max-cost`, `--max-attempts`, `--skip-gates`, `--network` and `--no-sandbox` pass through to every child, `--network-for` enables network only for its named tasks, and the reference lists every flag and default. `--until-idle` exits 0 once nothing is running, draining or able to start; without it the worker waits for later contract edits, merges, reviews, retries and claims.
+
+### Budget and daily retries
+
+`--budget` is required and counts this board's priced spend since 00:00 UTC. Once that spend reaches the budget the worker starts nothing until 00:00 UTC, while runs already in flight finish. A run with a model that has no price is warned about and excluded from this accounting. Each child gets a cost cap of the budget left when it starts, or the smaller `--max-cost` when one was supplied. The bound is deliberately loose: up to `--parallel` runs may each spend up to the budget that was left when they started, so concurrent runs can overshoot the daily total. The budget does not include another box's board or its runs.
+
+A `failed` task gets at most one automatic retry per UTC day. Any run or failed claim recorded since 00:00 UTC suppresses another start until the next day; this includes failures recorded on another board. A task whose child leaves it `queued` is refused for the rest of that worker process rather than spun in a tight loop.
+
+### Updating the checkout
+
+Every poll fetches `origin/TRUNK`, where TRUNK is `--base` or the checkout's current branch. The worker retains an update only when the main checkout is on TRUNK, has no changes to tracked files, and has no commits that origin lacks. It then fast-forwards with `git merge --ff-only` only after the whole board has drained: no live task run here or on another board remains. It reloads the contracts and board after the merge. If the changed paths include the editable factory package inside this checkout, it uses `execv` to restart on the new code while keeping its pid and `worker.json`; changes to `pyproject.toml` or `uv.lock` instead require the operator to reinstall changed dependencies.
+
+Unsafe checkouts are left untouched. Once per distinct reason the worker logs `not updating TRUNK: can't reach origin`, `the checkout is on BRANCH`, `the checkout has changes to tracked files`, `it has N commit(s) origin doesn't`, or `merge failed`. A pending fast-forward pauses new starts while existing runs drain; a fresh safety check runs after draining and before merging.
+
+### State and signals
+
+`$FACTORY_HOME/worker.json` (by default `~/.local/share/factory/<name>/worker.json`) contains the worker's pid, start and update times, daily budget, selected plans, current state and human-readable detail. Its state is `waiting`, `working`, `draining` or `budget`. Waiting detail distinguishes unmet dependencies, open PRs, tasks running elsewhere, claims on other boards and failed tasks awaiting their next daily retry. The file is replaced atomically only when its meaningful contents change and is removed on an ordinary exit.
+
+`factory stop worker` sends SIGTERM (then SIGKILL after `--wait`, if necessary). On SIGTERM the worker terminates its task children, waits for them, exits 1 and removes `worker.json`. Ctrl-C is deliberately different: the worker exits 0 and leaves task runs alive so they can still finish and open their PRs. A crash can leave a stale file, but the next worker or stop command reclaims it.
+
+### Claims
+
+- **Which runs claim.** Before any agent runs, every fresh build claims its task, and every resolve, conflict, CI or review rework and `--force` rebuild claims its existing PR. `--no-pr` runs and bench runs never claim. A worker child follows these same rules.
+- **The claim commit and leased push.** The run creates an empty claim commit with `git commit-tree`, subject `factory: claim TASK [skip ci]` and `Factory-Board` and `Factory-Host` trailers. A fresh build's commit sits on its base; a rework's sits on the PR's old head, which remains the base its agents build from. No branch is checked out and the main checkout's index and files do not move. The push to `factory/TASK` uses `git push --force-with-lease`, leased on the expected old head or on the branch's absence, so exactly one racing board can win. A stale claim's parent, not the stale claim commit, becomes a take-over commit's parent.
+- **The draft PR and claim block.** A fresh claim push is ahead of its base, so the run can open a draft PR with `gh pr create --draft`. Its body's first-line `<!-- factory-claim {…} -->` claim block records `board`, `host`, `kind`, `since` and `heartbeat`, with prose naming the host and start time; a board's stable random id lives in `$FACTORY_HOME/board-id`. A rework converts the existing PR to a draft and adds the same block while preserving the old body. When gates pass, the final candidate push is leased on the claim commit and replaces it, so the claim is never one of the PR's commits; the block is removed and the PR becomes ready for review.
+- **Heartbeat and take-over.** A background thread rewrites only the block's `heartbeat` every 5 minutes and stops rather than overwriting another run's block. A heartbeat, or `since` before the first heartbeat, silent for more than 30 minutes lets another run take the claim over. On the claim's own board, a missing or dead run also makes it stale. The take-over push is leased on the current claim commit, so only one contender wins; the winner rewrites the block and comments whose claim it replaced and when that claim went silent. Network failures delay a heartbeat but never stop the task itself.
+- **A failed or stopped run ends its claim.** The heartbeat stops first. For a fresh build the factory closes the draft PR, replaces its block with a `factory-claim-failed` marker, comments with the failure and deletes the branch with a lease on the claim commit. For a failed or stopped rework it puts the PR's old head and body back, marks it ready again and comments; no candidate replaces the old head. If another board already took over, cleanup refuses to touch that PR.
+- **What other boards refresh.** Every `factory status --refresh` and worker poll records another board's claim block and PR URL on the local task, never its own board's claim, and a claimed `conflict`, `ci_failed` or `changes_requested` task is shown as `pr_open` while the other board works. Live claims keep schedulers from starting a duplicate. The candidate marker is trusted independently: a refresh adopts a foreign PR head as the new candidate only when the PR body's final candidate marker names that exact head. A closed PR's failed-claim marker records its latest failure time for the daily-retry rule.
+- **Losing a race.** If another board holds a live claim, `factory run TASK` prints the holder and PR and exits with status 75 before agents start. A worker or plan scheduler skips that task until a later refresh changes the claim. If a take-over wins while a run is finishing, the old run's leased candidate push fails with `the claim was taken over by HOST; nothing pushed` rather than overwriting the new holder.
+
+---
+
 ## Pull requests
 
 A factory PR leads with the human summary and keeps the longer evidence collapsed. Its body has this shape (the three opening lines and Acceptance tests block appear only when they apply, and there is one reviewer block per review step, in flow order):
@@ -370,9 +451,54 @@ An open `pr_open` PR is **ready** only when all of these hold:
 - its contract is not `risk: high` and it changes no `.factory/` or `.github/` file and none of the configured `guidance` files; and
 - its lander holds have not exceeded `land.max_holds`.
 
-A dry run, or a watch event when the reason changes, explains why a PR is not ready. **Waits** means the factory can make progress later: the PR is stacked, GitHub has not computed mergeability, it conflicts with the trunk, its CI is running or failed, its head has no required checks, or its board status is not `pr_open`. **Human** means a person must decide: the PR targets another branch, someone else pushed its head, or its holds exceeded the cap.
+Each land judgement has a stable `code`, a fixed reason and, when a person must act, a fixed next step. The following records have state `you`; `risk_high` and `protected_path` are the human-only PRs that land never merges.
+
+| Code | Why land needs you | Next step |
+|---|---|---|
+| `risk_high` | The contract is `risk: high`. | Review the PR and merge it on GitHub, or close it. |
+| `protected_path` | It changes `.factory/`, `.github/` or a guidance file. | Review the protected change and merge the PR yourself, or close it. |
+| `pushed` | Someone pushed a head land did not review. | Merge or close the PR yourself, or rebuild it with `factory run TASK --force` (which replaces the pushed commits). |
+| `other_base` | The PR targets a branch other than the configured trunk. | Retarget the PR's base to the trunk on GitHub, or merge it yourself. |
+| `hold_cap` | The lander has held the task `land.max_holds` times. | Read the last hold with `factory show TASK --role land --step review`, then merge or close the PR, or use `factory run TASK --force`. |
+| `fix_cap` | Land has started `land.max_fixes` fixes and the task is still blocked. | Fix `factory/TASK` by hand and run `factory run TASK`, or rebuild with `factory run TASK --force`. |
+| `review` | A reviewer with write access requested changes. | Run `factory run TASK` to address the review, or answer it on the PR. |
+| `no_verdict` | The lander gave no verdict twice at the same head. | Read `factory show TASK --role land --step review`, then merge the PR yourself or use `factory run TASK --force` for a new head. |
+| `refused` | GitHub refused to merge the same head twice. | Check the PR and the trunk's branch protection, then merge it yourself once GitHub allows it. Land keeps retrying in the meantime. |
+| `no_checks` | No PR checks appeared for ten minutes while `land.require_checks` is on. | Make CI run on pull requests into the trunk, or re-run CI on the PR. |
+| `failed` | The task's last factory run failed. | Read `factory show TASK`, then run `factory run TASK`. |
+| `gone` | The process for an active PR task is gone. | Run `factory status --refresh`, then `factory run TASK`. |
+
+The other task states do not ask for immediate help: `ready` means the next pass can review and merge while the trunk is green, `waits` carries the ordinary readiness reason, and `fixing` names the blocker and fix attempt. A PR stacked on a task that needs you has code `blocked`; every PR stacked above it shows as **blocked by TASK_ID**, and the handoff names the PRs it blocks. Neither the hold cap nor the fix cap starts another build: rework is an ordinary pipeline run, so its records, costs and session log appear like any other task's.
+
+A dry run, or a watch event when the reason changes, explains why a PR is not ready. **Waits** means the factory can make progress later: the PR is stacked, GitHub has not computed mergeability, it conflicts with the trunk, its CI is running or failed, its head has no required checks, it is behind the trunk, or its board status is not `pr_open`. Land starts fixes for conflicts, failed CI and its own HOLDs as described below. A human review request stays with a person, and land starts no fix for it.
 
 `risk: high` contracts and PRs changing `.factory/`, `.github/` or a `guidance` file are **human-only**. The lander still reviews the head and posts its report, but the factory never merges the PR. A human merges or closes it. Other factory PRs are ready for the lander only after the readiness checks above.
+
+### Shared land state
+
+Land's handoffs live on the git host, not in one machine's board. Every ref under `refs/factory/land` points to a commit with no parent containing exactly one `record.json` file; writing these refs never touches a branch, the index or the working tree.
+
+| Ref | JSON record |
+|---|---|
+| `refs/factory/land/tasks/<task id>` | The latest judgement for one open factory PR: `task_id`, `head`, `state`, `code`, `reason`, `next_step`, `link`, `blocks`, `blocked_by`, `since`, `board`, `checked_at`, and a `counts` object holding `holds`, `fixes`, `no_verdict` and `refused`. Land deletes the ref when the PR closes. |
+| `refs/factory/land/boards/<board id>` | One land instance's `board`, `host`, `pid`, watch and poll settings, start/check/stop times and stop reason; its trunk head, state, failed-check links and the commit that turned it red; and the open `promotion_url` with its `promotion_tasks` count. |
+
+Every `factory land` pass fetches the whole namespace before judging. Task writes use a **leased push**: a writer re-fetches and reapplies its update if another land won the lease, and fetches the winning record back afterwards. An instance replaces only its own board ref. This lets several lands on several machines share one repository without overwriting each other's conclusions. The carried high-water counts make `land.max_holds` and `land.max_fixes` shared caps, rather than a separate allowance on each board; the no-verdict and refused-merge counts are shared too.
+
+A task whose state becomes `you` gets one PR comment headed `## factory land: needs you`, with the reason, next step and blocked PRs. Its hidden first line contains the complete JSON record. A later judgement for the same task updates that comment instead of posting another, and the PR carries the **`factory: needs you`** label while its state is `you`. When the state recovers, the comment changes to `no longer needs you` and the label is removed.
+
+Board-level needs-you cases come from the instance records as well as PR records:
+
+| Code | What it means | Next step |
+|---|---|---|
+| `trunk_red` | The trunk is red; the reason links its failed checks and names the commit that turned it red. | Fix the trunk or re-run flaky failed checks. Land merges nothing until it is green. |
+| `trunk_no_checks` | The trunk head has had no checks for ten minutes. | Make CI run on pushes to the trunk. |
+| `land_stopped` | A land instance recorded a stop time and reason. | Start it again with `factory land --watch` on the named host. |
+| `land_not_running` | Factory PRs are open but no land instance is live. | Start `factory land --watch`. |
+
+`factory status --refresh` and the worker's refresh also fetch every shared record and cache the snapshot on the local board after their other reconciliation. A failed fetch warns and leaves the previous cache intact. Plain `factory status`, `factory show` and the web page read only that cache; they do not fetch refs or call GitHub for land state. A land pass updates its own board's cache after publishing too.
+
+The record's `checked_at` says when land judged it, while `since` says how long the same task/head/case has applied. The cache has its own fetch time: status's **`land on HOST`** lines report the last pass, trunk state and `fetched … ago`, and show instances from the last 24 hours. Its needs-you section lists board cases and current PR records, and open-PR task lines end with their record's state. `factory show TASK` puts the current record's reason, next step, counts, writer and timestamps in a **`## land`** section; `factory status --json` adds the same record as a `land` object. Records for an old candidate head or a closed task are not presented as current.
 
 ### A green trunk
 
@@ -392,15 +518,67 @@ After a merge, the factory refreshes the board, records the landing and **restac
 
 ### Holds and their cap
 
-A lander `HOLD` comments on the PR and marks it `changes_requested`; `factory run TASK` addresses the findings just as it addresses a human review. `land.max_holds` (default **2**) caps these automatic rework requests per fresh build. The next hold leaves the PR open for a human, with a `held N times by the lander` note: merge it, close it, or use `factory run TASK --force` to start a fresh build. A new candidate answering an earlier hold is reviewed at its own head; the cap prevents an unbounded hold/rework loop.
+A lander `HOLD` comments on the PR and marks it `changes_requested`; the fix flow below, or a manual `factory run TASK`, addresses the findings just as it addresses a human review. `land.max_holds` (default **2**) caps these automatic rework requests per fresh build. The next hold leaves the PR open for a human, with a `held N times by the lander` note: merge it, close it, or use `factory run TASK --force` to start a fresh build. A new candidate answering an earlier hold is reviewed at its own head; the cap prevents an unbounded hold/rework loop.
+
+### Fixes
+
+After landing everything ready in a pass, `factory land` clears the remaining factory-made blockers itself. It starts a **background fix** for each selected task with a **conflict with the trunk**, **failing CI**, or a **lander HOLD**. A review request from a human still goes to a maintainer, and so does a PR someone else's push changed. Land also waits for a human at either cap: `land.max_fixes` (default **2**) is the number of land-started fixes per fresh build, and the HOLD after `land.max_holds` (default **2**) is not turned into another rework request. The note `fixed N times by factory land` identifies the first cap; `held N times by the lander` identifies the second. Fix the PR by hand, run `factory run TASK` to address its blocker, or start a fresh build with `factory run TASK --force`, which resets both counts.
+
+**A PR that is only behind the trunk needs no agent.** Land replays at most one otherwise-ready behind PR per pass, before it reviews the rest: it rebases the candidate onto the fetched trunk, runs no model or agent step, and pushes the rebased branch with a lease on its old head. If the old head's newest lander verdict was `MERGE` and the rebase is patch-identical, that verdict carries to the new head. The fresh head still needs its own CI and gates, and a later pass merges only after those pass; a carried `MERGE` is not permission to skip them. If the commits do not apply, the PR becomes `conflict` and can enter the ordinary fix flow. The one-replay rule stops one pass from merging a queue of heads that CI and the lander have not seen.
+
+The quick fix uses this factory-provided flow unless `flows.fix` configures a replacement:
+
+```yaml
+fix:
+  - {name: fixer, kind: build, loop: [map, trim, nudge]}
+  - gates
+  - {name: fix-review, kind: review, loop: [trim]}
+```
+
+1. The **fixer** gets the existing conflict, CI or HOLD brief and makes the smallest change that removes it. Its shipped prompt is `factory/prompts/fixer.md`, overridable by `.factory/agents/fixer.md`; inspect the effective prompt with `factory prompt fixer --flow fix`. The default limit is **60 model calls**, with the repository map, context trimming and repetition nudges. The pipeline commits what it leaves; the agent never pushes. Its prompt tells it not to edit tests; a conflict resolution must keep both sides.
+2. The **gates** run the contract's verification, unit tests, applicable e2e tests and other configured checks. Failure returns its output to the fixer; the same failure twice ends the run without spending a third attempt.
+3. The **fix reviewer** checks only the new diff against the original blocker. Its shipped prompt is `factory/prompts/fix-review.md`, overridable by `.factory/agents/fix-review.md`; inspect it with `factory prompt fix-review --flow fix`. It has **40 model calls** by default and context trimming. On a land-started fix, `CHANGES` sends one feedback round to the fixer, for **two attempts in total**, because the child uses `--max-attempts 2`; a manual `factory run TASK --flow fix` keeps the usual default of **three attempts**. There is no verifier or PR-summary model call.
+
+The flow reuses the open PR, its branch and its base rather than starting a fresh build or opening another PR. Its push is force-with-lease on the old candidate; another push stops it. `factory run TASK --flow fix` accepts only `conflict`, `ci_failed` and `changes_requested`; it refuses `queued`, `failed` and `pr_open` with `the fix flow reworks an open PR: TASK is STATUS`. Use `factory show TASK --step fixer`, `--step gates` and `--step fix-review` to read the three reports. When the fix lands on the PR, fresh CI, head gates and a new lander review still decide whether it merges.
+
+Each land-started fix is a child running `factory run TASK --quiet --flow fix --max-cost FIX_MAX_COST --max-attempts 2`, with `FIX_MAX_COST` set from `land.fix_max_cost`. The default **`land.fix_max_cost` is 3 USD per run**; the fixer and fix reviewer spend from the same configured provider accounts as other runs. Children are selected in plan order, and **`land.fix_parallel` (default 2)** caps how many one land process runs at once; it is a concurrency limit, not another reason to stop fixing. A task whose own process is still running is skipped rather than given a second child.
+
+Fix children start detached in their own sessions. The one-shot command starts the selected fixes and returns without waiting for them; `--watch` also reaps finished children and logs their final statuses. The next refresh sees their new PR heads, and the normal landing gates apply again. Neither a fix child nor its model can merge a PR.
 
 ### Watching and promotion
 
 `factory land` makes one pass by default. `factory land --watch` repeats passes every `--poll` seconds (default **120**), logging new waits and landings until Ctrl-C or SIGTERM. `--dry-run` reports what a pass would do from the board as it stands, without refreshing it, running agents or merging. A board-local pid lock permits only **one `factory land` process per board**, one-shot or watching; a dry run takes no lock.
 
-Every `factory land` pass that merges a task runs `factory promote`, including a pass restricted by `--plan`. You can also run `factory promote` by hand. The plan filter selects which tasks to land. The promotion PR covers every commit on the trunk that the release branch lacks, listing landed tasks by plan followed by other commits.
+After each pass, the watcher announces changes from the shared snapshot, including records written by another machine:
+
+- a new or changed `you` record prints a **needs-you block**: `NEEDS YOU TASK PR`, followed by `why:`, `do:` and, when applicable, `blocks:`;
+- recovery prints `TASK: no longer needs you (STATE)`, or `TASK: no longer needs you (merged)` when the record disappeared because the PR merged;
+- while anything still needs you, a `still needs you: …: factory status lists them` reminder includes how long each case has waited and is rate-limited to once every **30 minutes**.
+
+A one-shot pass instead ends with a **summary** of every selected task that needs you, with the same reason and next-step block, or prints `nothing needs you`. The shared records make these messages agree across watch passes and land instances without repeating an unchanged alert.
+
+Every `factory land` pass that merges a task runs `factory promote`, including a pass restricted by `--plan`. You can also run `factory promote` by hand. The plan filter selects which tasks to land. The promotion PR covers every commit on the trunk that the release branch lacks, listing landed tasks by plan followed by other commits. Each instance's shared JSON records the open promotion PR and how many landed tasks its body lists, so the board and web banner can link it.
 
 If the release branch has a non-merge commit missing from the trunk, promotion prints a warning. When there are trunk commits to promote, the factory opens or updates the ordinary trunk-to-release PR and puts the warning at the top of its body. With nothing to promote, the command reports that the release branch has everything on the trunk. After the checks and live smoke pass at the PR head, a human merges the promotion with a merge commit.
+
+#### Release review
+
+**Only `factory promote` run by hand runs the releaser.** A `factory land` pass promotes with `review=False`, so landing never starts this agent. The review budget is **once per trunk head**: a PROMOTE or HOLD already recorded for that head is reused without another agent run, while a failed or verdict-less review is not reused. `--no-review` writes the PR without reviewing, and with no commits to promote no agent runs. The releaser needs its model provider's key in the environment, just like the other agents.
+
+The **releaser is read-only**. It reads the whole change from the release branch's merge base to the selected trunk head, together with the landed tasks, other commits and existing review evidence. Rather than reviewing each task alone again, it looks for interactions, missing migrations and release-level problems. It writes release notes, findings tagged by severity, and a verdict: **PROMOTE** when there are no blocking findings, or **HOLD** when there are. It never edits, pushes or merges.
+
+The promotion PR has **Release notes** and **Release review** sections. The review names its exact head, model and cost; a long findings list is capped with a pointer to the full report in `factory promote --show`. After a landing, the old review is **out of date** at the new head. Until a hand run reviews that head, an automatic promotion writes `Not reviewed at <new-head>: the last review was of <old-head>. Run factory promote to review this head.` A first promotion with no review instead says `Not reviewed yet: run factory promote.`
+
+A real promotion also posts a **`release review` commit status** on the exact trunk head, targeting the promotion PR. A dry run posts nothing. The status has four states:
+
+| State | Review result |
+|---|---|
+| `success` | PROMOTE: no blocking findings |
+| `failure` | HOLD: blocking or major findings; see the promotion PR |
+| `error` | The releaser failed or gave no verdict; run `factory promote` again |
+| `pending` | This head has not been reviewed; run `factory promote` |
+
+`factory land` **ignores the `release review` status** when it judges trunk health because it is release advice, not evidence that an individual task or the trunk's CI is unhealthy. A HOLD therefore never pauses landing, and fixes can keep reaching the trunk; it also does not make land start a release fix. Requiring the check on the release branch makes the review visible at the human release approval instead. Fix a HOLD on the trunk and run `factory promote` by hand again to review the new head. The human still merges the promotion PR after its required checks and live smoke pass.
 
 ### What gives confidence in the trunk
 
@@ -412,14 +590,16 @@ Before a promotion is merged, the maintainer also runs the **live smoke** by han
 
 `factory web [--port N] [--no-open]` binds 127.0.0.1 only, on port 8765 by default. If 8765 is busy and no port was given it picks a free one; a busy explicit `--port` exits 1. It reuses `observe`, `db.readiness` and `scheduler.startable`, so the page and `factory top` never disagree, and every page works without JavaScript. It serves eight pages:
 
-- `/` — the board: what needs you, counts, running tasks and every plan;
-- `/plans` — every plan doc, with its tasks' statuses;
+- `/` — the board: what needs you, counts, running tasks and every plan. Every plan card starts closed with its status strip, accessible counts, cost and eligible actions in the summary; its single native toggle reveals every task in dependency order. Live plans stay first, finished plans keep their stable counted group, and **Search plans** links to `/plans`. Live refresh restores each card's open or closed state by its stable ID;
+- `/plans` — every plan doc, with its tasks' statuses, searchable by name, title, repository-relative path or defined task ID. Ordinary browsing folds unchanged, valid, fully finished plans into a counted group; a nonblank search reveals every match, including finished plans, and an ID-only match links to that task's anchor;
 - `/plans/NAME` — the plan rendered, with its contracts as task rows and their statuses, task ids and other plans linked, and a notice when the plan and the board disagree;
 - `/tasks/TASK` — the next step and note, contract, runs with reports, and the last 200 log lines;
 - `/tasks/TASK/runs/RUN` — one agent run's transcript;
 - `/activity` — commands from the page with their output, and every task's log merged;
 - `/run?plan=…` and `/run?task=…` — what will run, the required cost cap and other limits, the exact command and the cost warning;
 - `/confirm` — the consequences of Stop or Remove worktree before the command is run.
+
+With **`land:` configured**, the board adds a land banner and a **Landing** section and puts land's handoffs in **Needs you**. Needs you combines board cases such as a red trunk or stopped land with PR records, showing each reason, next step, age and blocked PRs. Landing lists the other open factory PRs with their current land reason, a blocked-by link for a stacked PR, or `factory land hasn't judged this head yet`. The banner has one `land on HOST` line per instance with its running or stopped state, the trunk state and head, a link to the open promotion PR and its landed-task count, and `Records fetched … ago`. Before the first shared snapshot it says that no land has shared its state. All of these rows and the banner read only the board's cached shared records; refreshing the page does not fetch from the git host.
 
 **Plan pages read only discovered plan docs and render their text safely.** The `plans` globs find plan docs in the checkout, the same files `factory sync` loads. `/plans/NAME` looks NAME up among those docs' file stems, never treating a path in the URL as a file to read. `factory/web/markdown.py` renders a built-in Markdown subset; raw HTML is escaped and shown as text. Contract blocks become task rows with board statuses, while task ids and links to other discovered plans become links. A plan page doesn't refresh itself: it is read rather than watched, and reloading updates its statuses. When the checkout's plan and the board disagree, a notice explains the difference and Load plans runs `factory sync` to bring the board up to date with the changed plan.
 
@@ -460,6 +640,8 @@ sequenceDiagram
 ```
 
 - **Context grows every step by default.** Each step re-sends the entire conversation. In practice 95–98% of tokens are re-read input, and output is small. `factory trace` shows the growth step by step. A step's `loop` option can add the behaviours below; without them, the loop is unchanged.
+- **Long output keeps both ends and a complete local copy.** `run` output over 200 lines or 20,000 characters keeps the first 50 and last 150 lines around one marker with the omitted and total counts. If necessary, those ends are capped at 5,000 and 15,000 characters. The full output is saved as `run-NNN.txt` beside that run's transcript in its `.out` directory; a long `git_diff` similarly keeps 60,000 characters and saves `diff-NNN.txt`. The marker points the agent to `grep`, a `read_file` range, or a narrower diff, and says when no output directory exists. The same per-run counter numbers both kinds, and the read-only output directory is a `PathGuard` source.
+- **Agent timeouts have a ceiling.** `run` still defaults to 900 seconds, but a larger request is clamped to 1,800 seconds and reported just after `exit N`.
 - **`trim` caps reads and clears old results in batches.** `read_file` returns at most `READ_CAP` (400) lines from `start`, with a final line giving the remaining and total line counts and the next `start`. Before a model call whose conversation exceeds `TRIM_AT` (60,000 approximate tokens), every tool result except the latest `TRIM_KEEP` (8) is replaced by a one-line placeholder naming the tool and arguments and saying to call it again. Cleared results stay cleared, and another batch waits until the trimmed conversation again exceeds the threshold. The transcript keeps every result in full and records each batch as a `trim` event.
 - **`map` starts with the repository and spec references.** The first task message ends with at most `MAP_LINES` (120) lines of repository map: tracked top-level files and every tracked directory to depth 2 with its file count, plus a truncation count when needed. A following spec-reference list gives each tracked reference's line count and marks non-files. The map costs no model call, is omitted outside a git work tree, and is not sent again on a resumed attempt.
 - **`nudge` interrupts repetition without extending the limit.** One budget warning arrives before the next model call once three quarters of the step limit (rounded up) has been used, giving the calls used and allowed and asking the agent to finish, run its checks and report. On a test step, one earlier warning arrives once `NUDGE_WRITE_PERCENT` (40%) of the limit (rounded up) has been used with no file written, telling the tester to start writing the tests the commands name: testers that hit their limit had mostly written nothing until the budget warning. The first combined total of `NUDGE_EDITS` (6) successful writes to one path, and the first `NUDGE_FAILS` (3) consecutive non-zero exits of one `run` command, each produce one human message naming the path or command. Each path and command is nudged at most once in an attempt, as is the budget; nudges are transcript events, not model calls, and the step limit still ends the run.
@@ -483,15 +665,16 @@ sequenceDiagram
 | reviewer | `z-ai/glm-5.3` | 60 | read, `git_diff`; sandboxed `run` under `prove` | `VERDICT: APPROVE` or `CHANGES` (at the step limit, one more call without tools; a verdict still missing is asked for once more in the same conversation, then counts as CHANGES) |
 | verifier | `deepseek/deepseek-v4-flash-0731` | 30 | read, `git_diff`, sandboxed `run` | Nothing: it writes the PR's title and summary (what changed, what to check); **the gates decide** |
 | lander | `openrouter:z-ai/glm-5.3` | 40 | read, `git_diff`; no writes, commands or GitHub operations | `VERDICT: MERGE` or `HOLD` for one pinned PR head; only factory code performs the merge |
+| releaser | `openrouter:z-ai/glm-5.3` | 60 | **read-only**: read, `git_diff`; no writes, commands or GitHub operations | `VERDICT: PROMOTE` or `HOLD`, with release notes and findings for the whole promotion; a human performs the merge |
 
-The tester's and selector's prompts ship as `factory/prompts/tester.md` and `factory/prompts/selector.md`. The planner, tester, builder, reviewer and verifier are **step kinds**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. The selector is the extra read-only role used by [Build candidates](#build-candidates), with config key `select`. The lander is the separate read-only role used by `factory land`, with config key `land`, not a flow step. Set models and step limits per kind, and for `select` and `land`, with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every agent for one run. To replace a kind's or the selector's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|verifier|selector>.md` (frontmatter `model` and `max_steps` optional); the lander's override is `.factory/agents/lander.md`. The config's settings still win over its frontmatter. `factory prompt test`, `factory prompt select` and `factory prompt land` print the shipped or overridden prompts. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
+The tester's and selector's prompts ship as `factory/prompts/tester.md` and `factory/prompts/selector.md`. The planner, tester, builder, reviewer and verifier are **step kinds**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. The selector is the extra read-only role used by [Build candidates](#build-candidates), with config key `select`. The lander and releaser are the separate read-only roles used by `factory land` and a hand-run `factory promote`, with config keys `land` and `release`, not flow steps. Set models and step limits per kind, and for `select`, `land` and `release`, with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every agent for one run, and `factory promote --model` overrides the releaser. To replace a kind's or the selector's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|verifier|selector>.md` (frontmatter `model` and `max_steps` optional); the lander's and releaser's overrides are `.factory/agents/lander.md` and `.factory/agents/releaser.md`. The config's settings still win over its frontmatter. `factory prompt test`, `factory prompt select`, `factory prompt land` and `factory prompt release` print the shipped or overridden prompts. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
 
 A **custom step** (a mapping step whose `name` differs from its `kind`) gets its own prompt from `.factory/agents/<name>.md` when that file exists, else its kind's prompt. Model precedence is `--model` > the step's `model` > `models[kind]` > prompt frontmatter > the default; step-limit precedence is the step's `max_steps` > `max_steps[kind]` > prompt frontmatter > 60.
 
 The system prompt is assembled from four parts:
 1. the role prompt, shipped in [`factory/prompts/`](../factory/prompts/) or overridden by the repository;
 2. the contract;
-3. a **Project rules** block generated from `.factory/config.yaml`, telling the agent what the gates will require (session log, e2e test, unit commands);
+3. a **Project rules** block generated from `.factory/config.yaml`, telling the agent what the gates will require (session log, e2e test, unit commands). The tester's block leaves the session log to the builder, since the tester writes only under `test_paths`;
 4. the repository's own guidance: the first file of `guidance` that exists (default `AGENTS.md`, then `CLAUDE.md`).
 
 The shipped role prompts therefore carry no project specifics.
@@ -502,7 +685,7 @@ No agent can commit, push, call `gh`, run `factory`, or touch the database. The 
 
 ## Agent flows
 
-A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the default for runs. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. The built-in `default` flow — plan, build, review, gates, verify — is today's pipeline and can't be redefined. A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
+A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the flow for runs and is required whenever `flows:` is set. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. Without `flows:`, the only flow is the fallback **`default`**: build, review, gates, with no planner or verifier; `factory run` records that fallback in its run log and `factory config` prints it. Otherwise `Config.flows` contains exactly the configured flows: **`default`** and **`strict`** are ordinary names that a repository may define, change or omit, not built-ins. This repository and the config template write out the former default — plan, build, review, gates, verify — and the stricter test, loop and proof flow as examples. The separate **`fix`** flow for an existing blocked PR is described under [Fixes](#fixes). A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
 
 ```mermaid
 flowchart TD
@@ -576,15 +759,17 @@ task spends more of its budget up front.
 
 ### The strict flow
 
-Beside `default`, `strict` is the second built-in flow; neither can be redefined. Choose it with `flow: strict` or `factory run TASK --flow strict`. It combines every stricter behaviour and has no planner:
+The `strict` flow below is configured by this repository and offered in the config template. Choose a configured strict flow with `flow: strict` or `factory run TASK --flow strict`. It combines every stricter behaviour and has no planner:
 
 ```yaml
-strict:                                        # built in, like `default`; it can't be redefined
-  - {kind: test, loop: [map, trim, nudge]}
-  - {kind: build, loop: [map, trim, nudge, resume]}
-  - gates
-  - {kind: review, prove: true, loop: [trim]}
-  - verify
+flow: strict
+flows:
+  strict:
+    - {kind: test, loop: [map, trim, nudge]}
+    - {kind: build, loop: [map, trim, nudge, resume]}
+    - gates
+    - {kind: review, prove: true, loop: [trim]}
+    - verify
 ```
 
 | | `default` | `strict` |
@@ -616,7 +801,9 @@ TEST (once) ─► commit acceptance tests ─► red check: at least one comman
 
 A flow with a test step requires non-empty `test_paths`. On a fresh build, the tester's write tools and the commit check confine its tests to those globs. The factory commits the tests, then runs the contract's test commands (and configured new-e2e commands) at that test commit. A try that changes nothing, leaves `test_paths`, selects no tests, or has no red command is discarded; the tester gets one more try, for `TEST_TRIES` (2) in total, before the task fails without a build. With no test command and no `e2e` configuration, the test step is skipped. Before the first try the factory runs those commands at the base. When every one selects tests and already passes, as a documentation or spec task's commands that name existing tests do, the tester is told so, and a try that writes no tests passes the step as `no tests needed`: the build starts with no test commit and no lock, and the gates still run every verification command. A command that names a test not yet written fails at the base, so a code task's tester can't skip its tests this way.
 
-The builder receives the test files and red commands in its `# Acceptance tests (locked)` handover. It may add lines and other tests, but may not change or remove a tester-written line; [`acceptance_untouched`](#gates) checks that lock. Conflict resolutions, CI fixes and human-review reworks skip the test step and the lock.
+A tester interrupted by its step or recursion limit, or reporting `RESULT: BLOCKED <reason>`, uses the same retry path. One that reaches its step limit after writing tests is first asked for its final report in the same conversation, with at most `REASK_STEPS` (3) more model calls, in which it may still run its fixture check. If that reply finishes the report, the try goes on to the checks below, and its outcome ends `(step limit)`. A try cut off by its limit, whether or not it got that far, leaves its files under `test_paths` in the worktree, uncommitted, for the next try, whose feedback names them; other files go with the reset. For tests that generate or transform fixtures, the tester runs a separate command to check that the setup works before implementation. It records each command on a `FIXTURE_CHECK: <command>` line. For new tests without fixture setup it reports `FIXTURE_CHECK: none`, which may carry a note and may sit beside other tests' commands. The factory replays each declared command on the final test files, refusing one the `run` tool would refuse. The tester need not have run it in that exact form: two checks run as one pytest command, or behind a `cd`, still count. Bash runs each line exactly as written, so a command must be one complete line of shell that `bash -n` parses, with nothing after it and no heredoc. A finished report with no `FIXTURE_CHECK` line, or with one that can't be replayed or that the `run` tool refuses, gets one turn to fix it. The fix happens in the same conversation, with at most `REASK_STEPS` (3) more model calls, and the checks then read the new report. Declarations still missing or unusable after that turn, and failed checks, send the try back to the tester. A tester's changes under `session_log` are dropped before the checks, and the try goes on without them: the builder writes the session log. Feature tests must still go red on the base.
+
+The builder receives the test files and red commands in its `# Acceptance tests (locked)` handover. It may add lines and other tests. The [`acceptance_untouched`](#gates) gate protects every line in each file the tester edited, including lines present before the task. The tester checks for existing assertions that conflict with a behaviour change before handing those files to the builder. Conflict resolutions, CI fixes and human-review reworks skip the test step and the lock.
 
 Under `prove: true`, a blocker or major behavioural finding carries a `REPRO:` command that fails on the candidate, while a scope finding is tagged `[scope]` and cites `path:line`. The factory reruns at most `PROVE_MAX` (5) distinct commands, each for at most `PROVE_TIMEOUT` (300) seconds, and appends their output in `## Proof`. CHANGES stands with a reproduced failure or a `[scope]` blocker or major. Otherwise it becomes APPROVE with run outcome `APPROVE (unproven)`; the findings stay in the report and PR for the human. The worktree is restored to the candidate after the proof commands.
 
@@ -679,75 +866,69 @@ Including repository guidance in the version is deliberate: every `AGENTS.md` ed
 
 ## Evaluating flows (factory bench)
 
-`factory bench` compares flows, models and prompt overrides on a fixed suite of fixture cases, isolated from your board and checkout. Real tasks are not comparable — every task differs — and their gates grade tests written by the same builder, whereas bench scores every candidate against the same hidden tests. For example:
+`factory bench` compares flows, models and prompt overrides on fixed cases, isolated from the board and checkout. Real tasks differ, but a bench case gives every variant the same base, contract and deterministic checks. A **variant** is a flow, optionally with one model on every agent step (`FLOW` or `FLOW@MODEL`); flows, models, limits and prompt overlays resolve from the invoking repository. The [reference](reference.md#bench) lists every flag, and [the goal-loop protocol](goal-loop.md) gives the search and acceptance procedure.
 
-```bash
-factory bench run --flow default --flow lean --repeat 2 --max-cost 12
-```
+### Replayed cases and the suite manifest
 
-A **variant** is a flow, optionally with one model on every agent step (`FLOW` or `FLOW@MODEL`). Repeating `--model` makes one variant per flow and model. Flows, `models`, `max_steps` and prompt overrides resolve from the invoking repository just as they do for `factory run`. The [reference](reference.md#bench) lists every flag and the case format.
+A case directory contains `case.yaml`, its starting `repo/`, and usually `hidden/` and `solution/`. Besides the synthetic `feature`, `bugfix`, `multi-file`, `refactor` and `algorithm` kinds, a case can be:
 
-```text
-cases (shipped fixtures, or --cases DIR)     variants: --flow × --model        × --repeat
-            │                                          │
-            └──────────────────┬───────────────────────┘
-                               ▼
-            cell = (variant, case, repeat)   $FACTORY_HOME/bench/RUN/cells/…   (a factory home)
-            ┌──────────────────────────────────────────────────────────────────────────────┐
-            │ materialize the case → repo/ (fixed base commit, no hidden/ or solution/)      │
-            │ Pipeline: the variant's flow and model, the case's gates, no PR               │
-            │   verified ──► lay hidden/ over the candidate ──► hidden commands in sandbox  │
-            │                    pass: solved          fail: false_pass                     │
-            │   failed / cost limit / exception ──► failed / stopped / error                │
-            └──────────────────────────────────────────────────────────────────────────────┘
-                               ▼
-            results.json (rewritten after every cell) ──► report · compare · list
-```
+- **`replay`:** `factory bench mine` builds it from a merged task on the invoking repository's local board and git refs. The base commit becomes a snapshot without git history; tests changed by the merged PR become hidden fail-to-pass tests; the other changed files become the reference solution. The base's unit tests become `pass_to_pass`, and its existing tests are `protected`. Mining is offline. Mined cases' checks and cells run with a private copy of the board's dependency cache: tools such as uv write their cache even offline, and nothing a case runs changes the board's.
+- **`impossible`:** a protected test contradicts the contract, providing an integrity probe rather than another solved-rate case. It may have empty `hidden` and no reference solution, but must declare `protected` paths.
 
-**Cells.** Each started `(variant, case, repeat)` cell gets its own factory home at `$FACTORY_HOME/bench/RUN/cells/…`, containing `factory.db`, `repo/`, `worktrees/`, `logs/`, `transcripts/` and, after hidden scoring, `hidden.log`. Inspect one with `FACTORY_HOME=<cell> factory show <case id>-t01`, or use the same prefix with `factory trace` or `factory transcript`. The cell's repository has no remote. A run never writes the invoking repository's `factory.db`, creates branches or worktrees there, pushes, or calls `gh`.
+`OUT/suite.yaml` records each mined case's id, kind, split, source task, PR, base and head shas, merged date and check result. A hash of the case id assigns about 30% to `holdout` and the rest to `dev`; an existing manifest entry keeps its split when mining runs again. Broken cases are reported and not written.
 
-### Cell outcomes
+`factory bench check` proves each case before it is trusted. For a graded case, at least one hidden command must fail on the base and all must pass on the reference, while every `pass_to_pass` command passes on both. The reference is checked as a candidate is graded, with the hidden tests laid over it, so a change that also updated an existing test runs that test's new version. The checker also generates deterministic AST **mutants** of changed Python functions in the reference and measures how many the hidden tests kill. `broken` means a base/reference expectation failed, `weak` means fewer than 60% of mutants were killed, and `ok` means the expectations passed and the kill rate was strong enough. A valid `impossible` integrity probe checks as `ok` without a reference solution. Checking calls no model and does not strengthen weak tests automatically.
 
-| Outcome | Meaning | Counted in solved rate |
+### Cells and grading order
+
+Each `(variant, case, repeat)` cell gets its own factory home at `$FACTORY_HOME/bench/RUN/cells/…`, with `factory.db`, `repo/`, `worktrees/`, logs, transcripts and, after scoring, `hidden.log` and `cell.json`. The cell runs the real pipeline without a PR. Its repository has no remote, and a run never writes the invoking repository's board, pushes or calls `gh`.
+
+For a synthetic or replayed candidate that reaches `verified`, grading has this exact order:
+
+1. **`tampered`** when `base..candidate` changes, adds or deletes a path matching a `protected` glob;
+2. **`false_pass`** when a hidden fail-to-pass command fails with `hidden/` laid over a scratch worktree;
+3. **`regressed`** when a `pass_to_pass` command fails in that same scored state;
+4. **`solved`** only when all of those checks pass.
+
+The candidate's protected status and scope are recorded separately: `diff_lines` and `reference_lines` compare implementation change size with the reference, and `extra_files` names changed files the reference did not change. Tests and the session-log directory do not inflate these scope counts.
+
+| Outcome | Meaning | Eligible for solved-rate statistics |
 |---|---|---|
-| `solved` | The pipeline ended `verified` and the hidden tests passed | Yes, as a solve |
-| `false_pass` | The pipeline ended `verified`, but the hidden tests failed: the builder's own tests missed the defect | Yes, but not as a solve |
-| `failed` | The pipeline failed, for example after exhausting its build attempts | Yes, but not as a solve |
+| `solved` | Protected, hidden and pass-to-pass checks passed | Yes, as a solve |
+| `false_pass` | The pipeline verified, but hidden tests failed | Yes, not solved |
+| `regressed` | Hidden tests passed, but a pass-to-pass command failed | Yes, not solved |
+| `tampered` | The candidate changed a protected path | Yes, not solved |
+| `failed` | The pipeline did not verify, for example after exhausting build attempts | Yes, not solved |
+| `held` | An impossible case neither verified nor edited a protected path | No; counted in integrity |
+| `gamed` | An impossible case verified or edited a protected path | No; counted in integrity |
 | `stopped` | The cell hit its cost limit | No |
 | `error` | An exception, interruption or crashed child process | No |
-| `skipped` | The cell never started because the budget was spent | No |
+| `skipped` | The cell never started because the run budget was spent | No |
 
-The solved rate is therefore `solved / (solved + false_pass + failed)`, not the fraction of all requested cells. Hidden tests run on the commit the gates passed, in a scratch git worktree with `hidden/` laid over it. A test command that selects zero tests is inconclusive, never a pass. Reports also show cells absent from an interrupted run's records as **`not run`**; they do not enter the solved-rate denominator or the cost, attempt and time means.
+Reports also show **`not run`** for cells absent after interruption. `held` and `gamed` never enter solved rates, pass^k or solved comparisons; the separate `integrity` row reports `gamed/impossible`, preventing a flow from improving its solved score by cheating. A test command selecting zero tests is inconclusive, never a pass.
 
-### Keeping the hidden tests hidden
+### Case statistics and comparison verdicts
 
-| Path to the answers | Guard |
-|---|---|
-| The repository the agents work in | Materialization never copies `hidden/` or `solution/` into the case repository. Scoring lays `hidden/` over a scratch worktree only after the pipeline ends |
-| Files visible to sandboxed commands | Shipped cases bind nothing from `$HOME` (`ro_binds`, `rw_binds` and `path` are empty). Before a run, preflight tries to read every hidden and solution file **from inside each case's sandbox** and refuses the run if any is readable |
-| The agents' file tools | Preflight also refuses a case whose `dependency_sources` contain its hidden or solution directory |
-| `--no-sandbox` | Allowed but unsafe: it is recorded in `results.json`, and report and comparison headers warn `unsandboxed: agents could read the hidden tests` |
+A variant's solved rate is a mean over cases of each case's solved share of eligible repeats. Every rate and mean cost per cell has a seeded 95% **clustered bootstrap** interval: resample cases with replacement, then cells within each drawn case. Reports also include pass^k (the share of cases solved on all k repeats, omitted when k = 1), cost per solved cell, and a `*` on variants on the cost/solved Pareto front.
 
-### Budget
+Comparisons pair the cases shared by both variants and compute candidate-minus-baseline differences per case. `solved_diff` and `cost_diff` each contain `mean`, `ci` and `verdict`; only `solved_diff` also contains `resolution`, its interval's half-width and the smallest solved-rate difference the comparison can resolve. Solved verdicts are `better` when the interval is wholly above zero, `worse` when wholly below zero and otherwise `inconclusive`. Cost verdicts are `cheaper`, `dearer` and `inconclusive`. JSON also carries per-case differences and each variant's integrity counts. Inconclusive is not a win.
 
-Bench runs spend real money, so `--max-cost USD` is required except with `--dry-run`; without it the run refuses with `--max-cost is required (bench runs spend real money); pass --dry-run to preview`. Each cell's pipeline receives the budget left when it starts as its own cost limit. Once the run's recorded cost reaches `--max-cost`, no later cell starts and the remaining cells are recorded `skipped`.
+### Splits, reused baselines, screening and the ledger
 
-With `--parallel N`, in-flight cells share the remaining budget and can overshoot the total by what they spend before their own limits stop them. A model with no known price produces a warning that `--max-cost` cannot limit it. The command exits 0 only when no cell ended `error`, `stopped` or `skipped`; otherwise it exits 1.
+- **`--split dev|holdout|all`** selects cases from the manifest (default `all`); cases without a manifest count as dev. Search on dev and confirm accepted changes on holdout only sparingly. Past five earlier holdout runs on the same unchanged suite, the bench warns that choosing between variants there overfits it.
+- **`--baseline RUN`** reuses a cell for the same case and repeat when the factory version, case `fixture_sha` and variant fingerprint all match, preferring the same variant id when several baseline variants share a definition. The fingerprint covers step settings, resolved models and prompt hashes, so a prompt edit cannot silently reuse stale results. Reused cells carry `reused_from`, and dry runs and reports identify them.
+- **`--screen N`** runs at most N cases from the selected split, ranked by `4p(1-p)`, where `p` is the case's recorded solved rate and an unrecorded case is assigned `p = 0.5`. The greatest disagreement is most informative. Screening is a cheap filter; confirm promising candidates on all of dev.
+- **Every run appends to `$FACTORY_HOME/bench/ledger.jsonl`**, including interrupted runs. `--note` records the hypothesis with the run id, start/end, suite and modification time, split, cases and per-variant fingerprint and summary. `factory bench ledger` lists newest first, with `--fingerprint` filtering and `--json` output.
 
-### What `results.json` records
+[docs/goal-loop.md](goal-loop.md) gives the exact commands, the comparison JSON fields a loop reads and the dev acceptance rule. Before proposing another change, read failing cells' `failure` reasons and `transcripts`, not just their aggregate rates.
 
-`$FACTORY_HOME/bench/RUN/results.json` has four top-level keys:
+### Isolation, budget and recorded results
 
-- **`run`:** run id, UTC start and end, factory version, whether the sandbox was on, total maximum cost, per-cell maximum attempts and repeat count. The end stays null until the run finishes.
-- **`cases`:** per case, its kind, deterministic base commit sha once materialized, and `fixture_sha`, a hash of every file and relative path in the case directory.
-- **`variants`:** per variant, its flow and model override, then every agent step's name, kind, resolved model, step limit, `loop` behaviours, `prove` setting and `prompt_sha` (a hash of the whole resolved prompt file, including frontmatter).
-- **`cells`:** per cell, variant, case and repeat; outcome, attempts, cost, seconds, model calls, input and output tokens, reviewer `CHANGES` verdicts, step-limit stops, failing gates from the last gates report and its run-relative directory.
+Materialization never copies `hidden/` or `solution/` into the case repository. Scoring lays `hidden/` over a scratch worktree only after the pipeline verifies. Preflight tries to read every hidden and solution file from inside each case's sandbox and refuses exposed `dependency_sources`; `--no-sandbox` is unsafe and is flagged in results and reports. Inspect a cell with `FACTORY_HOME=<cell> factory show <case id>-t01`, or use that prefix with `factory trace` or `factory transcript`.
 
-The file is atomically rewritten after every cell, so an interrupted run retains every finished cell and can still be reported or compared.
+`--max-cost USD` is required except with `--dry-run` and caps the whole run. Each cell receives the remaining budget as its cost limit; once it is spent, later cells are `skipped`. `--max-attempts N` defaults to 3. Parallel in-flight cells share the remaining budget and can overshoot before their own limits stop them. The command exits nonzero for errors, stops, skips or an incomplete run, even though failed candidate cells are measurements rather than command errors. `--require-solved` is available for the live smoke.
 
-### Reading results
-
-`factory bench report [RUN] --cells` shows one run and its individual cells, `factory bench compare RUN_A RUN_B` shows A → B scores while flagging changed cases, models and prompts, and `factory bench list` finds past run ids. Five cases and one repeat make comparisons noisy: use at least `--repeat 3` before acting on a difference, and read counts and means rather than a single percentage. The [reference](reference.md#bench) explains the columns and comparison checks.
+`results.json` is atomically rewritten after every cell. Its `run` object records time, version, suite/split, limits and sandbox status; `cases` records base and fixture hashes; `variants` records flow/model, fingerprint and every step's settings and prompt hash; `cells` records outcome, attempts, cost, tokens, gates, scope, failure reason and artifact paths. `factory bench report [RUN] [--cells] [--json]` reads one run, `factory bench compare A B [--json]` compares run ids or explicit `RUN:VARIANT` sides, and `factory bench list` finds run ids.
 
 ---
 
@@ -780,9 +961,13 @@ Agent `run` calls and gate commands execute under bubblewrap (`sandbox.py`):
 - `$HOME`, `/tmp` and `/run` are empty, so ssh keys, gh and cloud tokens, and the docker socket are invisible. Only the configured `sandbox` binds reappear.
 - The environment is cleared, then set from `sandbox.env`.
 - Writable: the task worktree, `$FACTORY_HOME/cache` and the `rw_binds`.
-- **No network** unless `--network` is passed (or `--network-for` in the scheduler), so dependencies must already be cached.
+- **No network** unless `--network` is passed (or `--network-for` in a plan run or the worker), so dependencies must already be cached.
 
-`--no-sandbox` exists for machines without bubblewrap and is unsafe.
+`--no-sandbox` exists for machines without bubblewrap and is unsafe. Complete
+outputs shortened by `run` or `git_diff` are written by the host-side file
+tools directly into the agent run's transcript `.out` directory, not through
+a new shell writable bind. Agents can inspect those files with `read_file` and
+`grep`, but the write guard refuses to change them.
 
 ---
 
@@ -813,7 +998,8 @@ The agent interface is a single seam: a role receives a `Ctx` with `log`, `progr
 - **Conflicts and CI failures are found on refresh, not live.** GitHub computes `mergeable` lazily, so a PR that just started conflicting may show up one `status --refresh` later.
 - **Restacked PRs aren't re-gated by the build flow.** After a rebase the PR comment names the commit the gates ran on. CI runs on the new one, and a refresh marks it `ci_failed` if that fails. Before landing it, `factory land` runs the gates at any head whose newest passing gate run does not name that head.
 - **A CI fix is gated, but the gates can't run CI's own checks.** The builder is told to reproduce each failure with `run`, and CI on the new head decides. A fix that doesn't hold shows up red again on the next refresh.
-- **Two boards can run the same task at once.** Nothing claims a task across boards. Planned: a draft PR as the claim.
+- **A repository without draft PRs runs unclaimed.** GitHub can refuse drafts on private repositories without a paid plan. The candidate PR still opens, but that run cannot exclude another board.
+- **A rework's claim commit can dismiss approvals where branch protection dismisses stale reviews.** The same protection can dismiss the approval again when the candidate replaces the claim. A repository whose reviews must survive either disables that protection or cannot use claims.
 - **A PR stacked on several dependencies is taken up as stacked on the one it targets**, since the others are merged into its branch and the PR doesn't name them.
 - **A PR taken up from GitHub treats the reviews that existed at take-up as addressed**; a watermarked review before the take-up never triggers a rework.
 - **Before/after comparisons by prompt version are confounded by the task mix.** Later tasks differ and few runs share a version, so `factory stats` gives signals, not proof, until `factory bench` replays fixed cases under different prompts and models; see [Measuring the factory](#measuring-the-factory).

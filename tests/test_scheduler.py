@@ -1,10 +1,14 @@
 """One plan, one run, one PR per task: the plan scheduler."""
 
+import datetime as dt
+import io
+import json
 import os
+import re
 
 import pytest
 
-from factory import scheduler
+from factory import claims, scheduler
 from factory.contracts import parse_text
 from factory.db import open_db
 from conftest import TASK, plan_text
@@ -179,3 +183,82 @@ def test_a_pr_with_requested_changes_runs_again_to_address_them(db):
     assert db.readiness("demo-t02") == "waits for demo-t01 (changes_requested)"
     results, launched, _ = _run(db, scheduler.Plan(name="demo", tasks=IDS))
     assert [t for t, _ in launched] == ["demo-t01", "demo-t02"] and results["demo-t01"] == "pr_open"
+
+
+# --------------------------------------------------------------- claims (devbox-t11)
+
+def _a_claim(when=None, host="devbox-b", board="0ee33bad3f7c"):
+    """Another board's recorded claim, as a refresh writes it from its block on a draft PR."""
+    when = dt.datetime.now(dt.timezone.utc) if when is None else when
+    since = when.isoformat(timespec="seconds") if isinstance(when, dt.datetime) else str(when)
+    return json.dumps({"board": board, "host": host, "kind": "build", "since": since,
+                       "heartbeat": since, "url": "https://github.test/pr/9"}, separators=(",", ":"))
+
+
+def test_a_recorded_claim_names_its_holder_until_it_goes_silent(db):
+    """What the test below builds on: a recorded claim — the JSON a refresh writes for another
+    board's claim block — makes readiness name the holder while its heartbeat is within claims.TTL,
+    and offer the claim to a run once the heartbeat is older."""
+    db.update("demo-t01", claim=_a_claim())
+    assert db.readiness("demo-t01").startswith("claimed on devbox-b since")
+    silent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=claims.TTL + 60)
+              ).isoformat(timespec="seconds")
+    db.update("demo-t01", claim=_a_claim(when=silent))
+    assert db.readiness("demo-t01").startswith("claim on devbox-b silent since")
+
+
+class LostClaim:
+    """A child that lost its claim race: it exits 75 — as claims.ClaimLost does — leaving its task
+    queued on the board with the claim's note."""
+
+    def __init__(self, db, tid, note):
+        self.db, self.tid, self.note = db, tid, note
+        self.returncode, self.stderr = None, io.StringIO(note + "\n")
+
+    def poll(self):
+        if self.returncode is None:
+            self.db.update(self.tid, note=self.note, progress=None)
+            self.returncode = 75
+        return self.returncode
+
+
+def test_a_plan_run_skips_tasks_claimed_elsewhere(db, capsys):
+    """A task whose recorded claim heartbeats within claims.TTL — another board's live claim — is
+    never started by a plan run: it is left where it was, its dependents wait, and the run's summary
+    marks it `claimed on HOST`. A claim older than claims.TTL is startable, so the plan run starts
+    that task and takes the claim over; a child that exits 75 is logged `claimed TASK: NOTE` and is
+    not started again in the same run."""
+    db.update("demo-t01", claim=_a_claim())                   # devbox-b holds demo-t01, heartbeating now
+    results, launched, _ = _run(db, scheduler.Plan(name="demo", tasks=IDS, parallel=3))
+    assert [t for t, _ in launched] == ["demo-t03"]          # t01 is held by the claim; t02 waits for it
+    assert results == {"demo-t03": "pr_open"}
+    out = capsys.readouterr().out
+    assert "start  demo-t01" not in out
+    summary = scheduler.summary(db, scheduler.Plan(name="demo", tasks=IDS))
+    assert "claimed on devbox-b" in summary                   # the summary marks each such task
+
+    # A claim older than claims.TTL no longer holds the task: the plan run starts it, taking the
+    # claim over, and the dependent stacks on the PR that run opens.
+    silent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=claims.TTL + 60)
+              ).isoformat(timespec="seconds")
+    db.update("demo-t01", claim=_a_claim(when=silent))
+    results, launched, _ = _run(db, scheduler.Plan(name="demo", tasks=IDS, parallel=3))
+    assert [t for t, _ in launched] == ["demo-t01", "demo-t02"]
+    assert results == {"demo-t01": "pr_open", "demo-t02": "pr_open"}
+
+    # A child that exits 75 — a race the refresh hadn't seen — is logged as the claim it lost, and
+    # counts as neither refused nor failed: the plan run does not start the task again in this run.
+    db.update("demo-t01", status="queued", claim=None, pr_url=None, candidate_sha=None, note=None)
+    seen, note = [], "claimed by devbox-b since 10:00 UTC: https://github.test/pr/9"
+
+    def lost(tid, args):
+        seen.append(tid)
+        return LostClaim(db, tid, note)
+
+    capsys.readouterr()
+    scheduler.run(db, scheduler.Plan(name="demo", tasks=IDS, parallel=3), lost,
+                  clock=lambda: 0.0, sleep=lambda _: None)
+    out = capsys.readouterr().out
+    assert seen == ["demo-t01"]                              # started once, never again in this run
+    assert db.task("demo-t01")["status"] == "queued"        # neither refused into a hold nor failed
+    assert re.search(rf"claimed\s+demo-t01: {re.escape(note)}", out)

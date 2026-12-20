@@ -11,6 +11,7 @@ cannot weaken its own gates.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 
 CONFIG_PATH = ".factory/config.yaml"
 E2E_LANGUAGES = ("rust", "python")
-ROLES = ("plan", "test", "build", "review", "verify", "select", "land")
+ROLES = ("plan", "test", "build", "review", "security", "verify", "select", "land", "release")
 
 
 class ConfigError(ValueError):
@@ -32,8 +33,8 @@ class ConfigError(ValueError):
 
 
 def _default_flows() -> dict[str, Flow]:
-    from .flows import DEFAULT, STRICT            # lazy: flows.py imports ConfigError from this module
-    return {"default": DEFAULT, "strict": STRICT}
+    from .flows import FALLBACK                   # lazy: flows.py imports ConfigError from this module
+    return {"default": FALLBACK}
 
 
 @dataclass(frozen=True)
@@ -50,18 +51,46 @@ class E2E:
         return ".rs" if self.language == "rust" else ".py"
 
 
+_BWRAP_PATH = ("~/.cargo/bin", "~/.local/bin")
+_BWRAP_ENV = {"CARGO_HOME": "~/.cargo", "RUSTUP_HOME": "~/.rustup",
+              "CARGO_TARGET_DIR": "{cache}/target", "UV_CACHE_DIR": "{cache}/uv"}
+_BWRAP_OFFLINE_ENV = {"CARGO_NET_OFFLINE": "true", "UV_OFFLINE": "1"}
+
+
+@dataclass(frozen=True)
+class SecurityConfig:
+    """Opt-in credential and sensitive-path checks for every candidate."""
+    guarded_paths: tuple[str, ...] = ()
+    allow_secrets: tuple[str, ...] = ()
+    threat_model: str | None = None
+
+
 @dataclass(frozen=True)
 class SandboxConfig:
-    """What the bubblewrap sandbox exposes. `~` is the user's home, `{cache}` is $FACTORY_HOME/cache."""
+    """What a sandbox exposes. `~` is the user's home, `{cache}` is $FACTORY_HOME/cache."""
     ro_binds: tuple[str, ...] = ("~/.rustup", "~/.local/bin", "~/.local/share/uv")
     rw_binds: tuple[str, ...] = ("~/.cargo",)
     hide: tuple[str, ...] = ("~/.cargo/credentials", "~/.cargo/credentials.toml")
-    path: tuple[str, ...] = ("~/.cargo/bin", "~/.local/bin")
-    env: dict[str, str] = field(default_factory=lambda: {
-        "CARGO_HOME": "~/.cargo", "RUSTUP_HOME": "~/.rustup",
-        "CARGO_TARGET_DIR": "{cache}/target", "UV_CACHE_DIR": "{cache}/uv"})
-    offline_env: dict[str, str] = field(default_factory=lambda: {"CARGO_NET_OFFLINE": "true", "UV_OFFLINE": "1"})
+    path: tuple[str, ...] | None = None
+    env: dict[str, str] | None = None
+    offline_env: dict[str, str] | None = None
     cache_dirs: tuple[str, ...] = ("target", "uv")
+    image: str | None = None                 # a local Docker image; selects the Docker sandbox
+    mount: str | None = None                 # a second, absolute worktree mount inside that image
+
+    def __post_init__(self) -> None:
+        """Docker gets no bubblewrap path or environment unless the config supplies one."""
+        object.__setattr__(self, "path", self.path if self.path is not None else
+                           (() if self.image is not None else _BWRAP_PATH))
+        object.__setattr__(self, "env", self.env if self.env is not None else
+                           ({} if self.image is not None else dict(_BWRAP_ENV)))
+        object.__setattr__(self, "offline_env", self.offline_env if self.offline_env is not None else
+                           ({} if self.image is not None else dict(_BWRAP_OFFLINE_ENV)))
+        if self.mount is not None:
+            if self.image is None:
+                raise ConfigError("sandbox.mount requires sandbox.image")
+            if not Path(self.mount).is_absolute():
+                raise ConfigError("sandbox.mount must be an absolute path inside the container")
 
 
 @dataclass(frozen=True)
@@ -71,6 +100,22 @@ class LandConfig:
     method: str = "squash"
     max_holds: int = 2
     require_checks: bool = True
+    max_fixes: int = 2
+    fix_max_cost: float = 3.0
+    fix_parallel: int = 2
+
+
+@dataclass(frozen=True)
+class DeployConfig:
+    """The one Hetzner devbox described by `deploy:`."""
+    provider: str
+    name: str = "factory-devbox"
+    server_type: str = "cx33"
+    location: str = "fsn1"
+    image: str = "ubuntu-24.04"
+    ssh_key: str = "~/.ssh/id_ed25519.pub"
+    ssh_from: tuple[str, ...] = ("0.0.0.0/0", "::/0")
+    engine: str | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +128,7 @@ class Config:
     guidance: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")   # the first that exists joins every agent's prompt
     session_log: str | None = None               # e.g. "docs/sessions": every task adds <dir>/<today>-<task id>.md
     e2e: E2E | None = None
+    security: SecurityConfig | None = None       # absent, no security gates run
     unit_tests: tuple[str, ...] = ()             # commands for the unit_tests gate
     lockfiles: tuple[str, ...] = ("Cargo.lock", "uv.lock", "package-lock.json", "poetry.lock", "go.sum")
     denied_commands: tuple[str, ...] = ()        # extra regexes the agents' `run` tool refuses
@@ -91,14 +137,27 @@ class Config:
     models: dict[str, str] = field(default_factory=dict)      # role -> `provider:model`, over the prompt's own
     max_steps: dict[str, int] = field(default_factory=dict)   # role -> model calls allowed per agent run
     flow: str = "default"                                     # the flow `factory run` uses; a key of `flows`
-    flows: dict[str, Flow] = field(default_factory=_default_flows)   # name -> flow; default and strict are built in
+    plan_flows: dict[str, str] = field(default_factory=dict)  # plan name -> flow; `flow` is the fallback
+    flows: dict[str, Flow] = field(default_factory=_default_flows)   # configured name -> flow; else FALLBACK
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     trunk: str | None = None                   # branch factory PRs build on and target; else the checkout's branch
+    deploy: DeployConfig | None = None          # one Hetzner devbox; absent, deploy is not configured
     land: LandConfig | None = None              # landing and promotion settings; absent, neither command runs
 
     def dependency_dirs(self, home: Path | None = None) -> tuple[Path, ...]:
         home = home or Path.home()
         return tuple(home / p[2:] if p.startswith("~/") else Path(p) for p in self.dependency_sources)
+
+    def flow_for(self, plan: str | None, override: str | None = None) -> Flow:
+        """The command-line override, else the plan's flow, else the configured flow."""
+        name = override if override is not None else self.plan_flows.get(plan, self.flow)
+        flow = self.flows.get(name)
+        if flow is None and name == "fix":
+            from .flows import FIX                   # lazy: flows.py imports ConfigError from this module
+            flow = FIX
+        if flow is None:
+            raise ConfigError(f"unknown flow {name} (flows: {', '.join(sorted(self.flows))})")
+        return flow
 
     def home_dir(self) -> Path:
         if os.environ.get("FACTORY_HOME"):
@@ -162,11 +221,64 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
                 raise ConfigError("max_steps values must be positive integers")
             v = {k: int(x) for k, x in v.items()}
         kw[key] = v
+    if "plan_flows" in d:
+        plan_flows = d["plan_flows"]
+        if not isinstance(plan_flows, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                       for k, v in plan_flows.items()):
+            raise ConfigError("plan_flows must map plan names to flow names")
+        kw["plan_flows"] = dict(plan_flows)
+    if d.get("security") is not None:
+        security = d["security"]
+        if not isinstance(security, dict):
+            raise ConfigError("security must be a mapping")
+        _known(security, set(SecurityConfig.__dataclass_fields__), "security")
+        values = {}
+        for key in ("guarded_paths", "allow_secrets"):
+            if key not in security:
+                continue
+            globs = security[key]
+            if not isinstance(globs, list) or not all(isinstance(p, str) and p for p in globs):
+                raise ConfigError(f"security.{key} must be a list of path globs")
+            values[key] = tuple(globs)
+        threat_model = security.get("threat_model")
+        if threat_model is not None:
+            if (not isinstance(threat_model, str) or not threat_model or Path(threat_model).is_absolute()
+                    or ".." in Path(threat_model).parts):
+                raise ConfigError("security.threat_model must be a repository-relative path")
+            values["threat_model"] = threat_model
+        kw["security"] = SecurityConfig(**values)
+    if d.get("deploy") is not None:
+        deploy = d["deploy"]
+        if not isinstance(deploy, dict):
+            raise ConfigError("deploy must be a mapping")
+        _known(deploy, set(DeployConfig.__dataclass_fields__), "deploy")
+        if deploy.get("provider") != "hetzner":
+            raise ConfigError("deploy.provider must be hetzner")
+        name = deploy.get("name", "factory-devbox")
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9-]{1,63}", name):
+            raise ConfigError("deploy.name must be 1-63 lowercase letters, digits and hyphens")
+        engine = deploy.get("engine")
+        if engine not in (None, "terraform", "tofu"):
+            raise ConfigError("deploy.engine must be terraform or tofu")
+        ssh_from = _strs(deploy, "ssh_from", "deploy")
+        values = {
+            "provider": "hetzner",
+            "name": name,
+            "server_type": str(deploy.get("server_type") or "cx33"),
+            "location": str(deploy.get("location") or "fsn1"),
+            "image": str(deploy.get("image") or "ubuntu-24.04"),
+            "ssh_key": str(deploy.get("ssh_key") or "~/.ssh/id_ed25519.pub"),
+            "engine": engine,
+        }
+        if ssh_from is not None:
+            values["ssh_from"] = ssh_from
+        kw["deploy"] = DeployConfig(**values)
     if d.get("land") is not None:
         land = d["land"]
         if not isinstance(land, dict):
             raise ConfigError("land must be a mapping")
-        _known(land, {"release", "method", "max_holds", "require_checks"}, "land")
+        _known(land, {"release", "method", "max_holds", "require_checks", "max_fixes", "fix_max_cost",
+                      "fix_parallel"}, "land")
         release = str(land.get("release") or "main")
         method = land.get("method", "squash")
         if method not in ("squash", "merge", "rebase"):
@@ -177,6 +289,15 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
         require_checks = land.get("require_checks", True)
         if type(require_checks) is not bool:
             raise ConfigError("land.require_checks must be a boolean")
+        max_fixes = land.get("max_fixes", 2)
+        if type(max_fixes) is not int or max_fixes < 0:
+            raise ConfigError("land.max_fixes must be a non-negative integer")
+        fix_max_cost = land.get("fix_max_cost", 3.0)
+        if type(fix_max_cost) not in (int, float) or not math.isfinite(fix_max_cost) or fix_max_cost <= 0:
+            raise ConfigError("land.fix_max_cost must be a positive number")
+        fix_parallel = land.get("fix_parallel", 2)
+        if type(fix_parallel) is not int or fix_parallel <= 0:
+            raise ConfigError("land.fix_parallel must be a positive integer")
         trunk = kw.get("trunk")
         if trunk is None:
             raise ConfigError("land needs trunk: the branch factory PRs target and factory land merges into")
@@ -184,13 +305,19 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
             raise ConfigError(f"land.release must differ from trunk ({trunk}): "
                               "landing would merge into the release branch unattended")
         kw["land"] = LandConfig(release=release, method=method, max_holds=max_holds,
-                                require_checks=require_checks)
+                                require_checks=require_checks, max_fixes=max_fixes,
+                                fix_max_cost=float(fix_max_cost), fix_parallel=fix_parallel)
     from . import flows as F                                  # lazy: flows.py imports ConfigError from this module
-    defined = F.parse_flows(d["flows"]) if d.get("flows") is not None else {}
-    kw["flows"] = {**defined, "default": F.DEFAULT, "strict": F.STRICT}  # the built-in flows always exist
+    kw["flows"] = F.parse_flows(d.get("flows") or {})
+    if "flows" in d and not d.get("flow"):
+        raise ConfigError(f"flow is required when flows is set (flows: {', '.join(sorted(kw['flows']))})")
     kw["flow"] = str(d.get("flow") or "default")
-    if kw["flow"] not in kw["flows"]:
+    if kw["flow"] not in kw["flows"] and kw["flow"] != "fix":
         raise ConfigError(f"flow: unknown flow {kw['flow']} (flows: {', '.join(sorted(kw['flows']))})")
+    for plan, name in kw.get("plan_flows", {}).items():
+        if name not in kw["flows"] and name != "fix":
+            raise ConfigError(f"plan_flows.{plan}: unknown flow {name} "
+                              f"(flows: {', '.join(sorted(kw['flows']))})")
     if d.get("e2e") is not None:
         e = d["e2e"]
         if not isinstance(e, dict) or not e.get("dir"):
@@ -219,6 +346,9 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
             v = _dict(s, key, "sandbox")
             if v is not None:
                 skw[key] = v
+        for key in ("image", "mount"):
+            if s.get(key) is not None:
+                skw[key] = str(s[key])
         kw["sandbox"] = SandboxConfig(**skw)
     return Config(**kw)
 

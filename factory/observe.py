@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+import re
 import shutil
 import time
 from collections import Counter
@@ -40,11 +42,44 @@ def liveness(row) -> str:
     return "" if pid_alive(row["pid"]) else "DEAD"
 
 
+def worker_line(db: DB, home: Path) -> str | None:
+    """The worker's current state and today's spend, or None without a readable worker.json."""
+    try:
+        data = json.loads((home / "worker.json").read_text())
+        pid = int(data["pid"])
+        updated = dt.datetime.fromisoformat(data["updated_at"]).astimezone(dt.timezone.utc)
+        if not pid_alive(pid):
+            return (f"worker: pid {pid} is gone (last update {updated:%H:%M} UTC); "
+                    "factory start starts a new one")
+        started = dt.datetime.fromisoformat(data["started_at"]).astimezone(dt.timezone.utc)
+        budget = float(data["budget"])
+        return (f"worker: pid {pid} since {started:%H:%M} UTC · {data['state']}"
+                f" · ${db.spent_today():.2f} of ${budget:.2f} today · {data['detail']}")
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, json.JSONDecodeError):
+        return None
+
+
 def failing_summary(note: str | None) -> str:
     return (note or "").splitlines()[0] if note else ""
 
 
-def detail(db: DB, row) -> str:
+def _land_suffix(record) -> str:
+    if record.state == "you":
+        return f"needs you: {record.reason}"
+    if record.state == "blocked":
+        blocker = record.blocked_by
+        if blocker is None:
+            match = re.match(r"Stacked on ([^,]+), which needs you\.", record.reason)
+            blocker = match.group(1) if match else "its blocker"
+        return f"blocked by {blocker}"
+    if record.state == "fixing":
+        return f"land: fixing {record.reason}".rstrip()
+    if record.state == "ready":
+        return "land: ready"
+    return f"land: {record.reason or record.state}"
+
+
+def detail(db: DB, row, record=None) -> str:
     """One-line description of where a task is (shared by `status` and `top`)."""
     st = row["status"]
     if st in ACTIVE:
@@ -56,12 +91,20 @@ def detail(db: DB, row) -> str:
         elif idle is not None and idle >= 120:
             parts.append(f"quiet {human_secs(idle)}")
         return " · ".join(p for p in parts if p)
+    if row["claim"]:
+        return db.readiness(row["id"])
     if st in ("queued", "failed"):
         ready = db.readiness(row["id"])
         return ready + (f" · last run: {failing_summary(row['note'])}" if st == "failed" and row["note"] else "")
     if st == "pr_open":
+        if record is not None and row["pr_url"]:
+            stacked = f"stacked on {row['stacked_on']} · " if row["stacked_on"] else ""
+            return f"{stacked}{row['pr_url']} · {_land_suffix(record)}"
         return (row["pr_url"] or "") + (f" · stacked on {row['stacked_on']}" if row["stacked_on"] else "")
     if st in ("conflict", "ci_failed", "changes_requested"):
+        if record is not None and row["pr_url"]:
+            note = failing_summary(row["note"])
+            return (f"{note} · " if note else "") + f"{row['pr_url']} · {_land_suffix(record)}"
         return f"{row['pr_url'] or ''} · {failing_summary(row['note'])}"
     return failing_summary(row["note"])
 
@@ -85,6 +128,16 @@ def counts(db: DB, rows) -> str:
                                     "running", "failed", "ready", "waiting", "held")
             if c[k]]
     return " · ".join([f"{c['merged']}/{len(rows)} merged"] + rest)
+
+
+def needs_attention(db: DB, row) -> bool:
+    """Whether plain status lists this task, including claimed work that is still waiting."""
+    if liveness(row):
+        return True
+    status = row["status"]
+    if status in ACTIVE + ("pr_open", "conflict", "ci_failed", "changes_requested", "failed"):
+        return True
+    return status == "queued" and bool(row["claim"] or db.ready(row["id"]))
 
 
 def plan_groups(db: DB, rows) -> list[tuple[str, list]]:
@@ -141,7 +194,10 @@ def render_top(db: DB, home: Path, width: int | None = None, events: int = 12, p
     total_cost = sum(r["cost_usd"] or 0 for r in rows)
     out = [f"factory · {len(active)} running · {len(prs)} PR open · {len(failed)} failed · "
            f"{len(ready)} ready · {len(queued) - len(ready)} waiting · {len(by(*DONE))} done · "
-           f"spent ${total_cost:.2f}", ""]
+           f"spent ${total_cost:.2f}"]
+    if worker := worker_line(db, home):
+        out.append(worker)
+    out.append("")
     groups = plan_groups(db, rows)
     live = lambda rs: any(r["status"] in ACTIVE + ("pr_open", "conflict", "ci_failed", "changes_requested", "failed")
                           for r in rs)
@@ -208,6 +264,9 @@ def render_transcript(path: Path, full: bool = False, limit: int = 2000) -> str:
                        + (f"\n{e['content']}" if full else f" ({len(e.get('content', ''))} chars; --full to show)"))
         elif t == "human":
             out.append(f"{at} [task message]\n{cut(e['content'])}")
+        elif t == "said":
+            sent_at = e.get("sent_at", "")[11:19]
+            out.append(f"{sent_at} [you said, before step {e['before_step']}]\n{cut(e['text'])}")
         elif t == "ai":
             cost = f" ${e['cost_usd']:.4f}" if e.get("cost_usd") is not None else ""
             u = e.get("usage", {})

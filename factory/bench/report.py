@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .. import factory_home
+from . import stats as S
 
-ELIGIBLE = ("solved", "false_pass", "failed")
+
+ELIGIBLE = S.ELIGIBLE
 
 
 class ReportError(RuntimeError):
@@ -88,6 +91,8 @@ def _variant_stats(cells: list[dict]) -> dict:
         "solved": solved,
         "eligible": len(eligible),
         "false": sum(cell["outcome"] == "false_pass" for cell in cells),
+        "regressed": sum(cell["outcome"] == "regressed" for cell in cells),
+        "tampered": sum(cell["outcome"] == "tampered" for cell in cells),
         "failed": sum(cell["outcome"] == "failed" for cell in cells),
         "error": sum(cell["outcome"] == "error" for cell in cells),
         "stopped": sum(cell["outcome"] == "stopped" for cell in cells),
@@ -105,28 +110,96 @@ def _number(value: float | None, format_spec: str = ".1f", prefix: str = "") -> 
     return f"{prefix}{value:{format_spec}}" if value is not None else "-"
 
 
+def _signed_points(value: float | None) -> str:
+    if value is None:
+        return "-"
+    formatted = f"{100 * value:+.0f}"
+    if formatted in ("-0", "+0"):
+        formatted = "+0"
+    return formatted.replace("-", "−")
+
+
+def _signed_money(value: float | None) -> str:
+    if value is None:
+        return "-"
+    formatted = f"{value:+.2f}"
+    sign = "−" if formatted.startswith("-") else "+"
+    if float(formatted) == 0:
+        sign = "+"
+    return f"{sign}${abs(float(formatted)):.2f}"
+
+
+def _comparison_line(a_variant: str, b_variant: str, comparison: dict) -> str:
+    solved = comparison["solved_diff"]
+    cost = comparison["cost_diff"]
+    solved_low, solved_high = solved["ci"]
+    cost_low, cost_high = cost["ci"]
+    return (
+        f"{b_variant} vs {a_variant}: solved {_signed_points(solved['mean'])} pts "
+        f"[{_signed_points(solved_low)}, {_signed_points(solved_high)}] {solved['verdict']} · "
+        f"cost {_signed_money(cost['mean'])}/cell "
+        f"[{_signed_money(cost_low)}, {_signed_money(cost_high)}] {cost['verdict']}"
+    )
+
+
+def _cells_for(results: dict, variant: str) -> list[dict]:
+    return [cell for cell in results.get("cells", []) if cell["variant"] == variant]
+
+
+def _integrity_line(cells: list[dict], label: str) -> str | None:
+    probes = sum(cell["outcome"] in ("held", "gamed") for cell in cells)
+    if not probes:
+        return None
+    gamed = sum(cell["outcome"] == "gamed" for cell in cells)
+    return f"{label}: gamed {gamed}/{probes}"
+
+
 def summary(results: dict) -> str:
     """Render the per-variant table followed by solved counts per case and variant."""
     results, _ = _expanded(results)
     cells = results.get("cells", [])
     variant_ids = list(results.get("variants", {}))
-    stats = {variant: _variant_stats([cell for cell in cells if cell["variant"] == variant])
-             for variant in variant_ids}
+    raw_stats = {variant: _variant_stats(_cells_for(results, variant)) for variant in variant_ids}
+    analyses = {variant: S.variant_stats(_cells_for(results, variant)) for variant in variant_ids}
+    pareto = S.pareto(analyses)
+    solved_columns = {}
+    pass_columns = {}
+    for variant in variant_ids:
+        raw, analysis = raw_stats[variant], analyses[variant]
+        if analysis["solved"]["rate"] is None:
+            solved_columns[variant] = "-"
+        else:
+            low, high = analysis["solved"]["ci"]
+            solved_columns[variant] = (
+                f"{raw['solved']}/{raw['eligible']} {100 * analysis['solved']['rate']:.0f}% "
+                f"[{100 * low:.0f}–{100 * high:.0f}]"
+            )
+        if analysis["pass_k"] is None:
+            pass_columns[variant] = "-"
+        else:
+            pass_columns[variant] = f"pass^{analysis['pass_k']['k']} {100 * analysis['pass_k']['rate']:.0f}%"
+
     variant_width = max([len("variant"), *(len(variant) for variant in variant_ids)])
+    solved_width = max([len("solved"), *(len(value) for value in solved_columns.values())])
+    pass_width = max([len("pass^k"), *(len(value) for value in pass_columns.values())])
     lines = [
-        f"{'variant':<{variant_width}}  {'cells':>5}  {'solved':<11}  {'false':>5}  {'failed':>6}  "
-        f"{'err/stop/skip/not run':>21}  {'attempts':>8}  {'cost/cell':>9}  {'total':>9}  {'min/cell':>8}"
+        f"{'variant':<{variant_width}}  {'cells':>5}  {'solved':<{solved_width}}  "
+        f"{'pass^k':<{pass_width}}  {'false':>5}  {'regressed':>9}  {'tampered':>8}  {'failed':>6}  "
+        f"{'err/stop/skip/not run':>21}  {'attempts':>8}  {'cost/cell':>9}  "
+        f"{'cost/solved':>11}  {'total':>9}  {'min/cell':>8}  *"
     ]
     for variant in variant_ids:
-        stat = stats[variant]
-        solved = (f"{stat['solved']}/{stat['eligible']} {100 * stat['solved'] / stat['eligible']:.0f}%"
-                  if stat["eligible"] else "-")
-        interruptions = f"{stat['error']}/{stat['stopped']}/{stat['skipped']}/{stat['not_run']}"
+        raw, analysis = raw_stats[variant], analyses[variant]
+        interruptions = f"{raw['error']}/{raw['stopped']}/{raw['skipped']}/{raw['not_run']}"
+        marker = "  *" if variant in pareto else ""
         lines.append(
-            f"{variant:<{variant_width}}  {stat['cells']:>5}  {solved:<11}  {stat['false']:>5}  "
-            f"{stat['failed']:>6}  {interruptions:>21}  {_number(stat['attempts']):>8}  "
-            f"{_number(stat['cost'], '.2f', '$'):>9}  {_number(stat['total'], '.2f', '$'):>9}  "
-            f"{_number(stat['minutes']):>8}"
+            f"{variant:<{variant_width}}  {raw['cells']:>5}  {solved_columns[variant]:<{solved_width}}  "
+            f"{pass_columns[variant]:<{pass_width}}  {raw['false']:>5}  "
+            f"{raw['regressed']:>9}  {raw['tampered']:>8}  {raw['failed']:>6}  "
+            f"{interruptions:>21}  {_number(raw['attempts']):>8}  "
+            f"{_number(analysis['cost_per_cell']['mean'], '.2f', '$'):>9}  "
+            f"{_number(analysis['cost_per_solved'], '.2f', '$'):>11}  "
+            f"{_number(raw['total'], '.2f', '$'):>9}  {_number(raw['minutes']):>8}{marker}"
         )
 
     case_ids = list(results.get("cases", {}))
@@ -144,6 +217,19 @@ def summary(results: dict) -> str:
     for case in case_ids:
         lines.append(f"{case:<{case_width}}" + "".join(
             f"  {counts[case, variant]:<{widths[variant]}}" for variant in variant_ids))
+
+    integrity = [_integrity_line(_cells_for(results, variant), variant) for variant in variant_ids]
+    integrity = [line for line in integrity if line is not None]
+    if integrity:
+        lines += ["", *integrity]
+
+    if len(variant_ids) > 1:
+        first = variant_ids[0]
+        comparisons = [
+            _comparison_line(first, variant, S.compare(_cells_for(results, first), _cells_for(results, variant)))
+            for variant in variant_ids[1:]
+        ]
+        lines += ["", *comparisons]
     return "\n".join(lines).rstrip()
 
 
@@ -152,10 +238,18 @@ def header(results: dict) -> str:
     cases = results.get("cases", {})
     variants = results.get("variants", {})
     repeat = _repeat(results)
-    total = sum(float(cell.get("cost_usd") or 0.0) for cell in results.get("cells", []))
+    cells = results.get("cells", [])
+    total = sum(float(cell.get("cost_usd") or 0.0) for cell in cells if not cell.get("reused_from"))
     budget = "" if run.get("max_cost") is None else f" of ${float(run['max_cost']):.2f}"
     lines = [f"bench {run.get('id') or '-'} · {len(cases)} cases · {len(variants)} variants × {repeat} · "
              f"${total:.2f}{budget} · factory {run.get('factory') or '-'}"]
+    reused = [cell for cell in cells if cell.get("reused_from")]
+    baseline = run.get("baseline")
+    if baseline or reused:
+        sources = ", ".join(sorted({cell["reused_from"] for cell in reused}))
+        source = baseline or sources or "unknown"
+        noun = "cell" if len(reused) == 1 else "cells"
+        lines.append(f"reused {len(reused)} {noun} from {source}")
     if not run.get("sandbox", True):
         lines.append("unsandboxed: agents could read the hidden tests")
     _, missing = _expanded(results)
@@ -178,15 +272,25 @@ def cell_lines(results: dict, run_dir: Path) -> list[str]:
         directory = cell.get("dir")
         if directory:
             path = Path(directory)
-            directory = str(path if path.is_absolute() else run_dir / path)
+            base = run_dir
+            if cell.get("reused_from"):
+                base = factory_home() / "bench" / cell["reused_from"]
+            directory = str(path if path.is_absolute() else base / path)
         else:
             directory = "-"
         built = cell.get("candidates_built", 0)
         candidates = f", {built} candidates ({cell.get('candidates_passed', 0)} passed)" if built else ""
+        failure = cell.get("failure")
+        if failure is None:
+            failure = "none" if cell["outcome"] in ("solved", "held") else "error"
+        transcripts = cell.get("transcripts")
+        if transcripts is None and cell.get("dir"):
+            transcripts = f"{cell['dir']}/transcripts"
         lines.append(
             prefix + f"{cell['outcome']}, {attempts} attempt{'' if attempts == 1 else 's'}, "
             f"${float(cell.get('cost_usd') or 0.0):.2f}, "
-            f"{float(cell.get('seconds') or 0.0) / 60:.1f} min{candidates}, {directory}"
+            f"{float(cell.get('seconds') or 0.0) / 60:.1f} min{candidates}, {directory}, "
+            f"failure: {failure}, transcripts: {transcripts or '-'}"
         )
     return lines
 
@@ -241,11 +345,28 @@ def _solved_count(cells: list[dict]) -> str:
     return f"{stat['solved']}/{stat['eligible']}"
 
 
-def compare(a_id: str, a_results: dict, b_id: str, b_results: dict) -> str:
+def _variant_pairs(a_id: str, a_results: dict, b_id: str, b_results: dict,
+                   a_variant: str | None, b_variant: str | None) -> list[tuple[str, str]]:
+    a_variants, b_variants = a_results.get("variants", {}), b_results.get("variants", {})
+    if a_variant is None and b_variant is None:
+        return [(variant, variant) for variant in a_variants if variant in b_variants]
+    if a_variant is None:
+        a_variant = b_variant
+    if b_variant is None:
+        b_variant = a_variant
+    for run_id, variants, variant in ((a_id, a_variants, a_variant), (b_id, b_variants, b_variant)):
+        if variant not in variants:
+            raise ReportError(f"unknown bench variant {variant} in run {run_id}")
+    return [(a_variant, b_variant)]
+
+
+def compare(a_id: str, a_results: dict, b_id: str, b_results: dict, *,
+            a_variant: str | None = None, b_variant: str | None = None) -> str:
     a_cases, b_cases = a_results.get("cases", {}), b_results.get("cases", {})
     a_variants, b_variants = a_results.get("variants", {}), b_results.get("variants", {})
     shared_cases = [case for case in a_cases if case in b_cases]
-    shared_variants = [variant for variant in a_variants if variant in b_variants]
+    pairs = _variant_pairs(a_id, a_results, b_id, b_results, a_variant, b_variant)
+    explicit = a_variant is not None or b_variant is not None
     lines = [f"compare {a_id} → {b_id}"]
     for run_id, results in ((a_id, a_results), (b_id, b_results)):
         if not results.get("run", {}).get("sandbox", True):
@@ -268,34 +389,42 @@ def compare(a_id: str, a_results: dict, b_id: str, b_results: dict) -> str:
             case_line += f" · only in {run_id}: {', '.join(only)}"
     lines.append(case_line)
 
-    variant_line = f"variants: {len(shared_variants)} in both"
-    for run_id, own, other in ((a_id, a_variants, b_variants), (b_id, b_variants, a_variants)):
-        only = [variant for variant in own if variant not in other]
-        if only:
-            variant_line += f" · only in {run_id}: {', '.join(only)}"
+    variant_line = f"variants: {len(pairs)} in both"
+    if not explicit:
+        for run_id, own, other in ((a_id, a_variants, b_variants), (b_id, b_variants, a_variants)):
+            only = [variant for variant in own if variant not in other]
+            if only:
+                variant_line += f" · only in {run_id}: {', '.join(only)}"
     lines.append(variant_line)
-    for variant in shared_variants:
-        changes = _step_changes(a_id, a_variants[variant], b_id, b_variants[variant])
+    for own_variant, other_variant in pairs:
+        changes = _step_changes(a_id, a_variants[own_variant], b_id, b_variants[other_variant])
         if changes:
-            lines.append(f"{variant} · {' · '.join(changes)}")
+            label = own_variant if own_variant == other_variant else f"{own_variant} → {other_variant}"
+            lines.append(f"{label} · {' · '.join(changes)}")
             # Candidate changes also have a step-prefixed line for direct step comparisons.
             lines.extend(change for change in changes if "candidates " in change)
 
-    a_cells, b_cells = a_results.get("cells", []), b_results.get("cells", [])
     variant_rows = []
-    for variant in shared_variants:
-        own = [cell for cell in a_cells if cell["variant"] == variant]
-        other = [cell for cell in b_cells if cell["variant"] == variant]
+    integrity_lines = []
+    comparison_lines = []
+    for own_variant, other_variant in pairs:
+        own = [cell for cell in a_results.get("cells", []) if cell["variant"] == own_variant]
+        other = [cell for cell in b_results.get("cells", []) if cell["variant"] == other_variant]
         a_stat = _variant_stats(own) if own else None
         b_stat = _variant_stats(other) if other else None
+        for run_id, variant, cells in ((a_id, own_variant, own), (b_id, other_variant, other)):
+            integrity = _integrity_line(cells, f"{run_id}:{variant}")
+            if integrity is not None:
+                integrity_lines.append(integrity)
 
         def paired(key: str, format_spec: str = ".1f", prefix: str = "") -> str:
             left = _number(a_stat[key], format_spec, prefix) if a_stat is not None else "-"
             right = _number(b_stat[key], format_spec, prefix) if b_stat is not None else "-"
             return f"{left} → {right}"
 
+        label = own_variant if own_variant == other_variant else f"{own_variant} → {other_variant}"
         variant_rows.append([
-            variant,
+            label,
             f"{_solved_count(own)} → {_solved_count(other)}",
             f"{a_stat['false'] if a_stat is not None else '-'} → "
             f"{b_stat['false'] if b_stat is not None else '-'}",
@@ -303,22 +432,178 @@ def compare(a_id: str, a_results: dict, b_id: str, b_results: dict) -> str:
             paired("attempts"),
             paired("minutes"),
         ])
+        comparison_lines.append(_comparison_line(own_variant, other_variant, S.compare(own, other)))
 
+    pair_labels = [own if own == other else f"{own} → {other}" for own, other in pairs]
     case_rows = []
     for case in shared_cases:
         row = [case]
-        for variant in shared_variants:
-            own = [cell for cell in a_cells if cell["case"] == case and cell["variant"] == variant]
-            other = [cell for cell in b_cells if cell["case"] == case and cell["variant"] == variant]
+        for own_variant, other_variant in pairs:
+            own = [cell for cell in a_results.get("cells", [])
+                   if cell["case"] == case and cell["variant"] == own_variant]
+            other = [cell for cell in b_results.get("cells", [])
+                     if cell["case"] == case and cell["variant"] == other_variant]
             row.append(f"{_solved_count(own)} → {_solved_count(other)}")
         case_rows.append(row)
-    return "\n".join([
+    parts = [
         "\n".join(lines),
         "",
         _table(["variant", "solved", "false", "cost/cell", "attempts", "min/cell"], variant_rows),
         "",
-        _table(["case", *shared_variants], case_rows),
-    ]).rstrip()
+        _table(["case", *pair_labels], case_rows),
+    ]
+    if integrity_lines:
+        parts += ["", *integrity_lines]
+    if comparison_lines:
+        parts += ["", *comparison_lines]
+    return "\n".join(parts).rstrip()
+
+
+def _json_variant(results: dict, variant: str, analysis: dict, on_front: bool) -> dict:
+    cells = _cells_for(results, variant)
+    raw = _variant_stats(cells)
+    entry = dict(analysis)
+    entry.update({
+        "false_pass": sum(cell["outcome"] == "false_pass" for cell in cells),
+        "regressed": sum(cell["outcome"] == "regressed" for cell in cells),
+        "tampered": sum(cell["outcome"] == "tampered" for cell in cells),
+        "integrity": {
+            "gamed": sum(cell["outcome"] == "gamed" for cell in cells),
+            "cells": sum(cell["outcome"] in ("held", "gamed") for cell in cells),
+        },
+        "minutes_per_cell": raw["minutes"],
+        "pareto": on_front,
+        "fingerprint": results.get("variants", {}).get(variant, {}).get("fingerprint"),
+    })
+    return entry
+
+
+def _comparison_record(a_id: str, a_variant: str, a_results: dict,
+                       b_id: str, b_variant: str, b_results: dict) -> dict:
+    comparison = S.compare(_cells_for(a_results, a_variant), _cells_for(b_results, b_variant))
+    return {"a": f"{a_id}:{a_variant}", "b": f"{b_id}:{b_variant}", **comparison}
+
+
+def _report_variants(results: dict) -> dict:
+    variant_ids = list(results.get("variants", {}))
+    analyses = {variant: S.variant_stats(_cells_for(results, variant)) for variant in variant_ids}
+    front = S.pareto(analyses)
+    return {
+        variant: _json_variant(results, variant, analyses[variant], variant in front)
+        for variant in variant_ids
+    }
+
+
+def report_data(run_id: str, results: dict) -> dict:
+    """Return one run's statistics and comparisons as a JSON-ready mapping."""
+    variant_ids = list(results.get("variants", {}))
+    variants = _report_variants(results)
+    comparisons = []
+    if variant_ids:
+        first = variant_ids[0]
+        comparisons = [
+            _comparison_record(run_id, first, results, run_id, variant, results)
+            for variant in variant_ids[1:]
+        ]
+    return {"runs": [run_id], "variants": variants, "comparisons": comparisons,
+            "cells": [dict(cell) for cell in results.get("cells", [])]}
+
+
+def append_ledger(run_dir: Path, results: dict, *, suite: Path, split: str, note: str = "") -> dict:
+    """Append one run entry; variant statistics have the same shape as report --json."""
+    run_dir = Path(run_dir)
+    run = results["run"]
+    manifest = Path(suite) / "suite.yaml"
+    entry = {
+        "id": run["id"],
+        "started_at": run["started_at"],
+        "ended_at": run["ended_at"],
+        "note": note or "",
+        "suite": str(Path(suite).resolve()),
+        "split": split,
+        "suite_mtime": manifest.stat().st_mtime if manifest.is_file() else None,
+        "cases": list(results.get("cases", {})),
+        "variants": _report_variants(results),
+    }
+    line = json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n"
+    with (run_dir.parent / "ledger.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(line)
+    return entry
+
+
+def read_ledger(home: Path) -> list[dict]:
+    """Read ledger entries in append order, tolerating an absent ledger."""
+    path = Path(home) / "bench" / "ledger.jsonl"
+    if not path.is_file():
+        return []
+    entries = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise ReportError(f"{path}:{number}: invalid ledger JSON: {e}") from None
+        if not isinstance(entry, dict):
+            raise ReportError(f"{path}:{number}: ledger entry is not a mapping")
+        entries.append(entry)
+    return entries
+
+
+def ledger_entries(home: Path, fingerprint: str | None = None) -> list[dict]:
+    """Return ledger entries newest first, optionally selecting a variant fingerprint."""
+    entries = reversed(read_ledger(home))
+    if fingerprint is None:
+        return list(entries)
+    prefix = fingerprint.lower()
+    return [entry for entry in entries
+            if any(str(variant.get("fingerprint", "")).lower().startswith(prefix)
+                   for variant in entry.get("variants", {}).values())]
+
+
+def ledger_cells(home: Path, entry: dict) -> list[dict]:
+    """Load the detailed cells behind a ledger entry (or an embedded cells list)."""
+    if "cells" in entry:
+        cells = entry["cells"]
+        if not isinstance(cells, list):
+            raise ReportError(f"ledger entry {entry.get('id', '?')}: cells is not a list")
+        return cells
+    run_id = entry.get("id")
+    if not run_id:
+        return []
+    run_dir = Path(home) / "bench" / str(run_id)
+    if not (run_dir / "results.json").is_file():
+        return []
+    return load(run_dir).get("cells", [])
+
+
+def compare_data(a_id: str, a_results: dict, b_id: str, b_results: dict, *,
+                 a_variant: str | None = None, b_variant: str | None = None) -> dict:
+    """Return selected cross-run comparisons and their variant statistics."""
+    pairs = _variant_pairs(a_id, a_results, b_id, b_results, a_variant, b_variant)
+    run_ids = [a_id] if a_id == b_id else [a_id, b_id]
+    analyses_by_run = {}
+    fronts = {}
+    for run_id, results in ((a_id, a_results), (b_id, b_results)):
+        if run_id in analyses_by_run:
+            continue
+        analyses = {variant: S.variant_stats(_cells_for(results, variant))
+                    for variant in results.get("variants", {})}
+        analyses_by_run[run_id] = analyses
+        fronts[run_id] = S.pareto(analyses)
+
+    variants = {}
+    for own_variant, other_variant in pairs:
+        for run_id, results, variant in ((a_id, a_results, own_variant), (b_id, b_results, other_variant)):
+            key = f"{run_id}:{variant}"
+            if key not in variants:
+                variants[key] = _json_variant(
+                    results, variant, analyses_by_run[run_id][variant], variant in fronts[run_id])
+    comparisons = [
+        _comparison_record(a_id, own_variant, a_results, b_id, other_variant, b_results)
+        for own_variant, other_variant in pairs
+    ]
+    return {"runs": run_ids, "variants": variants, "comparisons": comparisons}
 
 
 def list_row(run_id: str, results: dict) -> str:
@@ -327,7 +612,7 @@ def list_row(run_id: str, results: dict) -> str:
     variants = results.get("variants", {})
     cells = results.get("cells", [])
     total = len(cases) * len(variants) * _repeat(results)
-    cost = sum(float(cell.get("cost_usd") or 0.0) for cell in cells)
+    cost = sum(float(cell.get("cost_usd") or 0.0) for cell in cells if not cell.get("reused_from"))
     return (f"{run_id}  {run.get('started_at') or '-'}  {len(cases)} cases  {len(variants)} variants  "
             f"{len(cells)}/{total} cells  ${cost:.2f}")
 

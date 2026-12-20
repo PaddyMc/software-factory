@@ -1,9 +1,10 @@
 """Deterministic gates for a candidate commit. These — not an agent — decide pass/fail.
 
 Always: clean, diff, conflict_markers, plan_untouched, verification. A test commit adds
-acceptance_untouched. When the project configures them (`.factory/config.yaml`): session_log,
-e2e_written, unit_tests, e2e_tests. Order: clean, diff, conflict_markers, plan_untouched,
-acceptance_untouched, session_log, e2e_written, verification, unit_tests, e2e_tests.
+acceptance_untouched. When the project configures them (`.factory/config.yaml`): secrets,
+guarded_paths, session_log, e2e_written, unit_tests, e2e_tests. Order: clean, diff, conflict_markers,
+plan_untouched, acceptance_untouched, secrets, guarded_paths, session_log, e2e_written, verification,
+unit_tests, e2e_tests.
 """
 
 from __future__ import annotations
@@ -16,7 +17,9 @@ from pathlib import Path
 
 from .config import E2E, Config
 from .contracts import Task
-from .tools import DENIED_COMMANDS
+from .globs import matches_any
+from .security import guarded_globs, named_by_contract, secret_lines
+from .tools import denied_pattern
 from .verification import PASS, classify, tests_run
 
 CHEAP = ("clean", "diff", "conflict_markers", "plan_untouched", "acceptance_untouched", "session_log",
@@ -39,8 +42,7 @@ class Gate:
 def manual_reason(task: Task, cfg: Config) -> str:
     """Why the factory cannot run this task ("" if it can): a verification command it refuses
     (terraform apply, sudo, gh, the project's denied_commands …) can only be run by hand."""
-    denied = DENIED_COMMANDS + cfg.denied_commands
-    refused = [c for c in task.verification if any(re.search(p, c) for p in denied)]
+    refused = [c for c in task.verification if denied_pattern(c, cfg.denied_commands)]
     return f"verification runs {refused[0]!r}, which the factory refuses; run it by hand" if refused else ""
 
 
@@ -127,7 +129,8 @@ def run_gates(task: Task, worktree: Path, base: str, sha: str, sandbox, cfg: Con
     changed = f"{len(files)} files changed" + (f" (lockfile changes: {', '.join(lock)})" if lock else "")
     add(Gate("diff", bool(files), changed if files else "no changes"))
 
-    markers = conflict_markers(git(worktree, "diff", f"{base}..{sha}"))
+    patch = git(worktree, "diff", f"{base}..{sha}")
+    markers = conflict_markers(patch)
     add(Gate("conflict_markers", not markers, ("conflict markers left at " + ", ".join(markers[:20])) if markers
              else "no conflict markers"))
 
@@ -141,13 +144,46 @@ def run_gates(task: Task, worktree: Path, base: str, sha: str, sandbox, cfg: Con
             if path not in present:
                 removed.append(f"{path} deleted")
                 continue
-            patch = git(worktree, "diff", f"{test_commit}..{sha}", "--", path)
-            count = sum(line.startswith("-") and not line.startswith("---") for line in patch.splitlines())
+            test_patch = git(worktree, "diff", f"{test_commit}..{sha}", "--", path)
+            count = sum(line.startswith("-") and not line.startswith("---") for line in test_patch.splitlines())
             if count:
                 removed.append(f"{path}: {count} lines removed")
         detail = ("; ".join(removed) if removed else
                   f"locked: {', '.join(test_files)}; red: {', '.join(test_red)}")
         add(Gate("acceptance_untouched", not removed, detail))
+
+    if cfg.security:
+        matches = secret_lines(patch)
+        blocked = [m for m in matches if not matches_any(m[0], cfg.security.allow_secrets)]
+        allowed = len(matches) - len(blocked)
+        detail = [f"{path}:{line} {name}" for path, line, name in matches[:20]]
+        if len(matches) > 20:
+            detail.append(f"{len(matches) - 20} more matches not shown")
+        if allowed:
+            detail.append(f"{allowed} match{'es' if allowed != 1 else ''} in allow_secrets paths (not failed)")
+        if blocked:
+            detail.append("remove the credential and read it from the environment")
+        elif not matches:
+            detail.append("no credential-shaped strings in added lines")
+        add(Gate("secrets", not blocked, "\n".join(detail)))
+
+        paths = git(worktree, "diff", "--name-only", "--no-renames", f"{base}..{sha}").splitlines()
+        globs = guarded_globs(cfg)
+        guarded = []
+        for path in paths:
+            pattern = next((p for p in globs if matches_any(path, [p])), None)
+            if pattern is not None:
+                guarded.append((path, pattern))
+        unnamed = [(path, pattern) for path, pattern in guarded if not named_by_contract(task, path)]
+        named = [path for path, _ in guarded if named_by_contract(task, path)]
+        if unnamed:
+            detail = [f"{path} (matches {pattern}): not named by the contract." for path, pattern in unnamed]
+            detail.append("Leave it alone, or a human names it in the plan's contract.")
+        elif named:
+            detail = ["named by the contract: " + ", ".join(named)]
+        else:
+            detail = ["no guarded paths changed"]
+        add(Gate("guarded_paths", not unnamed, "\n".join(detail)))
 
     if cfg.session_log:
         today = today or dt.date.today().isoformat()

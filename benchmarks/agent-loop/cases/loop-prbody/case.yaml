@@ -1,0 +1,42 @@
+title: Keep pull request reports within GitHub body limits
+kind: bugfix
+requires:
+- python3
+config:
+  test_paths:
+  - tests/**
+  dependency_sources: []
+  sandbox:
+    ro_binds: []
+    rw_binds: []
+    hide: []
+    path: []
+    env: {}
+    cache_dirs: []
+  unit_tests:
+  - python3 -c "import sys,types,unittest;sys.modules['pytest']=types.SimpleNamespace(mark=types.SimpleNamespace(parametrize=lambda
+    *a,**k:lambda f:f));sys.path.insert(0,'tests');m=__import__('test_verification');s=unittest.TestSuite(unittest.FunctionTestCase(getattr(m,n),description=n)
+    for n in ('test_zero_filtered_test_is_not_pass', 'test_tests_that_ran_pass', 'test_non_test_command_passes_on_zero_exit',
+    'test_unittest_output_counts_tests'));r=unittest.TextTestRunner(verbosity=2).run(s);sys.exit(not r.wasSuccessful())"
+contract:
+  id: loop-prbody-t01
+  goal: Format verifier and newest reviewer drafts into a pull-request body within GitHub's limit, preserving
+    truncation details and a factory-show recovery pointer.
+  spec_refs:
+  - docs/plans/loop-prbody-t01.md
+  depends_on: []
+  non_goals:
+  - Changing gate outcomes
+  - Adding model calls or runtime dependencies
+  acceptance:
+  - Only verifier and the newest reviewer draft are top-level reports.
+  - Long reports remain within their limit and name the recorded factory-show pointer.
+  - Truncation closes open fences and preserves the marker and total length.
+  verification:
+  - python3 -c "import sys,types,unittest;sys.path.insert(0,'tests');m=__import__('test_prbody');s=unittest.TestSuite(unittest.FunctionTestCase(getattr(m,n),description=n)
+    for n in ('test_clean_report_drops_the_preamble', 'test_clean_report_keeps_the_last_draft',
+    'test_cap_cuts_at_a_line_closes_a_fence_and_points_to_the_rest', 'test_cap_never_exceeds_the_limit'));r=unittest.TextTestRunner(verbosity=2).run(s);sys.exit(not
+    r.wasSuccessful())"
+  risk: medium
+hidden:
+- python3 -m unittest -v bench_hidden.test_prbody

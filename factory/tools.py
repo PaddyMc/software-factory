@@ -7,6 +7,7 @@ Nobody gets commit, push, or database access.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -18,11 +19,174 @@ from langchain_core.tools import tool
 from . import globs
 
 DENIED_COMMANDS = (
-    r"\bgit\s+(push|commit|reset|checkout|switch|rebase|merge|tag|worktree|remote)\b",
+    r"\bgit\s+(push|commit|reset|checkout|switch|rebase|merge|tag|worktree|remote)(?![\w-])",
     r"\bsudo\b", r"\bterraform\b.*\b(apply|destroy)\b", r"\bgh\b", r"\bfactory\s+",
 )
 HIDDEN_DIRS = ("target", ".git", "node_modules", ".venv", "__pycache__")
 READ_CAP = 400
+RUN_HEAD = 50
+RUN_TAIL = 150
+RUN_CHARS = 20_000
+DIFF_CHARS = 60_000
+RUN_TIMEOUT_MAX = 1800
+
+# A line naming one of these runs text as shell commands: `bash <<EOF`, `cat x | sh`, `sh -c '…'`, `eval "…"`.
+_SCRIPT_READER = re.compile(r"(?:^|[\s/;&|(`])(?:(?:ba|da|k|z)?sh|eval|source)(?=[\s;&|)`]|$)")
+_SUBSTITUTION = re.compile(r"(?<!\\)(?:\$\(|`)")
+_HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([^\s;&|<>()'\"`]+))")
+
+
+def _line_at(command: str, i: int) -> str:
+    start = command.rfind("\n", 0, i) + 1
+    end = command.find("\n", i)
+    return command[start:] if end < 0 else command[start:end]
+
+
+def _in_arithmetic(command: str, i: int) -> bool:
+    """Whether `i` is inside `$(( … ))` on its line, where `<<` shifts bits rather than opening a heredoc."""
+    line = _line_at(command, i)[:i - command.rfind("\n", 0, i) - 1]
+    return line.count("((") > line.count("))")
+
+
+def _closing_quote(command: str, i: int) -> int:
+    """The index of the quote that closes the one at `i`, or -1. A double-quoted string runs past the
+    quotes inside its command substitutions: `"$(git log --format="%s")"`."""
+    if command[i] == "'":
+        return command.find("'", i + 1)
+    j = i + 1
+    while 0 <= j < len(command):
+        if command[j] == "\\":
+            j += 2
+        elif command.startswith("$(", j):
+            j = _closing_paren(command, j + 2)
+        elif command[j] == "`":
+            j = command.find("`", j + 1)
+            j = j + 1 if j > 0 else -1
+        elif command[j] == '"':
+            return j
+        else:
+            j += 1
+    return -1
+
+
+def _closing_paren(command: str, j: int) -> int:
+    """The index just past the `)` that closes a `$(` ending before `j`, or -1."""
+    depth = 1
+    while 0 <= j < len(command):
+        ch = command[j]
+        if ch == "\\":
+            j += 2
+        elif ch in "'\"":
+            end = _closing_quote(command, j)
+            j = end + 1 if end >= 0 else -1
+        elif ch == "(":
+            depth, j = depth + 1, j + 1
+        elif ch == ")":
+            depth, j = depth - 1, j + 1
+            if depth == 0:
+                return j
+        else:
+            j += 1
+    return -1
+
+
+def shell_text(command: str) -> str:
+    """`command` with its data blanked out, for finding the commands it runs. Quoted strings and heredoc
+    bodies are data, such as a test's source fed to `python3 - <<EOF` or a grep pattern, unless their line
+    runs a shell (`bash <<EOF`, `sh -c '…'`, `eval`, a pipe into `sh`) or a double-quoted string substitutes
+    a command (`"$(pwd)"`): then their commands go on lines of their own. An unclosed quote keeps the rest."""
+    out: list[str] = []
+    pending: list[tuple[str, bool, bool]] = []     # heredocs opened on this line: (word, <<-, keep the body)
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "\n":
+            out.append(ch)
+            i += 1
+            for word, tabs, keep in pending:       # each body runs to a line holding only its word
+                while i < n:
+                    end = command.find("\n", i)
+                    end = n if end < 0 else end
+                    line, i = command[i:end], end + 1
+                    if (line.lstrip("\t") if tabs else line) == word:
+                        break
+                    if keep:
+                        out.append(line + "\n")
+            pending = []
+        elif ch == "\\":
+            out.append(" " if command[i + 1:i + 2] == "\n" else command[i:i + 2])     # a continued line joins
+            i += 2
+        elif ch == "#" and (i == 0 or command[i - 1] in " \t\n;&|("):
+            end = command.find("\n", i)            # a comment: no quote in it opens a string
+            end = n if end < 0 else end
+            out.append(command[i:end])
+            i = end
+        elif ch in "'\"":
+            end = _closing_quote(command, i)
+            if end < 0:
+                out.append(command[i:])
+                break
+            body = command[i + 1:end]
+            runs = ch == '"' and _SUBSTITUTION.search(body)
+            # A string a shell reads as a script, or one that substitutes a command, holds commands:
+            # they go on their own lines. Any other string is data.
+            code = runs or _SCRIPT_READER.search(_line_at(command, i))
+            out.append(f"{ch}\n{shell_text(body)}\n{ch}" if code else ch * 2)
+            i = end + 1
+        elif (command.startswith("<<", i) and not command.startswith("<<<", i) and command[i - 1:i] != "<"
+              and not _in_arithmetic(command, i) and (m := _HEREDOC.match(command, i))):
+            word = next(g for g in m.group(2, 3, 4) if g is not None)
+            pending.append((word, m.group(1) == "-", bool(_SCRIPT_READER.search(_line_at(command, i)))))
+            out.append(m.group(0))
+            i = m.end()
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+_COMMAND_BREAK = re.compile(r"\|\||&&|\$\(|[;&|(){}`\n]")
+# What may come before the command word itself: variable assignments, keywords and commands that run another.
+_LEADING = re.compile(
+    r"(?:(?:\w+=(?:'[^']*'|\"[^\"]*\"|\S*)|then|do|else|elif|if|while|until|!|env|exec|command|builtin|nohup|nice"
+    r"|time|xargs|uvx|uv\s+run|timeout\s+\S+|\S*python[\d.]*\s+-m)(?:\s+-\S+)*\s+)*")
+
+
+def commands(command: str) -> list[str]:
+    """Each simple command the shell runs, from its command word on (`uv run factory top` → `factory top`)."""
+    words = []
+    for part in _COMMAND_BREAK.split(shell_text(command)):
+        part = part.strip()
+        part = part[_LEADING.match(part).end():]
+        words.append(re.sub(r"^\S*/(?=\S)", "", part))     # /usr/bin/gh → gh
+    return [w for w in words if w]
+
+
+def denied_pattern(command: str, extra: tuple[str, ...] = ()) -> str | None:
+    """The first pattern that refuses `command`, or None. A built-in pattern must match where a command starts
+    (`commands`), so a test's source, a grep pattern or a path that mentions `gh` or `factory` is no command.
+    A project's own `denied_commands` (`extra`) match anywhere in the command as written."""
+    words = commands(command)
+    return (next((p for p in DENIED_COMMANDS if any(re.match(p, w) for w in words)), None)
+            or next((p for p in extra if re.search(p, command)), None))
+
+
+def one_line_shell_problem(command: str) -> str:
+    """Why `command` is not one complete line of shell, as `bash -n` (which parses and runs nothing) finds it,
+    or "". A heredoc's body needs lines of its own, and a note after a command is a syntax error."""
+    if "\n" in command:
+        return "it spans several lines"
+    try:
+        r = subprocess.run(["bash", "--noprofile", "--norc", "-n", "-c", command], capture_output=True, text=True,
+                           timeout=10, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+    except subprocess.TimeoutExpired:
+        return "bash could not parse it"
+    if "here-document" in r.stderr:
+        return "a heredoc's body can't follow on the same line"
+    if r.returncode:
+        first = (r.stderr.strip().splitlines() or ["bash could not parse it"])[0]
+        return re.sub(r"^bash: (?:-c: )?line \d+: ", "", first)
+    return ""
 
 
 class PathGuard:
@@ -60,6 +224,54 @@ class PathGuard:
 class ToolLog:
     written: list[str] = field(default_factory=list)
     commands: list[tuple[str, int]] = field(default_factory=list)
+
+
+class OutputFiles:
+    """The numbered, complete outputs cut during one agent run. The directory opens on the first save."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.number = 0
+
+    def save(self, kind: str, output: str) -> Path:
+        self.number += 1
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / f"{kind}-{self.number:03d}.txt"
+        path.write_text(output)
+        return path
+
+
+def _output_files(outputs: Path | OutputFiles | None) -> OutputFiles | None:
+    if outputs is None or isinstance(outputs, OutputFiles):
+        return outputs
+    return OutputFiles(outputs)
+
+
+def _run_cut(output: str) -> tuple[str, str, int, int, int] | None:
+    """Head, tail, omitted lines, omitted characters and total lines, or None when output fits."""
+    lines = output.splitlines()
+    total = len(lines)
+    if total <= RUN_HEAD + RUN_TAIL and len(output) <= RUN_CHARS:
+        return None
+
+    quarter = RUN_CHARS // 4
+    if total <= RUN_HEAD + RUN_TAIL:
+        # All the lines fit, but their characters do not: cut the one output into disjoint ends.
+        whole = "\n".join(lines)
+        head, tail = whole[:quarter], whole[-(RUN_CHARS - quarter):]
+        omitted = whole[len(head):len(whole) - len(tail)]
+        omitted_lines = len(omitted.splitlines())
+    else:
+        head = "\n".join(lines[:RUN_HEAD])
+        tail = "\n".join(lines[-RUN_TAIL:])
+        omitted_lines = total - RUN_HEAD - RUN_TAIL
+        if len(head) + len(tail) > RUN_CHARS:
+            old_head, old_tail = head, tail
+            head, tail = head[:quarter], tail[-(RUN_CHARS - quarter):]
+            omitted_lines += len(old_head[len(head):].splitlines())
+            omitted_lines += len(old_tail[:len(old_tail) - len(tail)].splitlines())
+    omitted_chars = max(0, len(output) - len(head) - len(tail))
+    return head, tail, omitted_lines, omitted_chars, total
 
 
 def read_tools(root: Path, guard: PathGuard, cap: int | None = None) -> list:
@@ -104,13 +316,25 @@ def read_tools(root: Path, guard: PathGuard, cap: int | None = None) -> list:
     return [read_file, list_dir, grep]
 
 
-def diff_tool(root: Path, base_sha: str) -> list:
+def diff_tool(root: Path, base_sha: str, outputs: Path | OutputFiles | None = None) -> list:
+    files = _output_files(outputs)
+
     @tool
     def git_diff(path: str = "", stat: bool = False) -> str:
-        """The change under review: `git diff <base>..HEAD`, optionally limited to a path or as --stat."""
+        """The change under review: `git diff <base>..HEAD`, optionally limited to a path or as --stat.
+        Diffs over 60,000 characters keep their start and a marker; the full diff is saved when possible."""
         cmd = ["git", "diff", "--stat" if stat else "--patch", f"{base_sha}..HEAD"] + (["--", path] if path else [])
         out = subprocess.run(cmd, capture_output=True, text=True, cwd=root).stdout
-        return out[:60000] or "(no changes)"
+        if len(out) <= DIFF_CHARS:
+            return out or "(no changes)"
+
+        kept, left_out = out[:DIFF_CHARS], out[DIFF_CHARS:]
+        saved = files.save("diff", out) if files is not None else None
+        where = (f"Full diff: {saved}. grep it or read_file a range, or" if saved is not None
+                 else "The full diff was not kept;")
+        marker = (f"… {len(left_out):,} characters ({len(left_out.splitlines()):,} lines) left out. "
+                  f"{where} narrow the diff with path= or stat=True.")
+        return kept + "\n" + marker
 
     return [git_diff]
 
@@ -152,18 +376,33 @@ def write_tools(root: Path, guard: PathGuard, log: ToolLog, allowed: tuple[str, 
     return [write_file, edit_file]
 
 
-def run_tool(sandbox, log: ToolLog, extra_denied: tuple[str, ...] = ()) -> list:
-    denied = DENIED_COMMANDS + tuple(extra_denied)
+def run_tool(sandbox, log: ToolLog, extra_denied: tuple[str, ...] = (),
+             outputs: Path | OutputFiles | None = None) -> list:
+    extra_denied = tuple(extra_denied)
+    files = _output_files(outputs)
 
     @tool
     def run(command: str, timeout: int = 900) -> str:
         """Run a shell command in the sandboxed worktree (builds, tests…). No network, no secrets;
-        git commit/push and gh are refused (the factory commits for you). Returns exit code + last 200 lines."""
-        for pat in denied:
-            if re.search(pat, command):
-                return f"refused: command matches denied pattern {pat!r}"
-        r = sandbox.run(command, timeout=timeout)
+        git commit/push and gh are refused (the factory commits for you). Timeout defaults to 900s and is
+        clamped to 1800s. Output over 200 lines or 20,000 characters keeps its first 50 and last 150 lines
+        around a marker; the complete output is saved when the agent run has an output directory."""
+        pat = denied_pattern(command, extra_denied)
+        if pat is not None:
+            return f"refused: command matches denied pattern {pat!r}"
+        clamped = timeout > RUN_TIMEOUT_MAX
+        r = sandbox.run(command, timeout=min(timeout, RUN_TIMEOUT_MAX))
         log.commands.append((command, r.code))
-        return f"exit {r.code}\n" + "\n".join(r.output.splitlines()[-200:])
+        prefix = f"exit {r.code}\n" + ("timeout clamped to 1800s\n" if clamped else "")
+        cut = _run_cut(r.output)
+        if cut is None:
+            return prefix + "\n".join(r.output.splitlines())
+
+        head, tail, omitted_lines, omitted_chars, total = cut
+        saved = files.save("run", r.output) if files is not None else None
+        where = (f"Full output: {saved}. grep it or read_file a range." if saved is not None
+                 else "The full output was not kept.")
+        marker = (f"… {omitted_lines:,} of {total:,} lines ({omitted_chars:,} characters) left out. {where}")
+        return prefix + head + "\n" + marker + "\n" + tail
 
     return [run]
