@@ -6,6 +6,7 @@ import html
 import json
 import os
 import re
+import shlex
 import socket
 import socketserver
 import sqlite3
@@ -2912,3 +2913,283 @@ def test_the_board_shows_the_worker(home, repo):
     _, _, body = _get(app)
     assert not re.search(r'class="[^"]*\bworker\b[^"]*"', body)
     assert "worker: pid" not in body
+
+
+# ------------------------------------------- telling the running agent (steer-t04)
+
+
+def _say_form(body: str) -> str:
+    """The task page's say form, as a slice of the page."""
+    start = body.index('<form class="say"')
+    return body[start:body.index("</form>", start) + len("</form>")]
+
+
+def test_a_running_task_page_has_the_message_box_and_this_runs_messages(home, repo):
+    db = _board(home, [_contract("say-t01"), _contract("say-t02"), _contract("say-t03")])
+    app = App(home, repo)
+
+    # a running task: an active status with a live process, and a live build run
+    db.update("say-t01", status="building")
+    db.claim("say-t01", os.getpid())
+    # a message from an earlier claim cycle is not this run's: the claim moves on
+    db.update("say-t01", started_at="2026-01-01T09:00:00+00:00")
+    db.add_message("say-t01", "from the earlier claim")
+    db.claim("say-t01", os.getpid())
+    run = db.start_run("say-t01", "build", 1)
+    db.add_message("say-t01", "the report is due friday")
+    db.deliver_messages("say-t01", run, 9)
+    db.add_message("say-t01", "check the failing test first")
+    dropped = db.add_message("say-t01", "and answer the question")
+    db.conn.execute("UPDATE messages SET dropped_at='2026-01-01T10:07:00+00:00' WHERE id=?", (dropped,))
+    for text, when in (("the report is due friday", "2026-01-01T10:00:00+00:00"),
+                       ("check the failing test first", "2026-01-01T10:05:00+00:00"),
+                       ("and answer the question", "2026-01-01T10:07:00+00:00")):
+        db.conn.execute("UPDATE messages SET sent_at=? WHERE task_id='say-t01' AND text=?", (when, text))
+    db.conn.commit()
+
+    _, _, body = _get(app, "/tasks/say-t01")
+    panel = re.search(r'<section class="next-step" aria-labelledby="h-next">(.*?)</section>', body, re.S).group(1)
+    # the box and this run's message list sit inside the next-step panel, after the Stop button
+    stop = 'href="/confirm?action=stop&amp;target=say-t01"'
+    assert panel.index(stop) < panel.index('<form class="say"') < panel.index('<ol class="messages"')
+
+    form = _say_form(body)
+    assert 'action="/actions/say"' in form and 'method="post"' in form
+    assert f'<input type="hidden" name="token" value="{app.token}">' in form
+    assert '<input type="hidden" name="target" value="say-t01">' in form
+    assert '<input type="hidden" name="next" value="/tasks/say-t01">' in form
+    # the label names the role the transcript page uses for the live run
+    assert '<label for="say-say-t01">Tell the builder</label>' in form
+    textarea = re.search(r"<textarea\b[^>]*>", form).group(0)
+    assert 'id="say-say-t01"' in textarea and 'name="message"' in textarea
+    assert 'maxlength="4000"' in textarea and "required" in textarea
+    assert ">Send</button>" in form
+
+    # the list holds this run's messages, oldest first, each with its sent time, text and fate
+    start = body.index('<ol class="messages"')
+    messages = body[start:body.index("</ol>", start)]
+    assert messages.startswith('<ol class="messages"')
+    assert 'aria-label="Your messages to this run"' in messages
+    items = re.findall(r"<li>(.*?)</li>", messages, re.S)
+    assert len(items) == 3
+    first, second, third = items
+    assert re.search(r"<time[^>]*>10:00:00</time>", first)
+    assert '<span class="text">the report is due friday</span>' in first
+    assert re.search(r'<span class="fate[^"]*">build 1 got it before step 9</span>', first)
+    assert re.search(r"<time[^>]*>10:05:00</time>", second)
+    assert '<span class="text">check the failing test first</span>' in second
+    assert '<span class="fate is-waiting">waiting for the next model call</span>' in second
+    assert re.search(r"<time[^>]*>10:07:00</time>", third)
+    assert '<span class="text">and answer the question</span>' in third
+    assert re.search(r'<span class="fate[^"]*">not delivered: the run ended first</span>', third)
+    assert "from the earlier claim" not in body
+
+    # a newer live run decides the role word; with no live run the box is addressed to the agent
+    review = db.start_run("say-t01", "review", 2)
+    _, _, body = _get(app, "/tasks/say-t01")
+    assert '<label for="say-say-t01">Tell the reviewer</label>' in body
+    db.finish_run(review, "changes requested")
+    db.finish_run(run, "committed")
+    _, _, body = _get(app, "/tasks/say-t01")
+    assert '<label for="say-say-t01">Tell the agent</label>' in body
+
+    # every active status with a live process has the box; with no messages the list is left out
+    for state in ("planning", "building", "reviewing", "verifying"):
+        db.update("say-t03", status=state)
+        db.claim("say-t03", os.getpid())
+        _, _, body = _get(app, "/tasks/say-t03")
+        assert '<form class="say"' in body
+        assert '<label for="say-say-t03">Tell the agent</label>' in body
+        assert '<ol class="messages"' not in body
+
+    # a task that isn't running has neither the box nor the list, even with a message waiting
+    for state in ("queued", "failed", "merged", "abandoned"):
+        db.update("say-t03", status=state)
+        _, _, body = _get(app, "/tasks/say-t03")
+        assert '<form class="say"' not in body and '<ol class="messages"' not in body
+    db.update("say-t02", status="building")
+    db.claim("say-t02", _dead_pid())
+    db.add_message("say-t02", "are you still there?")
+    _, _, body = _get(app, "/tasks/say-t02")
+    assert '<form class="say"' not in body and '<ol class="messages"' not in body
+    assert "are you still there?" not in body
+    db.close()
+
+
+def test_the_message_box_runs_factory_say_as_a_job(home, repo):
+    db = _board(home, [_contract("send-t01")])
+    db.update("send-t01", status="building")
+    db.claim("send-t01", os.getpid())
+    db.close()
+    recording = Recording(exit_code=0, output="delivered before the next model call")
+    app = App(home, repo, launch=recording)
+
+    message = "don't panic:\nit's only a draft"
+    status, headers, _ = _post(app, "say", {"target": "send-t01", "message": message,
+                                            "next": "/tasks/send-t01"})
+    assert status == 303
+    assert headers["Location"] == "/tasks/send-t01?job=000001"
+    directory = home / "web" / "jobs" / "000001"
+    record = json.loads((directory / "job.json").read_text())
+    # factory say runs as a quick job, the message one argument, never through a shell
+    assert record["argv"] == [sys.executable, "-m", "factory.cli", "say", "send-t01", message]
+    assert record["kind"] == "quick" and record["target"] == "send-t01"
+    assert record["root"] == str(repo)
+    # the displayed command shell-quotes the message
+    assert record["command"] == f"factory say send-t01 {shlex.quote(message)}"
+    assert recording.calls == [([sys.executable, "-m", "factory.web.jobs", str(directory)], repo)]
+    # the redirect lands on the task page with the job's notice
+    _, _, task = _get(app, "/tasks/send-t01?job=000001")
+    assert '<div class="notice notice-ok" role="status">' in task
+    assert '<a href="/activity#job-000001">View job</a>' in task
+    assert html.escape(record["notice"] or f"Done: {record['command']}", quote=True) in task
+
+    # a long message is clipped to 80 characters in the displayed command only
+    long = "hold the release: " + "please " * 30
+    status, headers, _ = _post(app, "say", {"target": "send-t01", "message": long,
+                                            "next": "/tasks/send-t01"})
+    assert status == 303 and headers["Location"] == "/tasks/send-t01?job=000002"
+    record = json.loads((home / "web" / "jobs" / "000002" / "job.json").read_text())
+    assert record["argv"][-1] == long
+    assert record["command"] == f"factory say send-t01 {shlex.quote(long[:80])}"
+
+
+def test_say_is_refused_for_a_task_that_isnt_running_or_a_bad_message(home, repo):
+    db = _board(home, [_contract("ref-t01"), _contract("ref-t02"), _contract("ref-t03")])
+    db.update("ref-t01", status="building")
+    db.claim("ref-t01", os.getpid())            # running: the boundary case posts below
+    db.update("ref-t02", status="building")
+    db.claim("ref-t02", _dead_pid())            # an active status, but the process is gone
+    db.update("ref-t03", status="queued")
+    db.close()
+    recording = Recording()
+    app = App(home, repo, launch=recording)
+
+    # the say action sits behind the same checks as every other action
+    fields = {"target": "ref-t01", "message": "hi", "next": "/tasks/ref-t01"}
+    assert _post(app, "say", {**fields, "token": "wrong"})[0] == 403
+    assert _post(app, "say", fields, headers={"Origin": "http://evil.example"})[0] == 403
+    assert _post(app, "say", fields, headers={"Host": "evil.example:8765"})[0] == 403
+    assert _post(app, "say", fields, headers={"Content-Type": "text/plain"})[0] == 415
+    oversized = urlencode({**fields, "token": app.token, "padding": "x" * (17 * 1024)}).encode()
+    assert _post(app, "say", body=oversized)[0] == 413
+
+    # a task that isn't running is refused with the reason and a way back
+    for task_id in ("ref-t02", "ref-t03"):
+        status, _, body = _post(app, "say", {"target": task_id, "message": "a good message",
+                                             "next": f"/tasks/{task_id}"})
+        assert status == 409
+        assert "isn&#x27;t running" in body
+        assert f'href="/tasks/{task_id}"' in body and f"Back to {task_id}" in body
+
+    # an empty or oversized message is refused too, with the reason and a way back
+    for bad in ("", "   \n\t  "):
+        status, _, body = _post(app, "say", {"target": "ref-t01", "message": bad,
+                                             "next": "/tasks/ref-t01"})
+        assert status == 400
+        assert "the message is empty" in body
+        assert 'href="/tasks/ref-t01"' in body
+    status, _, body = _post(app, "say", {"target": "ref-t01", "message": "x" * 4001,
+                                         "next": "/tasks/ref-t01"})
+    assert status == 400
+    assert re.search(r"4,?001 characters", body) and "4,000" in body
+    assert 'href="/tasks/ref-t01"' in body
+
+    # the form needs both a target and a message
+    assert _post(app, "say", {"target": "ref-t01"})[0] == 400
+    assert _post(app, "say", {"message": "hi"})[0] == 400
+    assert recording.calls == []
+    assert not (home / "web" / "jobs").exists()
+
+    # 4,000 characters after stripping is the boundary that still sends
+    status, headers, _ = _post(app, "say", {"target": "ref-t01", "message": "y" * 4000,
+                                            "next": "/tasks/ref-t01"})
+    assert status == 303 and headers["Location"] == "/tasks/ref-t01?job=000001"
+    record = json.loads((home / "web" / "jobs" / "000001" / "job.json").read_text())
+    assert record["argv"][-1] == "y" * 4000 and len(record["argv"]) == 6
+
+
+def test_the_transcript_shows_what_you_said_where_it_arrived(home, repo):
+    db = _board(home, [_contract("said-t01")])
+    run = db.start_run("said-t01", "build", 1)
+    events = [
+        _system(0, "prompt"),
+        _human(0.5, "task"),
+        {"type": "said", "at": _at(20), "text": "focus on the failing test first",
+         "sent_at": "2026-01-01T04:05:06+00:00", "before_step": 1},
+        _ai(1, 21, "On it.", [("read_file", {"path": "factory/web/views.py"})]),
+        _tool(22, "read_file", "source"),
+        {"type": "said", "at": _at(30), "text": "don't ship it yet",
+         "sent_at": "2026-01-01T05:06:07+00:00", "before_step": 2},
+        _ai(2, 31, "Holding.", [("run", {"command": "uv run pytest -q"})]),
+        _tool(32, "run", "1 failed"),
+        _ai(3, 40, "Fixed."),
+    ]
+    _write_transcript(db, home, "said-t01", run, events)
+    db.finish_run(run, "committed")
+    db.close()
+
+    status, _, body = _get(App(home, repo), f"/tasks/said-t01/runs/{run}")
+    assert status == 200
+    # each said event is its own block, woven in before the step it arrived before
+    assert re.findall(r'<div class="step-n">(You said|Step \d+)</div>', body) == [
+        "You said", "Step 1", "You said", "Step 2", "Step 3"]
+
+    said_blocks = re.findall(r'<div class="step said">.*?(?=<div class="step")', body, re.S)
+    assert len(said_blocks) == 2
+    first, second = said_blocks
+    assert '<div class="step-n">You said</div>' in first
+    assert re.search(r'<div class="step-facts">before step 1<br><time[^>]*>00:00:20</time></div>', first)
+    assert '<p class="says">focus on the failing test first</p>' in first
+    assert '<p class="said-via">Sent at 04:05:06 with factory say said-t01.</p>' in first
+    assert re.search(r'<div class="step-facts">before step 2<br><time[^>]*>00:00:30</time></div>', second)
+    assert '<p class="says">don&#x27;t ship it yet</p>' in second
+    assert '<p class="said-via">Sent at 05:06:07 with factory say said-t01.</p>' in second
+
+
+def test_messages_are_escaped_on_every_page(home, repo):
+    payload = '<script>alert("pwned")</script> & <b>bold</b>'
+    db = _board(home, [_contract("esc-t01")])
+    db.update("esc-t01", status="building")
+    db.claim("esc-t01", os.getpid())
+    db.add_message("esc-t01", payload)
+    run = db.start_run("esc-t01", "build", 1)
+    events = [
+        _system(0, "prompt"),
+        _human(0.5, "task"),
+        {"type": "said", "at": _at(2), "text": payload,
+         "sent_at": "2026-01-01T00:01:02+00:00", "before_step": 1},
+        _ai(1, 3, "Done."),
+    ]
+    _write_transcript(db, home, "esc-t01", run, events)
+    db.finish_run(run, "committed")
+    db.close()
+    recording = Recording(exit_code=0, output="delivered")
+    app = App(home, repo, launch=recording)
+    escaped = html.escape(payload, quote=True)
+
+    # the task page shows the message as text
+    _, _, task = _get(app, "/tasks/esc-t01")
+    assert escaped in task
+    assert "<script>alert" not in task and "<b>bold</b>" not in task
+    # so does the transcript page
+    _, _, trace = _get(app, f"/tasks/esc-t01/runs/{run}")
+    assert escaped in trace
+    assert "<script>alert" not in trace and "<b>bold</b>" not in trace
+    # and the activity page shows the say job's command, which holds the message
+    status, _, _ = _post(app, "say", {"target": "esc-t01", "message": payload,
+                                      "next": "/tasks/esc-t01"})
+    assert status == 303
+    _, _, activity = _get(app, "/activity")
+    assert "&lt;script&gt;alert" in activity and "&lt;b&gt;bold" in activity
+    assert "<script>alert" not in activity and "<b>bold</b>" not in activity
+
+
+def test_app_js_keeps_each_textareas_text_across_a_refresh(home, repo):
+    """The task page refreshes every 2 seconds, replacing its nodes: a draft in the say box
+    survives that only when the refresh's snapshot records each textarea's text by its id and
+    its restore writes the drafts back, including once focus has left the box."""
+    _, _, js = _get(App(home, repo), "/static/app.js")
+    assert "textarea[id]" in js               # every id-bearing textarea is picked up
+    assert re.search(r"\.value\b", js)         # the draft's text is taken from the textarea
+    assert re.search(r"\.value\s*=", js)       # ... and written back into the new page's box

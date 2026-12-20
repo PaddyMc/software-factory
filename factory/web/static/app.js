@@ -120,12 +120,19 @@
       position: pre.scrollTop,
       following: pre.scrollHeight - pre.clientHeight - pre.scrollTop <= 2,
     }));
-    return {details, logs};
+    const drafts = new Map();
+    main.querySelectorAll("textarea[id]").forEach((textarea) => {
+      drafts.set(textarea.id, textarea.value);
+    });
+    return {details, logs, drafts};
   }
 
   function restore(state) {
     main.querySelectorAll("details[id]").forEach((detail) => {
       if (state.details.has(detail.id)) detail.open = state.details.get(detail.id);
+    });
+    main.querySelectorAll("textarea[id]").forEach((textarea) => {
+      if (state.drafts.has(textarea.id)) textarea.value = state.drafts.get(textarea.id);
     });
     [...main.querySelectorAll("pre[data-follow]")].forEach((pre, index) => {
       const old = state.logs[index];
