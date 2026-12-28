@@ -25,7 +25,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | The backlog moves only while someone is at the terminal. Done: [the worker](docs/architecture.md#the-worker) | — | — |
 | ✓ | The bench can't rank flows: every variant solves every shipped case, and comparisons have no error bars. Done: [evaluating flows](docs/architecture.md#evaluating-flows-factory-bench) and [the goal-loop protocol](docs/goal-loop.md) | — | — |
 | 20 | Follow a task’s agent thoughts across runs and retries in the terminal and web UI. [Thought timeline](docs/plans/thought-timeline.md) | small | 10, 12 (shipped) |
-| 21 | Nothing measures the factory against an outside benchmark, and the SWE-bench Verified target is retired. Planned: [external-evals](docs/plans/external-evals.md) | medium | 19 |
+| ✓ | 21. Nothing measures the factory against an outside benchmark. Done: [SWE-rebench runbook](docs/swe-rebench.md) prepares, runs, reports, exports and independently re-grades one month on the Docker sandbox | — | 19 |
 | 22 | Agents can't look anything up: no web search or page reading, no planner shell, installed Python packages unreadable. Planned: [web-tools](docs/plans/web-tools.md) | medium | 16, 19 |
 | ✓ | 23. [Land factory PRs on a dev branch](docs/architecture.md#landing-on-the-trunk). Done: `factory land` lands ready PRs while the trunk is green; a stack no longer waits for one merge and one refresh at a time, and a human merges the promotion PR into `main` | — | — |
 | ✓ | 24. Building a box for the worker is done: `factory deploy` provisions and bootstraps Hetzner. See [Deploying a devbox](docs/architecture.md#deploying-a-devbox) | — | — |
@@ -297,7 +297,7 @@ Today an operator opens a separate transcript for each agent run. The [thought t
 
 **Seen in.** [SWE-rebench](https://swe-rebench.com/) collects fresh Python tasks from GitHub every month, ships a prebuilt image per task, and scores models on each month's tasks, so the newest month postdates their training.
 
-**Plan.** [docs/plans/external-evals.md](docs/plans/external-evals.md) (planned 2026-11-22, reworked 2026-11-23 to one benchmark, tasks `external-evals-t01`…`t06`, after evals' code tasks). It supersedes the `experiment/swe-bench` plan:
+**Done.** The [SWE-rebench runbook](docs/swe-rebench.md) completes [docs/plans/external-evals.md](docs/plans/external-evals.md) (planned 2026-11-22, reworked 2026-11-23 to one benchmark, tasks `external-evals-t01`…`t06`, after evals' code tasks). It supersedes the `experiment/swe-bench` plan:
 - A Docker sandbox runs every agent command and gate in a case's own image, offline, as the host user, with the image's git history hidden.
 - `factory bench prepare --month` turns one whole month of SWE-rebench into bench cases, and drops any whose gold patch doesn't resolve in the factory's sandbox.
 - A verified cell is graded as SWE-bench grades it: every fail-to-pass and pass-to-pass test must pass. `report` gives resolved out of every task with an interval, and `export` writes SWE-bench predictions for an official re-grade.

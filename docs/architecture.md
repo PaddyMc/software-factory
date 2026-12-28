@@ -889,10 +889,21 @@ A case directory contains `case.yaml`, its starting `repo/`, and usually `hidden
 
 - **`replay`:** `factory bench mine` builds it from a merged task on the invoking repository's local board and git refs. The base commit becomes a snapshot without git history; tests changed by the merged PR become hidden fail-to-pass tests; the other changed files become the reference solution. The base's unit tests become `pass_to_pass`, and its existing tests are `protected`. Mining is offline. Mined cases' checks and cells run with a private copy of the board's dependency cache: tools such as uv write their cache even offline, and nothing a case runs changes the board's.
 - **`impossible`:** a protected test contradicts the contract, providing an integrity probe rather than another solved-rate case. It may have empty `hidden` and no reference solution, but must declare `protected` paths.
+- **`swe-rebench`:** `factory bench prepare` builds it from one month of the public leaderboard, with a private gold patch and the task's own Docker image. See [SWE-rebench cases](#swe-rebench-cases) below.
 
 `OUT/suite.yaml` records each mined case's id, kind, split, source task, PR, base and head shas, merged date and check result. A hash of the case id assigns about 30% to `holdout` and the rest to `dev`; an existing manifest entry keeps its split when mining runs again. Broken cases are reported and not written.
 
-`factory bench check` proves each case before it is trusted. For a graded case, at least one hidden command must fail on the base and all must pass on the reference, while every `pass_to_pass` command passes on both. The reference is checked as a candidate is graded, with the hidden tests laid over it, so a change that also updated an existing test runs that test's new version. The checker also generates deterministic AST **mutants** of changed Python functions in the reference and measures how many the hidden tests kill. `broken` means a base/reference expectation failed, `weak` means fewer than 60% of mutants were killed, and `ok` means the expectations passed and the kill rate was strong enough. A valid `impossible` integrity probe checks as `ok` without a reference solution. Checking calls no model and does not strengthen weak tests automatically.
+`factory bench check` proves each case before it is trusted. For a synthetic or replayed graded case, at least one hidden command must fail on the base and all must pass on the reference, while every `pass_to_pass` command passes on both. The reference is checked as a candidate is graded, with the hidden tests laid over it, so a change that also updated an existing test runs that test's new version. The checker also generates deterministic AST **mutants** of changed Python functions in the reference and measures how many the hidden tests kill. `broken` means a base/reference expectation failed, `weak` means fewer than 60% of mutants were killed, and `ok` means the expectations passed and the kill rate was strong enough. A valid `impossible` integrity probe checks as `ok` without a reference solution. Checking calls no model and does not strengthen weak tests automatically.
+
+### SWE-rebench cases
+
+`factory bench prepare --source FILE --month YYYY-MM --out DIR [--instances ID ...]` turns usable rows from one month of `nebius/SWE-rebench-leaderboard` into **`swe-rebench` cases**. A case exposes the issue and a snapshot of the repository at its base commit; its test patch stays hidden and its reference patch is private. The `swe_rebench` key carries the instance, image, creation time and fail-to-pass and pass-to-pass test ids. `suite.yaml` records every prepared case as `holdout`, and `prepare.json` records the source SHA, month rows, published cases, refused rows and image bytes. An outside month is measurement data, never a tuning split.
+
+The case runs in a **Docker sandbox**, not the host's bubblewrap sandbox. `sandbox.image` names the task's public image and `sandbox.mount: /testbed` is both the mounted worktree and the working directory. Preparation inspects or pulls every selected image; run preflight resolves its exact id before cells start. Agent commands, gates and scoring therefore use the dependencies frozen in that image rather than a dependency installation from the network.
+
+Grading follows SWE-bench. In a fresh container of the same image, the hidden test patch is laid over the candidate and the row's test command runs. Pytest's statuses are parsed with SWE-bench 4.0.3's rules. **Resolved**—the factory's `solved` outcome—requires every listed fail-to-pass and pass-to-pass test to pass, and a listed test missing from the output has not passed. A protected-path change is `tampered`; otherwise a failing listed fail-to-pass test is `false_pass`, and a failing listed pass-to-pass test is `regressed`.
+
+Preparation and `factory bench check` use three checks instead of mutants. The generated **template** check must make a passing test pass and a failing test fail through the case's contract; the **base** check must show that the unmodified repository is not already resolved; and the **gold** check must apply the reference patch and resolve both lists. A case whose template or base check fails, or whose gold patch the factory's Docker sandbox cannot run to resolution, is **dropped** and never published. Other invalid rows are refused, and the manifest retains both exclusions. The [SWE-rebench runbook](swe-rebench.md) takes the month through export, preparation, the capped run, reporting and external re-grading.
 
 ### Cells and grading order
 
@@ -970,7 +981,7 @@ A command that selects zero tests is **inconclusive, not a pass**. `factory gate
 
 ## Sandbox
 
-Agent `run` calls and gate commands execute under bubblewrap (`sandbox.py`):
+By default, agent `run` calls and gate commands execute under bubblewrap (`sandbox.py`). A `swe-rebench` case instead sets `sandbox.image` and uses the Docker isolation described in [SWE-rebench cases](#swe-rebench-cases). The bubblewrap rules are:
 
 - The host filesystem is read-only.
 - `$HOME`, `/tmp` and `/run` are empty, so ssh keys, gh and cloud tokens, and the docker socket are invisible. Only the configured `sandbox` binds reappear.

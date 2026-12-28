@@ -135,6 +135,20 @@ Read `comparisons[0].cases` for the shared-case count and `.per_case` for the ca
 
 Use `factory bench report RUN --cells --json` to read each failing cell's `failure`, `failed_gates`, `transcripts`, outcome and scope before proposing the next change. `factory bench ledger --json` (optionally `--fingerprint HASH`) is the experiment memory: every run, including interrupted ones, records its `--note`, suite/split, cases, fingerprints and statistics.
 
+For an outside measurement, follow the factory's `docs/swe-rebench.md` runbook on an x86_64 host with a running Docker daemon and enough disk for the month's images. Export one `nebius/SWE-rebench-leaderboard` month to JSONL, then prepare, run, report and export that same month:
+
+```bash
+factory bench prepare --source "$SOURCE" --month "$MONTH" --out "$CASES"
+# Read $CASES/prepare.json: cases, refused rows and image_bytes.
+factory bench run --cases "$CASES" --flow strict --repeat 1 --dry-run
+factory bench run --cases "$CASES" --flow strict --repeat 1 \
+  --max-cost 300 --note "SWE-rebench $MONTH"
+factory bench report RUN --cells
+factory bench export RUN --out predictions.jsonl --variant strict
+```
+
+Use the run id printed by the bench in place of `RUN`. A preparation exit code of 1 means the manifest contains refusals or dropped checks; investigate rather than discarding those month rows. Re-grade the predictions with the runbook's pinned process and record the external harness commit. Do not tune on the prepared holdout month.
+
 ## Diagnosing a failed task
 
 1. `factory show TASK`: read the `note` headline, for example `gave up after 3 builds: Reviewer requested changes`, `no progress (same failure twice)` or `error: …`.

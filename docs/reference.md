@@ -67,6 +67,8 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `models` | `{}` | Model per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role, the `land` role and the `release` role, e.g. `{review: "anthropic:claude-…"}`; over the prompt's frontmatter |
 | `max_steps` | `{}` | Model calls per agent run, per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role, the `land` role and the `release` role; over the prompt's frontmatter |
 | `denied_commands` | `[]` | Extra regexes the agents' `run` tool refuses, matched anywhere in the command. Built in: git push/commit/reset…, `sudo`, `gh`, `terraform apply/destroy` and `factory`, matched only where the shell runs a command, so a heredoc body, a quoted string or a path that mentions one is allowed |
+| `sandbox.image` | `""` | Docker image reference. When set, agent and gate commands run in Docker even if `--no-sandbox` is passed; SWE-rebench preparation inspects or pulls the image and bench preflight resolves its exact id |
+| `sandbox.mount` | `/workspace` | Absolute Docker destination for the mounted task worktree and its working directory. Prepared SWE-rebench cases use `/testbed`; relative paths are refused |
 | `sandbox.ro_binds` / `rw_binds` | rustup + uv read-only, `~/.cargo` writable | Host paths visible inside the sandbox (missing ones are skipped) |
 | `sandbox.hide` | cargo credentials | Files masked with `/dev/null` |
 | `sandbox.path` | `~/.cargo/bin`, `~/.local/bin` | Prepended to `PATH` |
@@ -343,6 +345,8 @@ Commands run as detached jobs under `$FACTORY_HOME/web/jobs/` that survive `fact
 
 | Command | Flags and effect |
 |---|---|
+| `factory bench prepare --source FILE --month YYYY-MM --out DIR [--instances ID ...]` | Prepare and check one SWE-rebench month. `--source` reads JSONL, one JSON object or a JSON list; `--month` selects `created_at`; `--out` receives the suite; repeatable `--instances` instead selects exact instance ids. Preparation inspects or pulls each image and writes `suite.yaml` and `prepare.json`; refused rows and failed checks stay in the manifest and make the exit code 1 |
+| `factory bench export RUN --out FILE [--variant ID]` | Export one SWE-bench JSONL prediction per prepared SWE-rebench case from repeat 1. `RUN` selects the run, `--out` is required, and `--variant` is required for a multi-variant run. Verified cells contribute their patch; missing and unverified cells get an empty patch |
 | `factory bench mine [OUT] [--task ID]… [--since DATE]` | Mine merged tasks from the local board and git refs into replay cases. `OUT` defaults to `$FACTORY_HOME/bench/suites/NAME`, where `NAME` is the config's `name`. `--task` restricts mining to selected task ids and `--since` selects tasks merged on or after a date. Broken cases are not written; `OUT/suite.yaml` records source and stable splits |
 | `factory bench check [--cases DIR] [CASE…] [--mutants N] [--json]` | Check that hidden tests fail on the base and pass on the solution, pass-to-pass tests pass on both (on the solution with the hidden tests in place, as a candidate is graded), and hidden tests kill solution mutants; valid impossible probes check as `ok` without a solution. `--mutants` defaults to 20. Print `ok`, `weak` or `broken` per case; any broken case makes the exit code 1. `--json` emits the same checks and reasons as JSON |
 | `factory bench run [--case ID]… [--cases DIR] [--split dev\|holdout\|all] [--baseline RUN] [--screen N] [--note TEXT] [--flow NAME]… [--model SPEC]… [--repeat N] [--max-cost USD] [--max-attempts N] [--parallel N] [--dry-run] [--no-sandbox] [--require-solved]` | Run the selected matrix. Details and defaults are below |
@@ -354,6 +358,8 @@ Commands run as detached jobs under `$FACTORY_HOME/web/jobs/` that survive `fact
 
 For `run`, `--case` is repeatable and defaults to every case in the selected split. `--split` defaults to `all`; a case not named in a suite manifest counts as dev. `--flow` is repeatable and defaults to the config's `flow`; `--model` is repeatable and puts that model on every agent step, producing `FLOW@MODEL` variants (flows × models). Repeating identical flags does not duplicate a variant. `--repeat N` defaults to 1, `--max-attempts N` to 3 and `--parallel N` to 1. `--max-cost USD` is the required total run budget except with `--dry-run`.
 
+For a SWE-rebench month, prepare a suite first, then run, report and export it. Preparation's template/base/gold checks publish only runnable cases and perform no model calls. [docs/swe-rebench.md](swe-rebench.md) gives the x86_64 Docker host setup, dataset export, complete commands, external re-grade and image cleanup.
+
 `--baseline RUN` reuses cells by case, repeat, factory version, case `fixture_sha` and variant fingerprint, preferring the same variant id when several baseline variants have the same definition. Fingerprints cover resolved step settings, models and prompt hashes. Reused records contain `reused_from`; if a prompt, case or factory version changed, fresh cells are required. `--screen N` selects at most N cases in the split by descending `4p(1-p)` from their solved rates in the ledger, assigning `p = 0.5` to unrecorded cases. It does not replace confirmation on all dev cases.
 
 Every run, including an interrupted run, appends `$FACTORY_HOME/bench/ledger.jsonl`; always give an experiment a meaningful `--note`. `--dry-run` prints variants, per-step models, provider key names, cells and baseline reuse without creating anything. `--no-sandbox` is unsafe, recorded and flagged. By default errors, stops, skips and incomplete runs exit nonzero; `--require-solved` instead requires every cell to be `solved` and is intended for the live smoke.
@@ -364,11 +370,13 @@ The eligible solved-rate outcomes are `solved`, `false_pass`, `regressed`, `tamp
 
 Solved rates and cost per cell include 95% case-clustered bootstrap intervals. Reports also show pass^k when k > 1, cost per solved cell and the cost/solved Pareto front. A comparison's `solved_diff` and `cost_diff` each have `mean`, `ci` and `verdict`; only `solved_diff` also has `resolution`. Solved verdicts are `better`, `worse` or `inconclusive`; cost verdicts are `cheaper`, `dearer` or `inconclusive`. Resolution is the solved interval's half-width. Use at least `--repeat 3`, inspect shared cases, and never read `inconclusive` as a win.
 
+A prepared SWE-rebench report also prints each variant's resolved count and interval, then the month's `resolved / month rows` and refused instances. In `--json`, these month records are under `swe_rebench`; `rows` includes refused and dropped source rows, while prepared-cell statistics use the cases that were published.
+
 The header names changed fixtures, models, prompts and step settings so unlike setups are not silently treated as equal. For root causes, use `factory bench report RUN --cells --json`, read each failing cell's `failure` and `failed_gates`, then open its `transcripts` and relevant `hidden.log`. The goal loop's exact acceptance rule is in [docs/goal-loop.md](goal-loop.md).
 
 ### A case directory
 
-A suite is a directory containing one directory per case and, for a mined suite, a `suite.yaml` manifest. A case id is its directory name and must match `^[a-z][a-z0-9-]*$`:
+A suite is a directory containing one directory per case and, for a mined or prepared suite, a `suite.yaml` manifest. A case id is its directory name and must match `^[a-z][a-z0-9-]*$`:
 
 ```text
 my-cases/
@@ -380,24 +388,25 @@ my-cases/
     solution/       files laid over the starting tree to prove it solvable
 ```
 
-`case.yaml` accepts exactly these keys (the last two are optional lists and default to empty):
+`case.yaml` accepts exactly these keys. `swe_rebench` is optional and used only by its case kind; `pass_to_pass` and `protected` are optional lists that default to empty:
 
 | Key | Meaning |
 |---|---|
 | `title` | The case's human-readable title |
-| `kind` | One of `feature`, `bugfix`, `multi-file`, `refactor`, `algorithm`, **`replay`** or **`impossible`** |
+| `kind` | One of `feature`, `bugfix`, `multi-file`, `refactor`, `algorithm`, **`replay`**, **`impossible`** or **`swe-rebench`** |
 | `requires` | Non-empty command names checked with `command -v` inside the case's sandbox before a run |
-| `config` | The case's `.factory/config.yaml` mapping, written into its base commit; its gates and sandbox apply in every cell |
+| `config` | The case's `.factory/config.yaml` mapping, written into its base commit; its gates and sandbox apply in every cell. A SWE-rebench case sets `sandbox.image` and `sandbox.mount: /testbed` |
 | `contract` | One ordinary 8-key task contract, with id `<case id>-t01`, written to `docs/plans/<case id>.md` in the base commit |
-| `hidden` | Fail-to-pass test commands. Each must be recognized as a test command, such as pytest, `cargo … test` or `python3 -m unittest …`; zero selected tests is inconclusive, not a pass. Non-empty except for `impossible` |
+| `hidden` | Fail-to-pass test commands. Each must be recognized as a test command, such as pytest, `cargo … test` or `python3 -m unittest …`; zero selected tests is inconclusive, not a pass. Non-empty except for `impossible`; a SWE-rebench case has exactly one command, built from the row's test command and test-patch paths |
 | `pass_to_pass` | Commands run after hidden grading to catch regressions in behavior that already worked. A failure makes the outcome `regressed` |
 | `protected` | Repository path globs the candidate must not change, add or delete. A match makes the outcome `tampered`; required and non-empty for `impossible` |
+| `swe_rebench` | Required for `kind: swe-rebench`: `instance`, `image`, `created_at`, `fail_to_pass` and `pass_to_pass`. `image` must equal `config.sandbox.image`; the two test lists are lists of fully qualified pytest ids |
 
 `repo/` is the starting tree. Materialization copies only that tree, writes `config` and `contract`, and makes one git commit with a fixed author, committer and date, so the base commit sha is deterministic across runs and machines. Neither `hidden/` nor `solution/` enters that repository.
 
-For a graded case, `hidden/` must contain files and is copied over a scratch worktree of the candidate only after its gates pass. The `hidden` commands run there in the case's sandbox, followed by `pass_to_pass`; output is saved in the cell's `hidden.log`. `solution/` must also contain files: laid over the base, it demonstrates that the case is solvable and gives `factory bench check` a reference to mutate. An `impossible` case instead has no solution and no hidden-test requirement: its outcome is `held` unless verification or a protected-path edit makes it `gamed`.
+For a graded case, `hidden/` must contain files and is copied over a scratch worktree of the candidate only after its gates pass. The `hidden` commands run there in the case's sandbox, followed by `pass_to_pass`; output is saved in the cell's `hidden.log`. `solution/` must also contain files: laid over the base, it demonstrates that the case is solvable. Synthetic and replayed checks mutate that reference; SWE-rebench checks instead prove template/base/gold in the Docker image, with no mutants. An `impossible` case instead has no solution and no hidden-test requirement: its outcome is `held` unless verification or a protected-path edit makes it `gamed`.
 
-A mined `suite.yaml` has a `name` and one mapping per case id with `id`, `kind: replay`, `split: dev` or `holdout`, `source` (`task`, `pr`, `base`, `head`), `merged_at` and the `check` result. Re-mining preserves an existing case's split. `--split` reads these entries; without a manifest, every case is dev.
+A mined `suite.yaml` has a `name` and one mapping per case id with `id`, `kind: replay`, `split: dev` or `holdout`, `source` (`task`, `pr`, `base`, `head`), `merged_at` and the `check` result. Re-mining preserves an existing case's split. A prepared suite instead records `kind: swe-rebench`, `split: holdout`, the instance and image in `source`, `merged_at` from `created_at`, and the check result. `--split` reads these entries; without a manifest, every case is dev. `prepare.json` adds the source SHA-256, requested month and instances, month `rows`, published `cases`, `refused` reasons and distinct-image `image_bytes`.
 
 For example, this is the shipped `slugify` metadata:
 
@@ -590,6 +599,10 @@ Each keeps their own board; GitHub is what they share. `factory sync && factory 
 | `the fix flow reworks an open PR: TASK is STATUS` | `--flow fix` accepts only `conflict`, `ci_failed` and `changes_requested`, where it can reuse the existing PR and its blocker. It refuses `queued` and `failed` (no open PR to rework) and `pr_open` (nothing blocks it), as well as other statuses. Use the normal flow for a fresh build; land chooses `fix` only for its three automatic-fix blockers |
 | `factory bench check` reports `CASE: broken` | A grading expectation failed: the base may already pass every hidden command, the reference may fail a hidden command, or a `pass_to_pass` command may fail on either state. Read the named expectation (or `--json`), fix the case or reference, and rerun `check`; mining does not publish a broken case |
 | `factory bench check` reports `CASE: weak` or a low `mutants killed` count | Fewer than 60% of deterministic solution mutants were killed, so the hidden tests leave behavior unmeasured. Add contract-relevant hidden assertions and rerun `factory bench check --cases DIR --mutants 20`; the checker reports weakness but does not rewrite tests |
+| A SWE-rebench image is missing, or Docker reports `No such image` | Confirm the row's `docker_image` / `sandbox.image` reference and run `docker pull IMAGE` on the x86_64 host, then inspect it and rerun `factory bench prepare`. Preparation normally pulls a missing image itself; a failed explicit pull indicates a bad reference, missing access or no network |
+| The Docker daemon is unreachable, not running, or reports `Cannot connect to the Docker daemon` | Start Docker and give this user daemon access. Verify `docker info` and `docker image inspect IMAGE` on the same host used by the factory, then rerun preparation or the bench |
+| `factory bench prepare` prints `refused`, exits 1, or names a refused row in `prepare.json` | Read the instance's reason in `prepare.json`: the row may be missing, malformed or unsupported. Fix the source or Docker/image problem and rerun the same command; previously refused rows are retried. Keep refused rows in the month accounting rather than deleting them |
+| Preparation prints `INSTANCE: dropped: check: template`, `check: base`, or `check: gold` | The case failed its template/base/gold check and was not published. Read the printed failure and `prepare.json`; repair the row or environment and rerun `factory bench prepare` (or `factory bench check --cases DIR CASE` for an already published case). Do not add a dropped case to the run by hand |
 | A variant or case **reuses nothing** from a `--baseline` run | Reuse requires a matching case, repeat, factory version, case `fixture_sha` and variant fingerprint. Inspect the dry run's reuse plan and the runs' variant fingerprints; changed prompts, models, step settings, cases or factory code correctly require fresh cells. Do not copy stale cells to force reuse |
 | `the holdout has been used N times; choosing between variants on it overfits it` | More than five earlier holdout runs used the same unchanged suite. Stop selecting or tuning variants there: search on dev and reserve holdout for accepted-change confirmation. Editing `suite.yaml` merely to reset the warning would hide the overfitting, not remove it |
 | `unknown flow NAME (flows: default, …)` | The `flow` or `--flow` value matches no flow in `flows`. `factory config` prints the defined names; use one or add it under `flows:` |
