@@ -103,6 +103,34 @@ def _refuse_test_step_without_paths(flow, cfg: C.Config) -> bool:
     return False
 
 
+def _refuse_missing_threat_model(root: Path, cfg: C.Config) -> bool:
+    path = cfg.security.threat_model if cfg.security else None
+    if path and not (root / path).is_file():
+        print(f"security.threat_model: {path} is not a file in the main checkout", file=sys.stderr)
+        return True
+    return False
+
+
+def _security_warnings(flow: F.Flow, cfg: C.Config, models: dict[str, str]) -> list[str]:
+    """Security setup mistakes that should be visible without stopping the run."""
+    security = [s for s in flow.steps if s.kind == "security"]
+    if not security:
+        return []
+    warnings = []
+    if cfg.security is None:
+        warnings.append(f"flow {flow.name} has a security step but security is not configured: "
+                        "the secrets and guarded_paths gates won't run")
+    builds = [s for s in flow.steps if s.kind == "build"]
+    for step in security:
+        for build in builds:
+            model = models.get(step.name)
+            if model is not None and model == models.get(build.name):
+                warnings.append(f"⚠ flow {flow.name}: the security step `{step.name}` and the build step "
+                                f"`{build.name}` both run on {model}; the security review shares the builder's blind spots")
+                break
+    return warnings
+
+
 def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
     """Every task of one plan: one PR each, dependents stacked on their dependencies' open PRs."""
     import os
@@ -125,6 +153,8 @@ def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
         print("contracts invalid:\n  " + "\n  ".join(errs), file=sys.stderr)
         return 1
     cfg = C.load(root)
+    if _refuse_missing_threat_model(root, cfg):
+        return 1
     name = contracts.plan_name(rel)
     try:
         flow = cfg.flow_for(name, a.flow)
@@ -167,6 +197,8 @@ def cmd_run_one(a) -> int:
     root = repo_root()
     home = factory_home()
     cfg = C.load(root)
+    if _refuse_missing_threat_model(root, cfg):
+        return 1
     task = contracts.find_task(root, a.task_id)
     try:
         flow = cfg.flow_for(contracts.plan_name(task.plan), a.flow)
@@ -185,6 +217,7 @@ def cmd_run_one(a) -> int:
         return 1
     models = flow_models(root, flow, cfg, a.model)
     warn = same_model_warning(flow, models)
+    warnings = ([warn] if warn else []) + _security_warnings(flow, cfg, models)
     missing = missing_keys(models, os.environ)
     if missing:
         print(f"set {', '.join(missing)} first (models: {', '.join(f'{r}={m}' for r, m in models.items())})",
@@ -334,9 +367,9 @@ def cmd_run_one(a) -> int:
                + f"; models {', '.join(f'{r}={m}' for r, m in models.items())}")
     if flow is F.FALLBACK:
         log("run", "no flows are configured; the fallback runs build, review and gates")
-    if warn:
-        log("run", warn)
-        print(warn, file=sys.stderr)
+    for warning in warnings:
+        log("run", warning)
+        print(warning, file=sys.stderr)
     print(f"log: {log.path}  (follow elsewhere: factory logs {task.id} -f)", flush=True)
     if claim:
         claims.ClaimHeartbeat(root, claim, log).start()
