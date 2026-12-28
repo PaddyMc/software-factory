@@ -8,6 +8,7 @@ import re
 import shutil
 import time
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 from .contracts import ContractError, plan_name, plan_order
@@ -250,14 +251,136 @@ def follow_all(home: Path, lines: int, follow: bool, poll: float = 0.5, stop=Non
         time.sleep(poll)
 
 
-def render_transcript(path: Path, full: bool = False, limit: int = 2000) -> str:
+@dataclass(frozen=True)
+class ThoughtEntry:
+    """The displayable fields of one saved AI reply, without prompts or tool payloads."""
+    reply: int
+    recorded_at: str
+    thought: str
+    thinking_tokens: int
+    tool_names: tuple[str, ...]
+    reply_excerpt: str
+
+
+@dataclass(frozen=True)
+class ThoughtRun:
+    """One task run's timeline entries, or its unavailable transcript."""
+    run_id: int
+    role: str
+    step: str
+    attempt: int
+    transcript: Path
+    entries: tuple[ThoughtEntry, ...] = ()
+    missing: bool = False
+
+
+def transcript_records(path: Path, *, active: bool = False, skip_invalid: bool = False) -> list[dict]:
+    """Read JSONL records, optionally leaving an active file's unterminated last line for its writer."""
+    lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+    records = []
+    for index, raw in enumerate(lines):
+        # A live writer may have flushed only part of its last JSON value. Even valid JSON is not
+        # committed to the timeline until its terminating newline arrives.
+        if active and index == len(lines) - 1:
+            continue
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except json.JSONDecodeError:
+            if skip_invalid:
+                continue
+            raise
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _thinking(event: dict):
+    """The saved thinking value from either the current usage shape or the documented nested shape."""
+    thinking = event.get("thinking")
+    usage = event.get("usage")
+    if thinking is None and isinstance(usage, dict):
+        thinking = usage.get("reasoning")
+        details = usage.get("output_token_details")
+        if thinking is None and isinstance(details, dict):
+            thinking = details.get("reasoning")
+    return thinking
+
+
+def _reply_excerpt(event: dict) -> str:
+    content = event.get("content")
+    if content is None:
+        content = event.get("text")
+    if content is None:
+        return ""
+    one_line = " ".join(str(content).split())
+    return one_line if len(one_line) <= 160 else one_line[:159] + "…"
+
+
+def _thought_entry(event: dict, ordinal: int) -> ThoughtEntry:
+    reply = event.get("step")
+    if isinstance(reply, bool) or not isinstance(reply, int) or reply < 0:
+        reply = ordinal
+    reasoning = event.get("reasoning")
+    thought = "" if reasoning is None else str(reasoning)
+    thinking = _thinking(event)
+    tokens = thinking if isinstance(thinking, int) and not isinstance(thinking, bool) and thinking > 0 else 0
+
+    calls = event.get("tool_calls")
+    tool_names = ()
+    if isinstance(calls, list):
+        tool_names = tuple(str(call["name"]) for call in calls if isinstance(call, dict) and call.get("name"))
+    return ThoughtEntry(reply=reply, recorded_at=str(event.get("at") or ""), thought=thought,
+                        thinking_tokens=tokens, tool_names=tool_names,
+                        reply_excerpt=_reply_excerpt(event))
+
+
+def thought_timeline(db: DB, task_id: str, *, role: str | None = None, step: str | None = None,
+                     attempt: int | None = None) -> list[ThoughtRun]:
+    """Read one task's saved thoughts in run and transcript order, scoped by the task's own run rows."""
+    groups = []
+    for run in sorted(db.runs(task_id), key=lambda row: row["id"]):
+        run_role = str(run["role"] or "")
+        run_step = str(run["step"] or run_role)  # runs recorded before step names use their role
+        if role is not None and run_role != role:
+            continue
+        if step is not None and run_step != step:
+            continue
+        if attempt is not None and run["attempt"] != attempt:
+            continue
+        if not run["transcript"]:
+            continue
+        path = Path(run["transcript"])
+        common = dict(run_id=run["id"], role=run_role, step=run_step, attempt=run["attempt"], transcript=path)
+        try:
+            records = transcript_records(path, active=run["outcome"] is None, skip_invalid=True)
+        except OSError:
+            groups.append(ThoughtRun(**common, missing=True))
+            continue
+        entries = []
+        turn = 0
+        for event in records:
+            if event.get("type") != "ai":
+                continue
+            turn += 1
+            entry = _thought_entry(event, turn)
+            # Before thoughts were recorded, AI replies have neither text nor a positive token count.
+            if not entry.thought.strip() and entry.thinking_tokens == 0:
+                continue
+            entries.append(entry)
+        if entries:
+            groups.append(ThoughtRun(**common, entries=tuple(entries)))
+    return groups
+
+
+def render_transcript(path: Path, full: bool = False, limit: int = 2000, *, active: bool = False) -> str:
     def cut(text: str) -> str:
         text = str(text)
         return text if full or len(text) <= limit else text[:limit] + f"\n… ({len(text) - limit} more chars; --full)"
 
     out = []
-    for raw in path.read_text().splitlines():
-        e = json.loads(raw)
+    for e in transcript_records(path, active=active, skip_invalid=True):
         t, at = e.get("type"), e.get("at", "")[11:19]
         if t == "system":
             out.append(f"{at} [system] model={e.get('model')} max_steps={e.get('max_steps')}"

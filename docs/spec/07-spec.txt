@@ -37,7 +37,8 @@ underlying behavior is specified.
 | `factory web` | Serve the local board and run forms, quick actions, transcripts, logs and background-job activity. | Section 7 |
 | `factory logs [TASK]` | Print or follow one task log; `--all` merges all task logs with task prefixes. | `08-spec.txt`, logs |
 | `factory trace TASK` | Render per-model-call timing, context, token, cache, reasoning, cost and tool summaries for the latest or every matching agent run. | `08-spec.txt`, traces |
-| `factory transcript TASK` | Render messages, model-provided reasoning, answers, tool calls and results for the latest or every matching agent run. | `08-spec.txt`, transcripts |
+| `factory thoughts TASK` | Read one task's saved thoughts in run and transcript order, with intersecting role, flow-step and attempt filters and an exact-run transcript hint for each displayed run. | `docs/plans/thought-timeline.md#reading-the-timeline`; `factory/observe.py:thought_timeline` |
+| `factory transcript TASK` | Render messages, model-provided reasoning, answers, tool calls and results for the latest or every matching agent run, or for an exact task-scoped `--run-id`. | `08-spec.txt`, transcripts |
 | `factory show TASK` | Print task metadata and run history, outcomes, reports, model/prompt metadata and token/cost measurements. | `08-spec.txt`, task/run records |
 | `factory stats` | Aggregate task outcomes, attempts, costs, gate failures, reworks, merges and per-step measurements over the selected runs. | `08-spec.txt`, statistics |
 | `factory gates TASK` | Run deterministic gates against the selected ref and base without invoking agents. | `05-spec.txt`, gates; `06-spec.txt`, rework |
