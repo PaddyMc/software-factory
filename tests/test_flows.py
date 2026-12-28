@@ -150,6 +150,76 @@ def test_the_template_flows_parse_when_uncommented():
     assert cfg.flows["strict"] == WRITTEN_STRICT
 
 
+def _offered_flow(text, name):
+    """The steps of one flow the template offers commented under `flows:`, in flow order — the list
+    a project copies into its own `flows:`. Spelled out as entries or inline, with `#` lines or
+    blank lines between the entries, and the template's prose comments ignored."""
+    steps, inside = [], False
+    for line in text.splitlines():
+        m = re.match(r"^\s*#\s?(.*)$", line)                 # the template offers its flows commented
+        body = (m.group(1) if m else "").strip()
+        if re.match(rf"{re.escape(name)}:", body):           # the entry, maybe with its steps inline
+            inside = True
+            steps += re.findall(r"[a-z][a-z0-9-]*", body[len(name) + 1:].split("#")[0])
+        elif not inside or not body:
+            continue                                          # before the entry, or a `#` line inside it
+        elif body.startswith("-"):
+            steps.append(body[1:].strip())
+        else:
+            break                                             # the entry is over
+    return steps
+
+
+def test_the_template_offers_the_secure_flow(repo, monkeypatch, capsys):
+    """The template offers a `secure` flow to copy into `flows:` — its `gates-first` flow with a
+    security step: plan, build, gates, review, security, verify. Copied into a config's `flows:` it
+    parses to those six steps, each named after its kind and taking its model and step limit from its
+    kind; `flow: secure` and `factory run --flow secure` select it, and `factory config` prints it.
+    Nothing is built in: no flow named secure exists unless a config defines one — not for a config
+    without one, and not in this repository's own config."""
+    text = TEMPLATE.read_text()
+    assert all(line.lstrip().startswith("#") for line in text.splitlines() if "secure" in line), \
+        "the template offers `secure` commented, to copy into a config's `flows:`"
+    steps = _offered_flow(text, "secure")
+    assert steps == ["plan", "build", "gates", "review", "security", "verify"], \
+        "the template's `secure` flow: plan, build, gates, review, a security step and verify"
+
+    # Copied into a config's `flows:` it parses to those six steps, each named after its kind and
+    # taking its model and step limit from it.
+    cfg = C.parse({"flow": "secure", "flows": {"secure": steps}})
+    secure = cfg.flows["secure"]
+    assert [s.kind for s in secure.steps] == steps
+    assert [s.name for s in secure.steps] == [s.kind for s in secure.steps]
+    assert all(s.model is None and s.max_steps is None for s in secure.steps), \
+        "each step takes its model and step limit from its kind, not from the flow"
+    cfg = C.parse({"flow": "secure", "flows": {"secure": steps},
+                   "models": {"security": "openrouter:z-ai/glm-5.3"}, "max_steps": {"security": 45}})
+    step = next(s for s in cfg.flows["secure"].steps if s.kind == "security")
+    assert agents.step_model(REPO, step, cfg) == "openrouter:z-ai/glm-5.3"
+    assert agents.step_limit(step, cfg, {}) == 45
+
+    # `flow: secure` selects it, and so does the `--flow secure` override of any other `flow:`.
+    cfg = C.parse({"flow": "secure", "flows": {"secure": steps}})
+    secure = cfg.flows["secure"]
+    assert cfg.flow == "secure"
+    assert cfg.flow_for("demo") is secure and cfg.flow_for("demo", "secure") is secure
+
+    # No flow named secure exists unless a config defines one.
+    assert "secure" not in C.parse({}).flows and not hasattr(F, "SECURE")
+    assert "secure" not in C.parse(yaml.safe_load((REPO / ".factory/config.yaml").read_text())).flows
+    with pytest.raises(C.ConfigError, match="unknown flow secure"):
+        C.parse({"flow": "watched", "flows": {"watched": ["build", "review"]}}).flow_for("demo", "secure")
+
+    # `factory config` prints the flow the config selects.
+    (repo / ".factory/config.yaml").write_text(
+        "flow: secure\nsecurity: {}\nflows:\n  secure:\n" +
+        "".join(f"    - {s}\n" for s in steps))
+    monkeypatch.chdir(repo)
+    assert main(["config"]) == 0
+    out = capsys.readouterr().out
+    assert "flow: secure" in out and "secure:" in out and "kind: security" in out
+
+
 def test_a_flow_is_a_list_of_steps_with_kinds_models_and_step_limits():
     cfg = C.parse({"flow": "careful", "flows": {"careful": [
         "plan", "build",
