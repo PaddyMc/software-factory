@@ -9,7 +9,9 @@ hidden pytest command whose `-rA` summary the parser grades."""
 import copy
 import hashlib
 import json
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -25,12 +27,13 @@ from conftest import git
 from factory import agents, config as C, sandbox as S
 from factory.bench import cases
 import factory.bench.run as bench_run
-from factory.bench import swe_rebench
+from factory.bench import stats, swe_rebench
 from factory.cli import main
 from factory.db import open_db
 from fake_docker import IMAGE_PATH
 from fake_model import ScriptedModel, call
-from test_bench import BENCH_CASES, _args, _scripted, bench_repo, bench_run_dir, load_results
+from test_bench import (BENCH_CASES, _args, _cell, _scripted, _steps, _write_run,
+                        bench_repo, bench_run_dir, load_results)
 
 # The hand-written case: a swe-rebench instance whose repository breaks calc.add, whose hidden
 # tests cover it (one xfail, which SWE-bench counts as passed), and whose pass-to-pass test
@@ -1262,3 +1265,602 @@ def test_prepare_retries_rows_refused_by_a_transient_image_failure(
     assert main(_prepare(source, out)) == 0
     assert len(attempts) == 2
     assert (out / _case_id(row["instance_id"]) / "case.yaml").is_file()
+
+
+# external-evals-t04: `factory bench report` gives a run's SWE-rebench resolved rate over
+# every task it ran, as the leaderboard counts it: for each variant with swe-rebench cells it
+# prints `swe-rebench resolved k/n (P%) [LO–HI]` — k is the variant's solved cells and n is
+# every swe-rebench cell of the variant, so failed, false_pass, regressed, tampered, stopped,
+# error and skipped cells count as unresolved — with the interval of evals' case-clustered
+# bootstrap (stats.SEED, stats.BOOTSTRAP) taken over every cell, the variant's false passes,
+# regressions, and its cost and minutes per task. When the run's cases directory holds a
+# prepare.json, the report also prints the month, the rows in the month, the instances prepare
+# refused or dropped counted by reason, and k over the rows in the month, and `--json` carries
+# the same under a `swe_rebench` key. `factory bench export RUN --out FILE [--variant ID]`
+# writes one JSONL line per swe-rebench case of the run — instance_id, model_name_or_path as
+# `factory-` + the variant id, and model_patch as the first repeat's patch.diff or the empty
+# string when that cell did not end verified — and refuses a run with no swe-rebench cells,
+# and a run of more than one variant without --variant, with the reason.
+#
+# The runs of the report and export tests are hand-written results.json fixtures in the shape
+# t02 pins (test_bench._write_run), which today's report already reads; the month test
+# prepares and runs a real month — the run whose report the task is about.
+
+
+def _swe_case(instance):
+    """A results.json case record of a swe-rebench case, as a run records it: the kind, the
+    instance and the image id the report and the export read."""
+    return {"kind": "swe-rebench", "base": None, "fixture_sha": "f" * 64,
+            "instance": instance, "image_id": "0" * 12}
+
+
+def _swe_cell(variant, case, *, outcome, repeat=1, cost=0.24, seconds=72.0, directory=None):
+    """A results.json cell record of a swe-rebench case, in the directory a run gives a cell
+    that ended verified and holds a patch.diff."""
+    cell = _cell(variant, case, outcome=outcome, repeat=repeat, cost=cost,
+                 seconds=seconds, directory=directory)
+    cell["swe_rebench"] = {"fail_to_pass": len(FAIL_TO_PASS), "pass_to_pass": len(PASS_TO_PASS)}
+    return cell
+
+
+# The strict variant's fourteen swe-rebench cells below: five solved, two false passes, two
+# regressions, then one tampered, one failed, one stopped, one errored and one skipped cell —
+# every outcome a swe-rebench cell can end in.
+EVERY_OUTCOME = ("solved", "solved", "solved", "solved", "solved",
+                 "false_pass", "false_pass", "regressed", "regressed",
+                 "tampered", "failed", "stopped", "error", "skipped")
+
+
+def _every_outcome_run(home, run_id="20261201-120000"):
+    """A bench run over fourteen swe-rebench cases and one feature case, two variants: the
+    strict variant's swe-rebench cells cover every outcome, and the lean variant solves one
+    swe-rebench task, skips the other thirteen and solves the feature case. Every cell costs
+    $0.24 and takes 1.2 minutes, so any per-task mean comes to the same figure. Returns (the
+    run directory, {variant: its swe-rebench cells, in case order})."""
+    instances = [f"demo__calc-{number:02d}" for number in range(1, len(EVERY_OUTCOME) + 1)]
+    swe = sorted(f"rebench-c{number:02d}" for number in range(1, len(EVERY_OUTCOME) + 1))
+    cases = {case: _swe_case(instance) for case, instance in zip(swe, instances)}
+    cases["adder"] = {"kind": "feature", "fixture_sha": "e" * 64}
+    strict = [_swe_cell("strict", case, outcome=outcome)
+              for case, outcome in zip(swe, EVERY_OUTCOME)]
+    lean = ([_swe_cell("lean", swe[0], outcome="solved")]
+            + [_swe_cell("lean", case, outcome="skipped") for case in swe[1:]])
+    cells = strict + [_cell("strict", "adder")] + lean + [_cell("lean", "adder")]
+    run_dir = _write_run(home, run_id, cases, {"strict": _steps(), "lean": _steps()}, cells)
+    return run_dir, {"strict": strict, "lean": lean}
+
+
+def _degenerate_run(home, run_id="20261201-130000"):
+    """A bench run of one variant over two swe-rebench cases, one solved and one skipped:
+    the resolved rate is 1/2 however the cells are pooled, and a case-clustered bootstrap
+    that counts every cell must span the whole [0–100] — a drawn case can come out either —
+    where one that counts only eligible cells would print [100–100]."""
+    cases = {"rebench-one": _swe_case("demo__one-1"), "rebench-two": _swe_case("demo__two-2")}
+    cells = [_swe_cell("solo", "rebench-one", outcome="solved"),
+             _swe_cell("solo", "rebench-two", outcome="skipped", cost=0.0, seconds=0.0)]
+    return _write_run(home, run_id, cases, {"solo": _steps()}, cells)
+
+
+def _percentile(values, share):
+    """The share-quantile of `values`, as the bootstrap's interval takes it."""
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * share
+    lower, upper = math.floor(position), math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    between = position - lower
+    return ordered[lower] * (1 - between) + ordered[upper] * between
+
+
+def _resolved_interval(cells):
+    """The 95% interval of the resolved rate: evals' case-clustered bootstrap —
+    stats.BOOTSTRAP resamples from stats.SEED, each case drawn whole, then its cells within
+    it — with every cell counted, so a case whose cells never ended solved is drawn at zero.
+    Returns (low, high) as shares of the cells."""
+    grouped = {}
+    for cell in cells:
+        grouped.setdefault(cell["case"], []).append(cell)
+    clusters = [grouped[case] for case in sorted(grouped)]
+    rng = random.Random(stats.SEED)
+    samples = []
+    for _ in range(stats.BOOTSTRAP if clusters else 0):
+        shares = []
+        for _ in clusters:
+            drawn = clusters[rng.randrange(len(clusters))]
+            picks = [drawn[rng.randrange(len(drawn))] for _ in drawn]
+            shares.append(sum(cell["outcome"] == "solved" for cell in picks) / len(picks))
+        samples.append(sum(shares) / len(shares))
+    return _percentile(samples, 0.025), _percentile(samples, 0.975)
+
+
+def _interval_text(bounds):
+    """The interval as the report prints a share's bounds: whole percents, en-dashed."""
+    low, high = bounds
+    return f"[{100 * low:.0f}–{100 * high:.0f}]"
+
+
+def _swe_lines(out):
+    """The report's swe-rebench resolved lines, in print order."""
+    return [line for line in out.splitlines()
+            if "swe-rebench" in line and "resolved" in line]
+
+
+def _block(out, resolved_line):
+    """One variant's swe-rebench section: its resolved line through the next variant's (or
+    three further lines — the block of resolved, month and false passes the plan sketches)."""
+    lines = out.splitlines()
+    start = lines.index(resolved_line)
+    end = next((number for number, line in enumerate(lines) if number > start
+                and "swe-rebench" in line and "resolved" in line), None)
+    return lines[start:end if end is not None else start + 4]
+
+
+def _labelled(text, label, count):
+    """The report counts `count` instances for `label`: the two sit side by side, whatever
+    the order, the form the label takes and how long a reason runs between them."""
+    words = r"[ _-]?".join(re.escape(word) for word in label.split())
+    number = re.escape(str(count))
+    return bool(re.search(rf"{words}[a-z]{{0,4}}[^\d\n]{{0,60}}{number}\b", text)
+                or re.search(rf"\b{number}[^\d\n]{{0,60}}{words}[a-z]{{0,4}}", text))
+
+
+def _numbers(node):
+    """Every number in a JSON value, wherever it sits."""
+    if isinstance(node, bool):
+        return
+    if isinstance(node, (int, float)):
+        yield float(node)
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _numbers(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _numbers(item)
+
+
+def _numbered_keys(node):
+    """(key, number) for every number in a JSON value, with the key it sits under."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                yield str(key), float(value)
+            else:
+                yield from _numbered_keys(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _numbered_keys(item)
+
+
+def _near(number, value):
+    """A number equals `value`, or its percentage however rounded to whole points."""
+    return (math.isclose(number, value, rel_tol=1e-6, abs_tol=1e-9)
+            or abs(number - 100 * value) <= 0.51)
+
+
+def _carries(node, value, *, percents=True):
+    """A JSON value carries `value` — or its percentage — as one of its numbers."""
+    return any(math.isclose(number, value, rel_tol=1e-6, abs_tol=1e-9)
+               or percents and _near(number, value) for number in _numbers(node))
+
+
+def _carries_bounds(node, low, high):
+    """A JSON value carries an interval's two bounds — as numbers, fractions or percentages
+    however rounded, or inside one string."""
+    if any(isinstance(value, str) and f"{100 * low:.0f}" in value
+           and f"{100 * high:.0f}" in value for value in _scalars(node)):
+        return True
+    numbers = list(_numbers(node))
+    return (any(_near(number, low) for number in numbers)
+            and any(_near(number, high) for number in numbers))
+
+
+def _carries_under(node, word, value):
+    """A JSON value carries a number ≈ `value` under a key naming `word`."""
+    return any(word in key.lower() and math.isclose(number, value, rel_tol=1e-6, abs_tol=1e-9)
+               for key, number in _numbered_keys(node))
+
+
+def _swe_variants(swe):
+    """{variant id: its record} from the swe_rebench key of report --json: keyed by variant
+    id, nested under `variants`, or a list of records naming their variant."""
+    node = swe
+    if isinstance(node, dict) and isinstance(node.get("variants"), (dict, list)):
+        node = node["variants"]
+    if isinstance(node, list):
+        return {entry["variant"]: entry for entry in node
+                if isinstance(entry, dict) and isinstance(entry.get("variant"), str)
+                and "case" not in entry}
+    if isinstance(node, dict):
+        return {key: value for key, value in node.items() if isinstance(value, dict)}
+    return {}
+
+
+def _prepared_plays(calc=GOOD_CALC, issue=ISSUE_OK):
+    """Scripts for one full default-flow cell of a prepared swe-rebench task: the builder
+    replaces the repo's placeholder test_factory_issue.py with the issue's test, fixes
+    calc.add, runs the prepared contract's verification and reports DONE; the planner
+    plans, the reviewer approves and the verifier summarises."""
+    plays = {
+        "BUILDER": [call("write_file", path="calc/__init__.py", content=calc),
+                    call("write_file", path="test_factory_issue.py", content=issue),
+                    call("run", command=TEST_CMD + " test_factory_issue.py"),
+                    AIMessage("Fixed calc.add and added test_factory_issue.py.\nRESULT: DONE")],
+        "PLANNER": [call("list_dir", path="."),
+                    AIMessage("**Files**: calc/__init__.py, tests/test_calc.py, "
+                              "test_factory_issue.py\n**Steps**: fix calc.add")],
+        "REVIEWER": [call("git_diff", stat=True), "VERDICT"],
+        "VERIFIER": [call("read_file", path="calc/__init__.py"),
+                     AIMessage("TITLE: calc.add sums its arguments\n\n"
+                               "## What changed\n- calc.add returns a + b\n")],
+        "_verdicts": [], "_calls": [],
+    }
+    return plays
+
+
+def _prepared_month_run(bench_repo, home, tmp_path, monkeypatch, fake_docker, capsys):
+    """Prepare a month of the leaderboard and run a good and a bad scripted model over the
+    tasks it writes: the run whose report t04 is about. The month (MONTH, 2026-03) holds
+    seven rows — two sound ones prepare writes as cases, two it refuses for the same
+    log_parser reason, two it refuses for having no docker image, and one the gold check
+    drops — beside a row of another month that never counts. Returns the month's facts:
+    the prepared suite, prepare.json, the run's id, and {variant: each written task's
+    outcome}."""
+    rows = []
+    for instance, kwargs in (("demo__calc-64", {}),
+                             ("demo.Mars_Rover/128", {}),
+                             ("demo__parser-7", {"log_parser": "parse_log_go"}),
+                             ("demo__parser-18", {"log_parser": "parse_log_go"}),
+                             ("demo__noimage-8", {}),
+                             ("demo__noimage-18", {}),
+                             ("demo__gold-19", {"calc": BAD_CALC})):
+        row, img = _good_row(fake_docker, instance, **kwargs)
+        if instance.startswith("demo__noimage"):
+            row["docker_image"] = ""                       # no docker_image to inspect
+        # Like every real image, this one has a /tmp of its own, so the suite's hidden and
+        # solution files (under the host's tmp) stay unreadable inside the container.
+        (img / "tmp").mkdir(exist_ok=True)
+        (img / "tmp" / "keep").write_text("", encoding="utf-8")
+        rows.append(row)
+    row, img = _good_row(fake_docker, "demo__calc-february", created_at=OTHER_MONTH_AT)
+    (img / "tmp").mkdir(exist_ok=True)
+    (img / "tmp" / "keep").write_text("", encoding="utf-8")
+    rows.append(row)
+    source = _source(tmp_path / "month.jsonl", rows)
+    suite = tmp_path / "suite"
+    capsys.readouterr()
+    assert main(_prepare(source, suite)) in (0, 1)         # refusals are not failures
+    capsys.readouterr()
+    prepare = json.loads((suite / "prepare.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr(S, "available", lambda: False)     # bwrap is not required here
+    _scripted(monkeypatch, {"scripted:good": _prepared_plays(),
+                            "scripted:bad": _prepared_plays(calc=BAD_CALC, issue=ISSUE_42)})
+    monkeypatch.chdir(bench_repo)
+    args = [argument for argument in _args("--model", "scripted:good",
+                                           "--model", "scripted:bad", cases=suite)
+            if argument != "--no-sandbox"]
+    assert main(args) == 0
+    capsys.readouterr()
+    outcomes = {}
+    for cell in load_results(home)["cells"]:
+        outcomes.setdefault(cell["variant"], []).append(cell["outcome"])
+    return {"suite": suite, "prepare": prepare, "run_id": bench_run_dir(home).name,
+            "outcomes": outcomes}
+
+
+def test_a_prepared_month_of_tasks_a_bench_run_scores(bench_repo, home, tmp_path, monkeypatch,
+                                                      fake_docker, capsys):
+    """external-evals-t04's month fixture, on today's machinery: the seven rows of the month
+    become two checked cases and five refusals — the same log_parser reason twice, the same
+    missing-image reason twice, and one row the gold check drops — while a row of another
+    month never counts; a good and a bad scripted model then run over the written tasks and
+    every cell ends solved or false-pass, in the very run the report of t04 reads."""
+    month = _prepared_month_run(bench_repo, home, tmp_path, monkeypatch, fake_docker, capsys)
+    prepare = month["prepare"]
+    written = [_case_id("demo__calc-64"), _case_id("demo.Mars_Rover/128")]
+    assert sorted(path.name for path in month["suite"].iterdir()
+                  if (path / "case.yaml").is_file()) == sorted(written), \
+        "the two sound rows are the month's cases"
+    flat = list(_scalars(prepare))
+    assert 7 in flat, "the month holds seven rows, and the row of another month is not one"
+    assert any(set(entry) == set(written) for entry in _lists(prepare)), \
+        "prepare.json names the cases it wrote"
+    reasons = _reasons(prepare)
+    for instance in ("demo__parser-7", "demo__parser-18", "demo__noimage-8",
+                     "demo__noimage-18", "demo__gold-19"):
+        assert reasons.get(instance), f"{instance} is recorded with its reason"
+        assert not (month["suite"] / _case_id(instance)).exists(), \
+            f"no case is written for {instance}"
+    assert reasons["demo__parser-7"] == reasons["demo__parser-18"], "one reason, twice"
+    assert reasons["demo__noimage-8"] == reasons["demo__noimage-18"], "one reason, twice"
+    assert "log_parser" in reasons["demo__parser-7"]
+    assert "image" in reasons["demo__noimage-8"]
+    assert "gold" in reasons["demo__gold-19"]
+    assert month["outcomes"] == {"default@scripted:good": ["solved", "solved"],
+                                 "default@scripted:bad": ["false_pass", "false_pass"]}, \
+        "the good model solves both tasks; the bad one writes a fix the hidden tests fail"
+
+
+def test_report_counts_resolved_over_every_task(home, capsys):
+    """`factory bench report` prints, for each variant with swe-rebench cells, a line naming
+    the variant and `swe-rebench resolved k/n (P%) [LO–HI]`: k is the variant's solved cells
+    and n is every swe-rebench cell of the variant, so false passes, regressions, tampered,
+    failed, stopped, errored and skipped cells count as unresolved — the eligible-only
+    column beside it keeps its own denominator. The interval is evals' case-clustered
+    bootstrap with every cell counted, and the section also shows the variant's false
+    passes, regressions and its cost and minutes per task; `--json` carries the same under a
+    `swe_rebench` key."""
+    run_dir, cells = _every_outcome_run(home)
+    solo = _degenerate_run(home)
+
+    capsys.readouterr()
+    assert main(["bench", "report", run_dir.name]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    resolved = _swe_lines(out)
+    assert len(resolved) == 2, "one swe-rebench line per variant with swe-rebench cells"
+    strict_line = next(line for line in resolved if "5/14" in line)
+    lean_line = next(line for line in resolved if "1/14" in line)
+    assert "strict" in strict_line and "lean" in lean_line, "each line names its variant"
+    assert "(36%)" in strict_line, "the resolved rate: five solved of fourteen cells"
+    assert "(7%)" in lean_line, "the thirteen skipped cells count in the denominator"
+    assert _interval_text(_resolved_interval(cells["strict"])) in strict_line, \
+        "the case-clustered bootstrap's interval, every cell counted"
+    assert _interval_text(_resolved_interval(cells["lean"])) in lean_line
+    # The eligible-only column keeps its own counts over every kind of cell — 6 of 12
+    # eligible cells for strict, counting its solved feature cell, and 2 of 2 for lean —
+    # not 5 of 14 and 1 of 14: the swe-rebench line counts swe-rebench cells alone.
+    assert any(line.startswith("strict") and "6/12 50%" in line for line in lines)
+    assert any(line.startswith("lean") and "2/2 100%" in line for line in lines)
+
+    section = "\n".join(_block(out, strict_line))
+    assert _labelled(section, "false pass", 2), "the section's false passes"
+    assert _labelled(section, "regress", 2), "the section's regressions"
+    assert re.search(r"\$0\.24", section), "the cost per task"
+    assert re.search(r"1\.2\s*min", section), "the minutes per task"
+    assert re.search(r"/task|per task", section), "both are per task"
+
+    # Two cases, one solved and one skipped: any case-clustered bootstrap that counts every
+    # cell spans [0–100]; one that counts only eligible cells would print [100–100].
+    capsys.readouterr()
+    assert main(["bench", "report", solo.name]) == 0
+    solo_out = capsys.readouterr().out
+    [solo_line] = _swe_lines(solo_out)
+    assert "solo" in solo_line
+    assert "1/2 (50%)" in solo_line and "[0–100]" in solo_line
+
+    capsys.readouterr()
+    assert main(["bench", "report", run_dir.name, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert "swe_rebench" in data
+    records = _swe_variants(data["swe_rebench"])
+    assert {"strict", "lean"} <= set(records), "a record per variant with swe-rebench cells"
+    strict_entry, lean_entry = records["strict"], records["lean"]
+    assert _carries(strict_entry, 5.0, percents=False), "k"
+    assert _carries(strict_entry, 14.0, percents=False), "n, every swe-rebench cell"
+    low, high = _resolved_interval(cells["strict"])
+    assert _carries_bounds(strict_entry, low, high), "the interval"
+    assert _carries_under(strict_entry, "false", 2.0), "false passes"
+    assert _carries_under(strict_entry, "regress", 2.0), "regressions"
+    assert _carries_under(strict_entry, "cost", 0.24), "cost per task"
+    assert _carries_under(strict_entry, "min", 1.2), "minutes per task"
+    assert _carries(lean_entry, 1.0, percents=False), "k"
+    assert _carries(lean_entry, 14.0, percents=False), "n, the skipped cells too"
+    low, high = _resolved_interval(cells["lean"])
+    assert _carries_bounds(lean_entry, low, high), "the interval"
+
+
+def test_report_shows_the_month_and_its_refused_tasks(bench_repo, home, tmp_path, monkeypatch,
+                                                     fake_docker, capsys):
+    """When the run's cases directory holds a prepare.json, the report prints the month
+    behind the run: the month, the rows in the month, the instances prepare refused or
+    dropped counted by reason — one count per reason, an instance under each — and the
+    variant's resolved k over the rows in the month, refused tasks and all; `--json`
+    carries the same under a `swe_rebench` key."""
+    month = _prepared_month_run(bench_repo, home, tmp_path, monkeypatch, fake_docker, capsys)
+    capsys.readouterr()
+    assert main(["bench", "report", month["run_id"]]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    resolved = _swe_lines(out)
+    assert len(resolved) == 2
+    good_line = next(line for line in resolved if "default@scripted:good" in line)
+    bad_line = next(line for line in resolved if "default@scripted:bad" in line)
+    assert "2/2 (100%)" in good_line and "[100–100]" in good_line
+    assert "0/2 (0%)" in bad_line and "[0–0]" in bad_line
+
+    assert any(MONTH in line and re.search(r"\b7\b", line) for line in lines), \
+        "the month and its rows: seven, the refused and dropped instances among them"
+    assert _labelled(out, "refus", 5), "the five refused or dropped instances"
+    assert _labelled(out, "log_parser", 2), "the two rows of one reason, counted together"
+    assert _labelled(out, "image", 2), "the two rows of another reason, counted together"
+    assert _labelled(out, "gold", 1), "the row the gold check dropped"
+    assert any("2/7" in line for line in _block(out, good_line)), \
+        "the good variant's resolved k over the rows in the month"
+    assert any("0/7" in line for line in _block(out, bad_line)), \
+        "the bad variant's resolved k over the rows in the month"
+
+    capsys.readouterr()
+    assert main(["bench", "report", month["run_id"], "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert "swe_rebench" in data
+    swe = data["swe_rebench"]
+    flat = list(_scalars(swe))
+    assert MONTH in flat, "the month"
+    assert 7 in flat, "the rows in the month"
+    assert any("log_parser" in str(value) for value in flat), "the reasons, counted by reason"
+    assert any("gold" in str(value) for value in flat)
+    records = _swe_variants(swe)
+    assert {"default@scripted:good", "default@scripted:bad"} <= set(records)
+    assert _carries(records["default@scripted:good"], 2.0, percents=False), \
+        "the good variant's k over the rows in the month"
+    assert _carries(records["default@scripted:bad"], 0.0, percents=False), \
+        "the bad variant's k over the rows in the month"
+
+
+def _prediction_run(home, run_id="20261201-120000"):
+    """A bench run of one variant over four swe-rebench cases — 42 solved on its first
+    repeat after a false-passing second, 43 failed on its only repeat, 44 false-pass but
+    verified, 45 stopped on its first repeat and solved on its second — and one feature
+    case, whose patch is no prediction. The cells that ended verified hold patch.diff files
+    (45's stopped first repeat holds a stray one: the export must trust the cell's outcome,
+    not the file), the failed cell holds none. Returns (the run directory, {cell directory:
+    its patch.diff text})."""
+    cases = {case: _swe_case(instance) for case, instance in {
+        "rebench-demo-calc-42": "demo__calc-42",
+        "rebench-demo-calc-43": "demo__calc-43",
+        "rebench-demo-calc-44": "demo__calc-44",
+        "rebench-demo-calc-45": "demo__calc-45",
+    }.items()}
+    cases["adder"] = {"kind": "feature", "fixture_sha": "e" * 64}
+    cells = [
+        _swe_cell("strict", "rebench-demo-calc-42", outcome="false_pass", repeat=2,
+                  directory="cells/strict/rebench-demo-calc-42/r2"),
+        _swe_cell("strict", "rebench-demo-calc-42", outcome="solved",
+                  directory="cells/strict/rebench-demo-calc-42/r1"),
+        _swe_cell("strict", "rebench-demo-calc-43", outcome="failed",
+                  directory="cells/strict/rebench-demo-calc-43/r1"),
+        _swe_cell("strict", "rebench-demo-calc-44", outcome="false_pass",
+                  directory="cells/strict/rebench-demo-calc-44/r1"),
+        _swe_cell("strict", "rebench-demo-calc-45", outcome="stopped",
+                  directory="cells/strict/rebench-demo-calc-45/r1"),
+        _swe_cell("strict", "rebench-demo-calc-45", outcome="solved", repeat=2,
+                  directory="cells/strict/rebench-demo-calc-45/r2"),
+        _cell("strict", "adder", directory="cells/strict/adder/r1"),
+    ]
+    run_dir = _write_run(home, run_id, cases, {"strict": _steps()}, cells)
+    for cell in cells:
+        (run_dir / cell["dir"]).mkdir(parents=True, exist_ok=True)
+    patches = {
+        "cells/strict/rebench-demo-calc-42/r1": "diff --git a/calc/__init__.py b/calc/__init__.py\n"
+                                                "the fix of demo__calc-42, first repeat\n",
+        "cells/strict/rebench-demo-calc-42/r2": "diff --git a/calc/__init__.py b/calc/__init__.py\n"
+                                                "the fix of demo__calc-42, second repeat\n",
+        "cells/strict/rebench-demo-calc-44/r1": "diff --git a/calc/__init__.py b/calc/__init__.py\n"
+                                                "the fix of demo__calc-44\n",
+        "cells/strict/rebench-demo-calc-45/r1": "diff --git a/calc/__init__.py b/calc/__init__.py\n"
+                                                "a stray patch of a cell that stopped\n",
+        "cells/strict/rebench-demo-calc-45/r2": "diff --git a/calc/__init__.py b/calc/__init__.py\n"
+                                                "the fix of demo__calc-45, second repeat\n",
+        "cells/strict/adder/r1": "diff --git a/adder b/adder\nthe patch of the feature case\n",
+    }
+    for directory, text in patches.items():
+        (run_dir / directory / "patch.diff").write_text(text, encoding="utf-8")
+    return run_dir, patches
+
+
+def _two_variant_run(home, run_id="20261202-130000"):
+    """A bench run of two variants over two swe-rebench cases — every cell solved but lean's
+    second, which failed and holds no patch — so an export must name the variant it predicts
+    for. Returns (the run directory, {variant: {instance: the first repeat's patch}})."""
+    tasks = [("rebench-demo-calc-51", "demo__calc-51"),
+             ("rebench-demo-calc-52", "demo__calc-52")]
+    cases = {case: _swe_case(instance) for case, instance in tasks}
+    outcomes = {"strict": ("solved", "solved"), "lean": ("solved", "failed")}
+    cells, patches = [], {}
+    for variant, per_case in outcomes.items():
+        patches[variant] = {}
+        for (case, instance), outcome in zip(tasks, per_case):
+            directory = f"cells/{variant}/{case}/r1"
+            cells.append(_swe_cell(variant, case, outcome=outcome, directory=directory))
+            if outcome == "solved":
+                patches[variant][instance] = f"the fix of {instance}, by {variant}\n"
+    run_dir = _write_run(home, run_id, cases, {"strict": _steps(), "lean": _steps()}, cells)
+    for cell in cells:
+        (run_dir / cell["dir"]).mkdir(parents=True, exist_ok=True)
+    for variant, expected in patches.items():
+        for instance, text in expected.items():
+            case = next(case for case, ident in tasks if ident == instance)
+            (run_dir / f"cells/{variant}/{case}/r1/patch.diff").write_text(text,
+                                                                           encoding="utf-8")
+    return run_dir, patches
+
+
+def _feature_run(home, run_id="20261201-120000"):
+    """A bench run of one variant over one feature case — whose solved cell holds a patch —
+    and no swe-rebench case at all."""
+    cases = {"adder": {"kind": "feature", "fixture_sha": "e" * 64}}
+    cells = [_cell("strict", "adder", directory="cells/strict/adder/r1")]
+    run_dir = _write_run(home, run_id, cases, {"strict": _steps()}, cells)
+    directory = run_dir / "cells/strict/adder/r1"
+    directory.mkdir(parents=True)
+    (directory / "patch.diff").write_text("diff --git a/adder b/adder\n"
+                                          "the patch of the feature case\n", encoding="utf-8")
+    return run_dir
+
+
+def test_export_writes_swe_bench_predictions(home, tmp_path, capsys):
+    """`factory bench export RUN --out FILE [--variant ID]` writes one JSONL line per
+    swe-rebench case of the run — instance_id, model_name_or_path as `factory-` + the
+    variant id, and model_patch as the first repeat's patch.diff, or the empty string when
+    that cell did not end verified: a false pass did end verified, a stop did not, whatever
+    its directory holds — and nothing for the run's feature case. A run of more than one
+    variant without --variant is refused with the reason, and --variant exports only the
+    variant named."""
+    run_dir, patches = _prediction_run(home)
+    out = tmp_path / "predictions.jsonl"
+    capsys.readouterr()
+    assert main(["bench", "export", run_dir.name, "--out", str(out)]) == 0
+    capsys.readouterr()
+    entries = [json.loads(line) for line in
+               out.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(entries) == 4, "one line per swe-rebench case: not per repeat, not per run"
+    assert {entry["instance_id"] for entry in entries} == \
+        {"demo__calc-42", "demo__calc-43", "demo__calc-44", "demo__calc-45"}
+    assert all(set(entry) == {"instance_id", "model_name_or_path", "model_patch"}
+               for entry in entries), "exactly the fields SWE-bench's re-grade reads"
+    assert all(entry["model_name_or_path"] == "factory-strict" for entry in entries)
+    assert {entry["instance_id"]: entry["model_patch"] for entry in entries} == {
+        "demo__calc-42": patches["cells/strict/rebench-demo-calc-42/r1"],
+        "demo__calc-43": "",
+        "demo__calc-44": patches["cells/strict/rebench-demo-calc-44/r1"],
+        "demo__calc-45": "",
+    }, "the first repeat's patch, empty unless that cell ended verified"
+
+    with_variant = tmp_path / "with-variant.jsonl"
+    assert main(["bench", "export", run_dir.name, "--out", str(with_variant),
+                 "--variant", "strict"]) == 0
+    capsys.readouterr()
+    chosen = [json.loads(line) for line in
+              with_variant.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert sorted(chosen, key=lambda entry: entry["instance_id"]) == \
+        sorted(entries, key=lambda entry: entry["instance_id"]), \
+        "--variant of the only variant exports the same predictions"
+
+    both, variant_patches = _two_variant_run(home)
+    refused = tmp_path / "refused.jsonl"
+    assert main(["bench", "export", both.name, "--out", str(refused)]) == 1
+    error = capsys.readouterr().err
+    assert "--variant" in error, "the reason names the flag that picks a variant"
+    assert "strict" in error and "lean" in error, "the reason names the variants"
+    assert not refused.exists(), "a refused export writes no predictions"
+    lean_out = tmp_path / "lean.jsonl"
+    assert main(["bench", "export", both.name, "--out", str(lean_out),
+                 "--variant", "lean"]) == 0
+    capsys.readouterr()
+    lean_entries = [json.loads(line) for line in
+                   lean_out.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert all(entry["model_name_or_path"] == "factory-lean" for entry in lean_entries)
+    assert {entry["instance_id"]: entry["model_patch"] for entry in lean_entries} == {
+        "demo__calc-51": variant_patches["lean"]["demo__calc-51"],
+        "demo__calc-52": "",
+    }, "the failed cell ended unverified, so its prediction is the empty patch"
+
+
+def test_export_refuses_a_run_without_swe_rebench_cells(home, tmp_path, capsys):
+    """`factory bench export` refuses a run with no swe-rebench cells — there is nothing to
+    predict — naming swe-rebench in its reason and writing no file; an unknown run is
+    refused as every bench command is, and a report of the run prints no swe-rebench line,
+    for it has no variant with swe-rebench cells."""
+    run_dir = _feature_run(home)
+    out = tmp_path / "predictions.jsonl"
+    assert main(["bench", "export", run_dir.name, "--out", str(out)]) == 1
+    assert "swe-rebench" in capsys.readouterr().err, \
+        "the reason names what the run is missing"
+    assert not out.exists(), "the refusal writes no predictions"
+    assert main(["bench", "export", "19990101-000000", "--out", str(out)]) == 1
+    assert "unknown bench run" in capsys.readouterr().err
+    assert main(["bench", "report", run_dir.name]) == 0
+    assert _swe_lines(capsys.readouterr().out) == [], \
+        "a run with no swe-rebench cells gets no swe-rebench line"

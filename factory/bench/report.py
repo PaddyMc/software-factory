@@ -494,7 +494,101 @@ def _report_variants(results: dict) -> dict:
     }
 
 
-def report_data(run_id: str, results: dict) -> dict:
+def _prepare_for_run(run_dir: Path | None, results: dict) -> dict | None:
+    """Read the prepare report of the suite a run used, including pre-suite-field runs."""
+    run = results.get("run", {})
+    suite = run.get("suite") or run.get("cases_dir")
+    if suite is None and run_dir is not None:
+        run_dir = Path(run_dir)
+        for entry in reversed(read_ledger(run_dir.parent.parent)):
+            if entry.get("id") == run.get("id", run_dir.name):
+                suite = entry.get("suite")
+                break
+    if suite is None:
+        return None
+    path = Path(suite) / "prepare.json"
+    if not path.is_file():
+        return None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise ReportError(f"{path}: cannot read prepare.json: {e}") from None
+    if not isinstance(document, dict) or not isinstance(document.get("refused", {}), dict):
+        raise ReportError(f"{path}: cannot read prepare.json: expected a mapping with refused instances")
+    return document
+
+
+def swe_rebench_data(results: dict, *, run_dir: Path | None = None) -> dict:
+    """Count resolved and unresolved SWE-rebench cells as the leaderboard does."""
+    expanded, _ = _expanded(results)
+    cases = expanded.get("cases", {})
+    prepare = _prepare_for_run(run_dir, results)
+    rows = prepare.get("rows") if prepare is not None else None
+    variants = {}
+    for variant in expanded.get("variants", {}):
+        cells = [cell for cell in expanded.get("cells", [])
+                 if cell.get("variant") == variant
+                 and cases.get(cell.get("case"), {}).get("kind") == "swe-rebench"]
+        if not cells:
+            continue
+        solved = sum(cell.get("outcome") == "solved" for cell in cells)
+        low, high = S.bootstrap_ci(cells, lambda cell: float(cell.get("outcome") == "solved"))
+        entry = {
+            "resolved": solved,
+            "tasks": len(cells),
+            "rate": solved / len(cells),
+            "ci": [low, high],
+            "false_pass": sum(cell.get("outcome") == "false_pass" for cell in cells),
+            "regressed": sum(cell.get("outcome") == "regressed" for cell in cells),
+            "cost_per_task": _mean([float(cell.get("cost_usd") or 0.0) for cell in cells]),
+            "minutes_per_task": _mean([float(cell.get("seconds") or 0.0) / 60 for cell in cells]),
+        }
+        if prepare is not None:
+            entry.update(month_resolved=solved, month_rows=rows)
+        variants[variant] = entry
+
+    data = {"variants": variants}
+    if prepare is not None and variants:
+        reasons = {}
+        for instance, reason in prepare.get("refused", {}).items():
+            reason = str(reason)
+            group = reasons.setdefault(reason, {"reason": reason, "count": 0, "instances": []})
+            group["count"] += 1
+            group["instances"].append(instance)
+        data.update({
+            "month": prepare.get("month"),
+            "rows": rows,
+            "refused": len(prepare.get("refused", {})),
+            "refused_by_reason": list(reasons.values()),
+        })
+    return data
+
+
+def swe_rebench_summary(results: dict, *, run_dir: Path | None = None) -> str:
+    """Render the SWE-rebench report, including a prepared month's refusals."""
+    data = swe_rebench_data(results, run_dir=run_dir)
+    lines = []
+    for variant, entry in data.get("variants", {}).items():
+        low, high = entry["ci"]
+        lines.append(
+            f"{variant} swe-rebench resolved {entry['resolved']}/{entry['tasks']} "
+            f"({entry['rate']:.0%}) [{100 * low:.0f}–{100 * high:.0f}]"
+        )
+        if "month_rows" in entry:
+            lines.append(f"  month {data['month']}: {entry['month_rows']} rows · "
+                         f"resolved {entry['month_resolved']}/{entry['month_rows']}")
+        lines.append(f"  false passes {entry['false_pass']} · regressions {entry['regressed']} · "
+                     f"cost ${entry['cost_per_task']:.2f}/task · "
+                     f"{entry['minutes_per_task']:.1f} min/task")
+    if data.get("variants") and "month" in data:
+        lines.append(f"  month {data['month']}: {data['rows']} rows · refused {data['refused']} tasks")
+        for group in data["refused_by_reason"]:
+            instances = ", ".join(str(instance) for instance in group["instances"])
+            lines.append(f"    {group['reason']}: {group['count']} ({instances})")
+    return "\n".join(lines)
+
+
+def report_data(run_id: str, results: dict, *, run_dir: Path | None = None) -> dict:
     """Return one run's statistics and comparisons as a JSON-ready mapping."""
     variant_ids = list(results.get("variants", {}))
     variants = _report_variants(results)
@@ -505,8 +599,12 @@ def report_data(run_id: str, results: dict) -> dict:
             _comparison_record(run_id, first, results, run_id, variant, results)
             for variant in variant_ids[1:]
         ]
-    return {"runs": [run_id], "variants": variants, "comparisons": comparisons,
+    data = {"runs": [run_id], "variants": variants, "comparisons": comparisons,
             "cells": [dict(cell) for cell in results.get("cells", [])]}
+    swe = swe_rebench_data(results, run_dir=run_dir)
+    if swe["variants"]:
+        data["swe_rebench"] = swe
+    return data
 
 
 def append_ledger(run_dir: Path, results: dict, *, suite: Path, split: str, note: str = "") -> dict:

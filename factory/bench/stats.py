@@ -55,6 +55,24 @@ def _case_values(cells: list[dict]) -> tuple[float, float]:
     )
 
 
+def bootstrap_ci(cells: list[dict], measure) -> list[float | None]:
+    """Bootstrap a per-cell measure over case clusters, counting every supplied cell."""
+    grouped = {}
+    for cell in cells:
+        grouped.setdefault(cell["case"], []).append(cell)
+    clusters = [(case, grouped[case]) for case in sorted(grouped)]
+
+    rng = random.Random(SEED)
+    samples = []
+    for _ in range(BOOTSTRAP if clusters else 0):
+        drawn_values = []
+        for _ in clusters:
+            case_cells = clusters[rng.randrange(len(clusters))][1]
+            drawn_values.append(_mean([measure(cell) for cell in _draw(rng, case_cells)]))
+        samples.append(_mean(drawn_values))
+    return _interval(samples)
+
+
 def variant_stats(cells: list[dict]) -> dict:
     """Summarize one variant, giving every case equal weight."""
     clusters = _clusters(cells)
