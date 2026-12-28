@@ -24,6 +24,7 @@ from . import gates as G
 from . import prbody
 from . import sandbox as S
 from . import observe
+from .bench import export as bench_export
 from .db import ACTIVE, ROLES, open_db, pid_alive
 from .log import RunLog, clip, log_path
 from .verification import PASS, classify, tests_run
@@ -2028,20 +2029,38 @@ def cmd_bench_report(a) -> int:
     try:
         run_dir = R.resolve(factory_home(), a.run)
         results = R.load(run_dir)
+        if a.json:
+            print(json.dumps(R.report_data(run_dir.name, results, run_dir=run_dir), indent=2))
+            return 0
+        print(R.header(results))
+        print()
+        print(R.summary(results))
+        swe = R.swe_rebench_summary(results, run_dir=run_dir)
+        if swe:
+            print()
+            print(swe)
+        if a.cells:
+            print()
+            lines = R.cell_lines(results, run_dir)
+            if lines:
+                print("\n".join(lines))
     except R.ReportError as e:
         print(e, file=sys.stderr)
         return 1
-    if a.json:
-        print(json.dumps(R.report_data(run_dir.name, results), indent=2))
-        return 0
-    print(R.header(results))
-    print()
-    print(R.summary(results))
-    if a.cells:
-        print()
-        lines = R.cell_lines(results, run_dir)
-        if lines:
-            print("\n".join(lines))
+    return 0
+
+
+def cmd_bench_export(a) -> int:
+    from .bench import report as R
+
+    try:
+        run_dir = R.resolve(factory_home(), a.run)
+        results = R.load(run_dir)
+        count = bench_export.write_predictions(run_dir, results, Path(a.out), a.variant)
+    except (R.ReportError, bench_export.ExportError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(f"wrote {count} SWE-bench predictions to {a.out}")
     return 0
 
 
@@ -2270,6 +2289,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-sandbox", action="store_true", help="run commands without bubblewrap (unsafe)")
     s.add_argument("--require-solved", action="store_true", help="fail unless every cell solves its case")
     s.set_defaults(fn=cmd_bench_run)
+
+    s = bench_sub.add_parser("export", help="export a run as SWE-bench prediction JSONL")
+    s.add_argument("run", metavar="RUN")
+    s.add_argument("--out", required=True, metavar="FILE", help="prediction JSONL file to write")
+    s.add_argument("--variant", metavar="ID", help="variant to export (required for multi-variant runs)")
+    s.set_defaults(fn=cmd_bench_export)
 
     s = bench_sub.add_parser("ledger", help="list recorded bench runs, newest first")
     s.add_argument("--json", action="store_true", help="print ledger entries as a JSON array")

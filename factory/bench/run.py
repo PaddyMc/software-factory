@@ -1114,6 +1114,7 @@ def run_bench(root: Path, *, cases_dir: str | None = None, case_ids: list[str] |
             "repeat": repeat,
             "split": split,
             "baseline": baseline_id,
+            "suite": str(suite),
         },
         "cases": case_records,
         "variants": variant_records,
