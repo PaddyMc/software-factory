@@ -61,6 +61,13 @@ guidance: ["AGENTS.md", "CLAUDE.md"]
 #     - {kind: review, prove: true, loop: [trim]}
 #     - verify
 #   gates-first: [plan, build, gates, review, verify]   # reviewers only see changes that pass the gates
+#   secure:                     # gates first, then a review and a security review
+#     - plan
+#     - build
+#     - gates
+#     - review
+#     - security
+#     - verify
 #   lean: [build, review]                  # no planner and no verifier report; the gates still decide
 #   candidate-flow:            # candidates are built and gated one after another on the first attempt
 #     - plan
