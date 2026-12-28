@@ -20,8 +20,9 @@ from factory import claims, stack
 from factory.cli import main
 from factory.contracts import parse_text
 from factory.db import open_db
+from factory.pipeline import PipelineError
 from factory.web.server import App
-from conftest import git, plan_text
+from conftest import TASK, git, plan_text
 from test_pipeline import (FMT, SANDBOX, SKIP, _github_says, _push_to_main, _review, _use_model, factory_repo,
                            scripts)
 from test_web import _get, _task_row
@@ -448,3 +449,40 @@ def test_a_rejected_restack_push_waits_for_the_next_refresh(home, repo, fake_gh,
     row = db.task("demo-t02")
     for column in ("status", "candidate_sha", "base_sha", "base_ref", "stacked_on", "note", "pr_url"):
         assert row[column] == before[column]
+
+
+def test_a_failed_restack_push_leaves_the_pr_to_the_next_refresh(home, repo, fake_gh, monkeypatch, capsys):
+    """A restack whose push fails — the network, or GitHub — is reported and changes nothing on the
+    board; the refresh goes on to the other PRs, and the next one restacks it."""
+    db, task = _moved_stack(home, repo, fake_gh)
+    other = TASK.replace("demo-t01", "demo-t03").replace("demo-t02", "demo-t04")
+    for t in parse_text(plan_text(TASK + other), "docs/plans/demo/demo.md"):
+        db.upsert_task(t)
+    git(repo, "push", "-q", "origin", f"{task}:refs/heads/factory/demo-t03")       # a second PR on demo-t01
+    db.update("demo-t03", status="pr_open", branch="factory/demo-t03", pr_url="https://github.test/pr/3",
+              candidate_sha=task, base_sha=db.task("demo-t02")["base_sha"], base_ref="factory/demo-t01",
+              stacked_on="demo-t01", trunk="main")
+    _a_pr(fake_gh, "factory/demo-t03", url="https://github.test/pr/3", base="factory/demo-t01")
+    monkeypatch.chdir(repo)
+    before, moved = db.task("demo-t02"), db.task("demo-t01")["candidate_sha"]
+    run_git = stack.git
+
+    def push_fails(cwd, *args, **kwargs):
+        if args[0] == "push" and args[-1].endswith("/demo-t02"):
+            raise PipelineError("git push: remote: fatal: early EOF\nerror: failed to push some refs")
+        return run_git(cwd, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(stack, "git", push_fails)
+        assert main(["status", "--refresh"]) == 0
+    assert ("demo-t02: couldn't restack its PR, the next refresh tries again: git push: remote: fatal: early EOF "
+            "error: failed to push some refs\n") in capsys.readouterr().err
+    row = db.task("demo-t02")
+    for column in ("status", "candidate_sha", "base_sha", "base_ref", "stacked_on", "note"):
+        assert row[column] == before[column]
+    assert db.task("demo-t03")["base_sha"] == moved                 # the PR after it was restacked
+
+    assert main(["status", "--refresh"]) == 0
+    row = db.task("demo-t02")
+    assert row["base_sha"] == moved and row["candidate_sha"] != task
+    assert git(repo, "ls-remote", "origin", "refs/heads/factory/demo-t02").split()[0] == row["candidate_sha"]

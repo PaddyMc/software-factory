@@ -783,13 +783,17 @@ def _refresh(db) -> None:
                     elif red == [] and status_now == "ci_failed":
                         db.update(row["id"], status="pr_open", note=None)
                         print(f"{row['id']}: CI no longer fails", file=sys.stderr)
+    from .pipeline import PipelineError
     from .stack import restack
     tasks = db.tasks()
     claimed = {row["id"] for row in tasks if row["claim"]}
     for row in tasks:               # by id, so a plan's stack moves bottom-up
         if row["status"] in ("pr_open", "ci_failed", "changes_requested") and row["stacked_on"] and not row["claim"] \
                 and not claimed.intersection(row["stacked_on"].split(",")):
-            msg = restack(db, repo_root(), home, row["id"])
+            try:
+                msg = restack(db, repo_root(), home, row["id"])
+            except PipelineError as e:      # a failed fetch or push: this PR waits, the others carry on
+                msg = f"{row['id']}: couldn't restack its PR, the next refresh tries again: {' '.join(str(e).split())}"
             if msg:
                 print(msg, file=sys.stderr)
     root = repo_root()

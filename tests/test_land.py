@@ -10,15 +10,17 @@ and changes nothing: no refresh, no comment, no merge, no model, the board untou
 import json
 import re
 import subprocess
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 from factory import config as C
-from factory import land
+from factory import land, stack
 from factory.cli import main
 from factory.contracts import parse_text
 from factory.db import open_db
+from factory.pipeline import PipelineError
 from conftest import git, plan_text
 
 TRUNK = "dev"                      # the configured trunk; land.release is main
@@ -104,6 +106,9 @@ def test_stacked_prs_wait_for_their_dependency(tmp_path):
     # the stack is what it waits for, whatever else the PR looks like
     worse = _pr(base="factory/demo-t01", mergeable="CONFLICTING", rollup=[_check("fmt", "FAILURE")])
     assert land.readiness(row, task, worse, _cfg()) == ("waits", "stacked on demo-t01")
+    # GitHub retargets the PR when its dependency merges; until the board restacks it, it still waits
+    assert land.readiness(row, task, _pr(), _cfg()) == \
+        ("waits", "stacked on demo-t01 until a refresh restacks it")
     # ... and only its status comes first
     moved = _row(tmp_path / "b", "demo-t02", status="ci_failed", note="CI fails on its head", **stacked)
     assert land.readiness(moved, task, _pr(base="factory/demo-t01"), _cfg()) == \
@@ -909,6 +914,74 @@ def test_land_replays_the_next_behind_pr_onto_the_trunk(live_land, home, fake_gh
                if c["body"].startswith("Replayed onto")]
     assert len(replays) == 1
     assert re.fullmatch(rf"Replayed onto main at {_at(landed)} by factory land: no conflicts", replays[0])
+
+
+def test_a_replay_waits_for_another_process_and_leaves_a_pr_it_moved(live_land, home, fake_gh, monkeypatch, capsys):
+    """Land's replay takes the task's restack lock before it trusts the row its pass read: when another
+    factory process moved the PR meanwhile, the replay pushes nothing and leaves it to the next pass."""
+    head, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    trunk = _advance_trunk(live_land)
+    db = open_db(home)
+    row = db.task("demo-t01")                       # as the pass read it, before the other process moved it
+    pushes = _pushed(monkeypatch)
+    locked, release = threading.Event(), threading.Event()
+
+    def other_process():
+        with stack.task_lock(home, "demo-t01"):
+            locked.set()
+            release.wait(10)
+            open_db(home).update("demo-t01", candidate_sha=trunk)
+
+    other = threading.Thread(target=other_process)
+    replay = threading.Thread(target=lambda: land._replay_behind(
+        live_land, home, open_db(home), LIVE_TASKS["demo-t01"], row, C.load(live_land), trunk, land.event))
+    other.start()
+    assert locked.wait(10)
+    replay.start()
+    replay.join(0.5)
+    assert replay.is_alive() and not pushes         # it waits while the other process holds the lock
+    release.set()
+    other.join(10)
+    replay.join(10)
+    assert not replay.is_alive()
+    assert "demo-t01: its PR moved during this pass; the next pass looks at it again" in capsys.readouterr().out
+    assert not pushes and _tip(live_land, "factory/demo-t01") == head
+    assert db.task("demo-t01")["candidate_sha"] == trunk            # what the other process recorded
+
+
+@pytest.mark.parametrize("failure", ["failed", "rejected"])
+def test_a_replay_that_cannot_push_does_not_end_the_pass(live_land, home, fake_gh, monkeypatch, capsys, failure):
+    """A replay whose push fails, or loses to a head somebody else pushed, is a line in the log: nothing
+    changes on the board, the pass lands the ready PR after it, and land keeps running."""
+    head, _ = _live_pr(live_land, home, fake_gh, "demo-t01")
+    second, _ = _live_pr(live_land, home, fake_gh, "demo-t02")
+    _passing_gates(home, "demo-t02", second, "PASS unit_tests")
+    _scripted_lander(monkeypatch, "MERGE")
+    _advance_trunk(live_land)
+    _behind(fake_gh, "demo-t01")
+    if failure == "rejected":
+        someone = git(live_land, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "someone else's commit")
+        git(live_land, "push", "-q", "origin", f"{someone}:refs/heads/factory/demo-t01")
+        line = "demo-t01: its PR moved; the next refresh takes up its head"
+    else:
+        run_git = stack.git
+
+        def push_fails(cwd, *args, **kwargs):
+            if args[0] == "push":
+                raise PipelineError("git push: remote: fatal: early EOF")
+            return run_git(cwd, *args, **kwargs)
+
+        monkeypatch.setattr(stack, "git", push_fails)
+        line = "demo-t01: couldn't replay it onto main, the next pass tries again: git push: remote: fatal: early EOF"
+    db = open_db(home)
+    before = db.task("demo-t01")
+
+    assert main(["land", "--no-sandbox"]) == 0
+    assert line in capsys.readouterr().out
+    after = db.task("demo-t01")
+    for column in ("status", "candidate_sha", "base_sha", "note"):
+        assert after[column] == before[column]
+    assert db.task("demo-t02")["status"] == "merged"
 
 
 def test_an_unchanged_replay_keeps_the_lander_merge(live_land, home, fake_gh, monkeypatch):
