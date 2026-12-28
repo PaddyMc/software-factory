@@ -1868,3 +1868,136 @@ def test_the_docs_describe_the_release_review():
     # ------------------------------------------------------------------ the session log
     assert sorted((repo / "docs/sessions").glob("*-release-review-t05.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-release-review-t05.md)"
+
+
+# Steering a run (steer-t05): the docs describe what t01…t04 shipped — `factory say` and the message
+# box on a running task's page in the reference's Commands and web page sections, how a message
+# reaches the agent and what it may change in the architecture's `## Steering a run` section, the
+# factory-ops skill's steering answer in its template and installed copy, and NEXT.md's item 5.
+
+
+# What the factory-ops skill's steering answer steers instead of: stopping the run and starting
+# another, which throws the agent's work and context away.
+RATHER_THAN_A_RERUN = r"(?:rather than|instead of|without stopping|don.t stop|not by stopping|no need to stop)"
+
+
+def test_the_docs_describe_steering():
+    """Steering is documented where its operator looks for it: the reference's Commands table has a
+    `factory say TASK MESSAGE` row — with `-` reading the message from stdin — and its web page
+    section names the message box on a running task's page and the `factory say` job the box runs;
+    the architecture has a `## Steering a run` section — the board's `messages` table, delivery
+    before the agent's next model call as a message that stays in its conversation, the message
+    section every later agent in the run gets at the end of its task message, guidance-only scope
+    with the reviewer's `[minor]` rule, the PR body's `Messages during the run` block, and the
+    messages `factory say` refuses or a run ends without delivering — and its web page section
+    names the box among what the page runs; the factory-ops skill steers a running task with
+    `factory say TASK "…"` or the box on its web page rather than stopping it and starting again,
+    shipped as a template and copied into this repository, where it stays identical; NEXT.md marks
+    item 5 done in its table, linking docs/architecture.md#steering-a-run; and this task's session
+    log entry is in docs/sessions/."""
+    repo = PACKAGE.parent
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+
+    # The Commands table lists `factory say TASK MESSAGE`, with `-` reading the message from stdin.
+    commands = _table(_section(ref, "## Commands"))
+    say_row = next((r for r in commands if r.startswith("| `factory say")), None)
+    assert say_row, "the Commands table has no `factory say` row"
+    assert re.search(r"factory say TASK.{0,4}MESSAGE", say_row), \
+        "the `factory say` row doesn't take the task and its message"
+    assert re.search(r"stdin|standard input", say_row, re.I), \
+        "the `factory say` row doesn't take `-` for the message on stdin"
+
+    # The web page section names the message box on a running task's page, and the command it runs.
+    web = _section(ref, "### The web page")
+    assert any(re.search(r"\bbox\b", line, re.I) and re.search(r"running|task", line, re.I)
+               for line in web.splitlines()), \
+        "the web page section doesn't name the message box on a running task's page"
+    assert re.search(r"\bbox\b[\s\S]{0,400}factory say|factory say[\s\S]{0,400}\bbox\b", web, re.I), \
+        "the web page section doesn't say the message box runs `factory say`"
+
+    # -------------------------------------------------------------- docs/architecture.md
+    arch = _doc("architecture.md")
+    body = _section(arch, "## Steering a run")
+
+    # The board's `messages` table: what `factory show`, the web page and the PR body all read.
+    assert "factory say" in body, "the section doesn't name `factory say`"
+    assert re.search(r"messages.{0,40}table|table.{0,40}messages", body, re.I), \
+        "the section doesn't cover the board's `messages` table"
+    assert re.search(r"board", body, re.I), \
+        "the section doesn't say the messages live on the board"
+
+    # Delivery before the agent's next model call, as a message that stays in its conversation.
+    assert re.search(r"next model call", body), \
+        "the section doesn't deliver a message before the agent's next model call"
+    assert "conversation" in body, \
+        "the section doesn't say the message joins the agent's conversation"
+    assert re.search(r"stays|keeps|remains|carried|every later", body, re.I), \
+        "the section doesn't say the message stays in the conversation for the rest of the run"
+
+    # The message section every later agent in the run gets, at the end of its task message.
+    assert re.search(r"later agent", body, re.I), \
+        "the section doesn't cover the message section later agents in the run get"
+    assert re.search(r"task message", body), \
+        "the section doesn't say later agents get them at the end of their task message"
+
+    # Guidance only: the contract still decides what is in scope, and the reviewer's rule for the
+    # work a message asks for outside it.
+    assert re.search(r"guidance", body, re.I), "the section doesn't say a message is guidance"
+    assert re.search(r"contract", body) and re.search(r"scope", body, re.I), \
+        "the section doesn't say the contract still decides what is in scope"
+    assert re.search(r"reviewer", body, re.I), \
+        "the section doesn't say what the reviewer does with a message's out-of-contract work"
+    assert re.search(r"\[minor\]|\bminor\b", body) and re.search(r"CHANGES", body), \
+        "the section doesn't give the reviewer's rule: a [minor] finding, not on its own a reason for CHANGES"
+
+    # The PR body's block of messages.
+    assert re.search(r"PR.{0,4}body|pull request.{0,30}body", body, re.I), \
+        "the section doesn't cover the PR body's message block"
+    assert re.search(r"Messages during the run|<details|collaps", body, re.I), \
+        "the section doesn't name the PR body's `Messages during the run` block"
+
+    # The messages `factory say` refuses, and the ones a run ends without delivering.
+    assert re.search(r"refus", body, re.I), \
+        "the section doesn't cover the messages `factory say` refuses"
+    assert re.search(r"isn.t running|not running", body, re.I), \
+        "the section doesn't say `factory say` refuses a task that isn't running"
+    assert re.search(r"not delivered|never delivered|dropped", body, re.I), \
+        "the section doesn't cover messages a run ends without delivering"
+
+    # The architecture's web page section still names what the page runs, box included.
+    page = _section(arch, "## The web page")
+    assert re.search(r"factory say|\bbox\b", page, re.I), \
+        "the architecture's web page section doesn't cover the message box on a running task's page"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    assert re.search(r"factory say TASK", skill), \
+        "the factory-ops skill doesn't steer a running task with `factory say TASK \"…\"`"
+    assert re.search(rf"factory say[\s\S]{{0,400}}\bbox\b|\bbox\b[\s\S]{{0,400}}factory say", skill, re.I), \
+        "the factory-ops skill doesn't offer the message box on the task's web page"
+    assert re.search(rf"factory say[\s\S]{{0,400}}{RATHER_THAN_A_RERUN}"
+                     rf"|{RATHER_THAN_A_RERUN}[\s\S]{{0,400}}factory say", skill, re.I), \
+        "the factory-ops skill doesn't steer a running task rather than stop it and start again"
+
+    # ------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    rows = [line for line in nxt.splitlines()
+            if line.startswith("|") and ("Steer a running agent" in line
+                                         or re.match(r"\| (?:✓ \| )?5[. |]", line))]
+    assert rows, "NEXT.md's table has no item 5 row (you can't steer a running agent)"
+    assert rows[0].startswith("| ✓ |"), "NEXT.md's item 5 isn't marked done in its table"
+    assert "architecture.md#steering-a-run" in rows[0], \
+        "the done item doesn't link docs/architecture.md#steering-a-run"
+    item = _section(nxt, "## 5. Steer a running agent")
+    assert re.search(r"done|landed|shipped", item, re.I), \
+        "NEXT.md's item 5 section doesn't say steering is done"
+    assert "architecture.md#steering-a-run" in item, \
+        "NEXT.md's item 5 section doesn't link docs/architecture.md#steering-a-run"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-steer-t05.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-steer-t05.md)"
