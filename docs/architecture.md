@@ -12,7 +12,7 @@ How the factory takes a task contract to a pull request. To install and run it, 
 - **`factory deploy` spends money and is run by you, never by an agent.** Provisioning, updating and destroying a devbox are operator actions; agents do not receive the cloud or deploy tokens.
 - **Isolation.** Agent commands and gates run under bubblewrap: read-only host, empty `$HOME`, `/tmp` and `/run`, cleared environment, no network unless asked. File tools stay in the worktree (reads also reach `dependency_sources`), and never write `.git`.
 - **Scope is the reviewer's call.** The builder may edit any file in the worktree; the contract's goal and non-goals bound the change, and unrelated edits are findings.
-- **Settings come from the main checkout,** never from a task worktree, so an agent can't weaken its own gates or change its own prompt.
+- **Settings and agent guidance come from the main checkout,** never from a task worktree, so an agent can't weaken its own gates, change its own prompt, or replace the repository guidance later agents receive.
 - **The worker maintains the checkout unattended.** `factory start` fast-forwards the main checkout's trunk and spends within its daily `--budget` without supervision. Agents themselves still never commit to the checkout, push, merge or see secrets; the foreground worker owns the checkout update and the task children own their worktrees.
 
 ---
@@ -679,11 +679,12 @@ sequenceDiagram
 | builder | `deepseek/deepseek-v4-pro-0813` | 120 | read, write anywhere in the worktree except `.git`, sandboxed `run` | The change, or a conflicting PR's resolution |
 | selector | `openrouter:z-ai/glm-5.3` | 30 | read | Which passing candidate carries on (fallback: the smallest diff) |
 | reviewer | `z-ai/glm-5.3` | 60 | read, `git_diff`; sandboxed `run` under `prove` | `VERDICT: APPROVE` or `CHANGES` (at the step limit, one more call without tools; a verdict still missing is asked for once more in the same conversation, then counts as CHANGES) |
+| security reviewer | `openrouter:z-ai/glm-5.3` | 60 | read, `git_diff`; no writes or commands | Structured findings; the factory computes APPROVE or CHANGES from their severity, confidence and Exploit lines |
 | verifier | `deepseek/deepseek-v4-flash-0731` | 30 | read, `git_diff`, sandboxed `run` | Nothing: it writes the PR's title and summary (what changed, what to check); **the gates decide** |
 | lander | `openrouter:z-ai/glm-5.3` | 40 | read, `git_diff`; no writes, commands or GitHub operations | `VERDICT: MERGE` or `HOLD` for one pinned PR head; only factory code performs the merge |
 | releaser | `openrouter:z-ai/glm-5.3` | 60 | **read-only**: read, `git_diff`; no writes, commands or GitHub operations | `VERDICT: PROMOTE` or `HOLD`, with release notes and findings for the whole promotion; a human performs the merge |
 
-The tester's and selector's prompts ship as `factory/prompts/tester.md` and `factory/prompts/selector.md`. The planner, tester, builder, reviewer and verifier are **step kinds**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. The selector is the extra read-only role used by [Build candidates](#build-candidates), with config key `select`. The lander and releaser are the separate read-only roles used by `factory land` and a hand-run `factory promote`, with config keys `land` and `release`, not flow steps. Set models and step limits per kind, and for `select`, `land` and `release`, with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every agent for one run, and `factory promote --model` overrides the releaser. To replace a kind's or the selector's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|verifier|selector>.md` (frontmatter `model` and `max_steps` optional); the lander's and releaser's overrides are `.factory/agents/lander.md` and `.factory/agents/releaser.md`. The config's settings still win over its frontmatter. `factory prompt test`, `factory prompt select`, `factory prompt land` and `factory prompt release` print the shipped or overridden prompts. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
+The tester's and selector's prompts ship as `factory/prompts/tester.md` and `factory/prompts/selector.md`. The planner, tester, builder, reviewer, security reviewer and verifier are **step kinds**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. The selector is the extra read-only role used by [Build candidates](#build-candidates), with config key `select`. The lander and releaser are the separate read-only roles used by `factory land` and a hand-run `factory promote`, with config keys `land` and `release`, not flow steps. Set models and step limits per kind, and for `select`, `land` and `release`, with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every agent for one run, and `factory promote --model` overrides the releaser. To replace a kind's or the selector's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|security|verifier|selector>.md` (frontmatter `model` and `max_steps` optional); the lander's and releaser's overrides are `.factory/agents/lander.md` and `.factory/agents/releaser.md`. The config's settings still win over its frontmatter. `factory prompt test`, `factory prompt security`, `factory prompt select`, `factory prompt land` and `factory prompt release` print the shipped or overridden prompts. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
 
 A **custom step** (a mapping step whose `name` differs from its `kind`) gets its own prompt from `.factory/agents/<name>.md` when that file exists, else its kind's prompt. Model precedence is `--model` > the step's `model` > `models[kind]` > prompt frontmatter > the default; step-limit precedence is the step's `max_steps` > `max_steps[kind]` > prompt frontmatter > 60.
 
@@ -691,7 +692,7 @@ The system prompt is assembled from four parts:
 1. the role prompt, shipped in [`factory/prompts/`](../factory/prompts/) or overridden by the repository;
 2. the contract;
 3. a **Project rules** block generated from `.factory/config.yaml`, telling the agent what the gates will require (session log, e2e test, unit commands). The tester's block leaves the session log to the builder, since the tester writes only under `test_paths`;
-4. the repository's own guidance: the first file of `guidance` that exists (default `AGENTS.md`, then `CLAUDE.md`).
+4. the repository's own guidance: the first file of `guidance` that exists **in the main checkout** (default `AGENTS.md`, then `CLAUDE.md`), never a version the builder adds or edits in its worktree.
 
 The shipped role prompts therefore carry no project specifics.
 
@@ -701,7 +702,7 @@ No agent can commit, push, call `gh`, run `factory`, or touch the database. The 
 
 ## Agent flows
 
-A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the flow for runs and is required whenever `flows:` is set. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. Without `flows:`, the only flow is the fallback **`default`**: build, review, gates, with no planner or verifier; `factory run` records that fallback in its run log and `factory config` prints it. Otherwise `Config.flows` contains exactly the configured flows: **`default`** and **`strict`** are ordinary names that a repository may define, change or omit, not built-ins. This repository and the config template write out the former default — plan, build, review, gates, verify — and the stricter test, loop and proof flow as examples. The separate **`fix`** flow for an existing blocked PR is described under [Fixes](#fixes). A step is a kind string (`plan`, `test`, `build`, `review`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
+A **flow** is a named, ordered list of agent steps under `flows:` in `.factory/config.yaml`; `flow:` picks the flow for runs and is required whenever `flows:` is set. `factory run TASK|PLAN --flow NAME` overrides it for one run, and a plan run passes it to every child. Without `flows:`, the only flow is the fallback **`default`**: build, review, gates, with no planner or verifier; `factory run` records that fallback in its run log and `factory config` prints it. Otherwise `Config.flows` contains exactly the configured flows: **`default`** and **`strict`** are ordinary names that a repository may define, change or omit, not built-ins. This repository and the config template write out the former default — plan, build, review, gates, verify — and the stricter test, loop and proof flow as examples. The template also offers the [secure flow](#the-secure-flow), which adds a security reviewer. The separate **`fix`** flow for an existing blocked PR is described under [Fixes](#fixes). A step is a kind string (`plan`, `test`, `build`, `review`, `security`, `verify`, `gates`) or a mapping with `kind` required and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates` (`gates` itself is a bare string). A step's kind fixes its tools, task message and output, as the [Roles](#roles) table describes.
 
 ```mermaid
 flowchart TD
@@ -713,7 +714,7 @@ flowchart TD
   tests -->|"no"| builds
   rework(["rework entry: resolve | ci | human_review<br/>no plan or test step, no test lock; build on the PR's head"]) --> builds
   subgraph attempt["attempt N"]
-    builds["every build step in order<br/>each commits what it leaves"] --> checks{"review steps and the gates step<br/>in flow order"}
+    builds["every build step in order<br/>each commits what it leaves"] --> checks{"review/security steps and the gates step<br/>in flow order"}
   end
   checks -->|"first CHANGES or gate failure"| feedback["next attempt with the feedback"] --> builds
   checks -->|"all passed"| verify{"verify step in the flow?"}
@@ -724,8 +725,8 @@ flowchart TD
 The order rules are:
 
 ```text
-[plan]?  [test]?  build+   ( review | gates )*   [verify]?
-  once     once   contiguous   any order            last
+[plan]?  [test]?  build+   ( review | security | gates )*   [verify]?
+  once     once   contiguous          any order                 last
 ```
 
 There is at most one test step, directly before the first build step. The new step options are:
@@ -737,12 +738,13 @@ There is at most one test step, directly before the first build step. The new st
 | `loop: [nudge]` | any agent step | One message near the step limit, on repeated edits to one file, or on one command that keeps failing; on a test step, one more when 40% of the limit passes with nothing written |
 | `loop: [resume]` | build steps only | Later attempts continue the first attempt's conversation with the new feedback |
 | kind `test` | once, before the build steps | A tester writes the task's tests under `test_paths`; they are committed, shown to fail, then locked |
+| kind `security` | after the build steps | A read-only security reviewer reports structured findings; only confident, exploitable critical or high findings block |
 | `prove: true` | review steps only | The reviewer can run commands; CHANGES needs a reproduced failure or a scope finding |
 | `candidates: N` | one build step, directly before gates | An integer from 2 to 5; the first attempt of a fresh build makes and gates that many candidates before one carries on |
 
 `loop` must be a list containing only `trim`, `map`, `nudge` and `resume`, with no repeats; the first three work on any agent step, while `resume` is build-only. Their limits and exact behaviour are under [Inside one agent: the loop](#inside-one-agent-the-loop). `prove` must be a boolean and is valid only on review steps.
 
-The effective flow has exactly one gates step: when omitted, one is inserted after the last review step, else after the last build step. Step names are unique, match `^[a-z][a-z0-9-]*$`, and aren't reserved (`resolve`, `ci`, `pr`, `human_review`, `planner`, `tester`, `builder`, `reviewer`, `verifier`, `select`, `selector`); a step named after a kind, including `test`, must have that kind.
+The effective flow has exactly one gates step: when omitted, one is inserted after the last review or security step, else after the last build step. Step names are unique, match `^[a-z][a-z0-9-]*$`, and aren't reserved (`resolve`, `ci`, `pr`, `human_review`, `planner`, `tester`, `builder`, `reviewer`, `verifier`, `select`, `selector`); a step named after a kind, including `test`, must have that kind.
 
 ### Build candidates
 
@@ -823,11 +825,77 @@ The builder receives the test files and red commands in its `# Acceptance tests 
 
 Under `prove: true`, a blocker or major behavioural finding carries a `REPRO:` command that fails on the candidate, while a scope finding is tagged `[scope]` and cites `path:line`. The factory reruns at most `PROVE_MAX` (5) distinct commands, each for at most `PROVE_TIMEOUT` (300) seconds, and appends their output in `## Proof`. CHANGES stands with a reproduced failure or a `[scope]` blocker or major. Otherwise it becomes APPROVE with run outcome `APPROVE (unproven)`; the findings stay in the report and PR for the human. The worktree is restored to the candidate after the proof commands.
 
-**How attempts end.** The first review step to return `CHANGES`, or a gates failure, ends the attempt; the next starts again at the first build step with that feedback (a custom reviewer's feedback is labelled ``Reviewer `NAME` requested changes``). A review report without a VERDICT line is asked for it once more in the same conversation, with at most `REASK_STEPS` (3) more model calls. A verdict in the reply is used and recorded as `APPROVE (asked again)` or `CHANGES (asked again)`; if the reply still has none, the verdict is CHANGES, the outcome is `CHANGES (no verdict)`, and the next attempt's feedback says the reviewer gave no verdict. Later build steps also see the earlier build steps' final messages from the same attempt. A no-change attempt ends with the no-change feedback, and no review or gates run. `--max-attempts` and the stop on identical gates failures are unchanged. When the gates pass, the run continues to the next review step if the flow puts reviewers after gates (gates-first), so those reviewers only see changes that passed the gates. Review and verify steps never commit, so the candidate the gates passed is the one pushed.
+**How attempts end.** The first review or security step to return `CHANGES`, or a gates failure, ends the attempt; the next starts again at the first build step with that feedback (a custom reviewer's feedback is labelled ``Reviewer `NAME` requested changes``). A review report without a VERDICT line is asked for it once more in the same conversation, with at most `REASK_STEPS` (3) more model calls. A verdict in the reply is used and recorded as `APPROVE (asked again)` or `CHANGES (asked again)`; if the reply still has none, the verdict is CHANGES, the outcome is `CHANGES (no verdict)`, and the next attempt's feedback says the reviewer gave no verdict. Later build steps also see the earlier build steps' final messages from the same attempt. A no-change attempt ends with the no-change feedback, and no review or gates run. `--max-attempts` and the stop on identical gates failures are unchanged. When the gates pass, the run continues to the next review step if the flow puts reviewers after gates (gates-first), so those reviewers only see changes that passed the gates. Review and verify steps never commit, so the candidate the gates passed is the one pushed.
 
 **Where reworks enter.** Conflict resolution, CI fixes and human-review reworks keep their fixed entry, skip the plan and test steps and build on the PR's head without the acceptance-test lock; from there they run the flow's build steps, review steps, gates and verify step. The resolve agent uses the flow's first build step's model and step limit; a clean conflict replay goes straight to the gates. CI and human-review reworks keep the brief in view on every attempt, and every review step of a human-review rework gets the review brief.
 
 **What runs record.** `runs.role` is still the kind, including `test`: the gates run is role `verify`, step `gates`, and `resolve`, `ci`, `pr` and `human_review` keep their existing roles. The `runs.flow` and `runs.step` columns hold the flow and step names. `factory show TASK --step NAME` filters runs, and `factory show` labels each run with its flow and step; `factory top`'s progress label is the step name. The PR body has one `Reviewer report (<step>)` block per review step, an Acceptance tests block when a test step committed tests, What changed and What to check from the verify step's summary or the factory's fallback, and the flow and its steps in the footer; it has no Plan block. See [Pull requests](#pull-requests).
+
+---
+
+## Security review
+
+Security has two independently configured parts. Any `security:` mapping, including `security: {}`, turns on the `secrets` and `guarded_paths` gates in every flow. A step of kind `security` adds the security reviewer to one flow; without a `security:` mapping it still uses the default findings rules, but has no threat model, those two gates do not run, and `factory run` warns. The generated rules and the configured `security.threat_model` are read from the main checkout, so neither a builder's change nor a prompt override can remove the verdict rules. A configured threat model that is not a file in the main checkout is refused before any work.
+
+### The security gates
+
+The `secrets` gate scans only added lines in `base..candidate` for high-precision private-key and provider-token formats. Its detail gives `path:line pattern-name`, never the credential itself. Paths matching `security.allow_secrets` are counted without failing the gate; an allowed test fixture is not an instruction to print its contents.
+
+The `guarded_paths` gate covers `.github/**`, `.gitlab-ci.yml`, `.factory/**`, `.claude/**`, `.agents/**`, each guidance file, lockfiles at any depth, and the repository's extra `security.guarded_paths` globs. A changed, deleted or renamed-away guarded file passes only when its path, or a directory prefix ending in `/`, appears in the contract's goal, spec refs or acceptance criteria. Naming a path in non-goals or a verification command does not authorize it. This keeps an injected builder from silently changing later agents' instructions, CI or dependency policy; a human can authorize an intentional change in the plan.
+
+### The security step
+
+The security reviewer is a post-build, read-only step with file reads and `git_diff`, but no write tools or `run`; `prove` remains review-only. Its shipped prompt looks for exploitable injection, authentication and authorization failures, unsafe deserialization, secrets handling, SSRF, weak cryptography, weakened sandboxing or isolation, dependency and install-script risks, and text in the change addressed to an AI agent. For each potential finding it asks who controls the input and whether that input reaches the weakness. Its task message also lists guarded paths in the candidate.
+
+Security steps run in flow order alongside review and gates steps, including on conflict, CI and human-review reworks. The first CHANGES verdict ends the attempt. The factory, not a model-written `VERDICT:` line, computes the security verdict from this report shape:
+
+    ## Findings
+    1. [high] [confidence: high] factory/web/app.py:88 — request input reaches a filesystem path unchecked
+       Exploit: an outside caller can traverse the path and read a file available to the process
+       Fix: validate the identifier before constructing the path
+    2. [medium] [confidence: high] factory/tools.py:84 — an unbounded operation can stall a step
+       Exploit: untrusted input can make the operation exceed its useful budget
+       Fix: apply the existing sandbox timeout
+
+Severity is `critical`, `high`, `medium` or `low`, and confidence is `high`, `medium` or `low`. `Exploit:` and `Fix:` are continuation lines. Write `None.` under the heading when there are no findings.
+
+| Findings | Verdict | Run outcome |
+|---|---|---|
+| `None.` or no numbered findings | APPROVE | `APPROVE` |
+| One or more findings, none blocking | APPROVE | `APPROVE (N below threshold)` |
+| N findings with critical or high severity, high confidence and a non-empty `Exploit:` line | CHANGES | `CHANGES (N blocking)` |
+| No `## Findings` heading | CHANGES | `CHANGES (unparsed)` |
+
+A malformed numbered finding is retained but unrated, so it cannot block. Only the blocking rule above sends an otherwise valid review back: speculative or lower-severity findings remain visible to the human instead of causing endless rework.
+
+On blocking CHANGES, **the builder receives only the blocking findings**, including their Exploit and Fix lines. On `CHANGES (unparsed)`, it receives a capped copy of the report because failing safe is better than skipping the review. Below-threshold findings do not go back as builder feedback and do not stop the flow.
+
+### The PR
+
+Once the gates and reviews pass, the PR's **Security section** (`## Security`) lists up to 20 below-threshold findings the factory let through and any guarded paths named by the contract. Each security step's outcome appears in Checks, and its full report is included in a collapsed `Security report (<step>)` details block. Long reports shrink under the PR body limit with a pointer to `factory show TASK --step STEP`, just as reviewer reports do. Thus an APPROVE is not a claim that there were no findings: the human merging the PR can inspect what did not meet the blocking threshold.
+
+### The secure flow
+
+The shipped config template offers `secure` beside its `default` and `strict` examples. Copy the definition under `flows:`, then select it with `flow: secure` or `factory run TASK --flow secure`:
+
+```yaml
+flows:
+  secure:
+    - plan
+    - build
+    - gates
+    - review
+    - security
+    - verify
+```
+
+| | `default` | `strict` | `secure` |
+|---|---|---|---|
+| Up front | Planner, then builder | Tester writes locked tests; builder resumes with map, trim and nudge | Planner, then builder |
+| After the build | Review, then gates | Gates, then a proving review | Gates, review, then security review |
+| Security reviewer | No | No | Yes, on its own role and model |
+
+`secure` is the repository's gates-first example plus a security step; it does not implicitly add strict's tester, loop or proof options. Those options are independent, so a repository can define its own strict-secure flow. Configure `security:` separately to enable its two gates and threat model in `secure` or any other flow. Before work starts, `factory run` also warns when a security step resolves to a build step's model, because the reviewer would share the builder's blind spots.
 
 ---
 
@@ -970,6 +1038,8 @@ They run in the sandbox against the exact candidate commit, in this order. Gates
 | `conflict_markers` | No added line opens, splits or closes a merge-conflict hunk |
 | `plan_untouched` | The task's plan doc was not edited |
 | `acceptance_untouched` *(with a test commit)* | Every file the test step wrote still exists, and the test-commit→candidate diff removes no line from those files. The detail lists the locked files and red commands, or each file with removed lines; the gate is absent without a test commit |
+| `secrets` *(configured)* | With `security` set, no added line in `base..candidate` matches a private-key or provider-token pattern outside `security.allow_secrets`. Failures name the path, new-file line and pattern, never the matched credential; allowed matches are counted but do not fail |
+| `guarded_paths` *(configured)* | With `security` set, every changed CI, factory, skill, guidance or lockfile path, and every path matching `security.guarded_paths`, is named in the contract's goal, spec refs or acceptance criteria. Non-goals and verification commands do not authorize a path |
 | `session_log` *(configured)* | A `<session_log>/*.md` entry was added |
 | `e2e_written` *(configured)* | A new test was added under `e2e.dir` |
 | `verification` | Every command in the contract's `verification` passes |

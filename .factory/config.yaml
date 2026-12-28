@@ -56,6 +56,8 @@ max_steps:
   verify: 80
   select: 80
 
+# Opt in to credential scanning and sensitive-path gates by defining security:
+
 # Agent flows: named step lists, chosen with `flow:` or per run with `factory run --flow NAME`.
 # Without `flows:`, the factory runs the fallback: build, review and the gates.
 # Once `flows:` is set, `flow:` is required. Steps follow [plan]? [test]? build+ (review | gates)* [verify]?; a
