@@ -297,7 +297,7 @@ Today an operator opens a separate transcript for each agent run. The [thought t
 
 **Seen in.** [SWE-rebench](https://swe-rebench.com/) collects fresh Python tasks from GitHub every month, ships a prebuilt image per task, and scores models on each month's tasks, so the newest month postdates their training.
 
-**Done.** The [SWE-rebench runbook](docs/swe-rebench.md) completes [docs/plans/external-evals.md](docs/plans/external-evals.md) (planned 2026-11-22, reworked 2026-11-23 to one benchmark, tasks `external-evals-t01`…`t06`, after evals' code tasks). It supersedes the `experiment/swe-bench` plan:
+**Done.** The [SWE-rebench runbook](docs/swe-rebench.md) completes the buildable work (t01–t05) in [docs/plans/external-evals.md](docs/plans/external-evals.md); the first measurement (`external-evals-t06`) remains by hand. The plan (planned 2026-11-22, reworked 2026-11-23 to one benchmark after evals' code tasks) supersedes the `experiment/swe-bench` plan:
 - A Docker sandbox runs every agent command and gate in a case's own image, offline, as the host user, with the image's git history hidden.
 - `factory bench prepare --month` turns one whole month of SWE-rebench into bench cases, and drops any whose gold patch doesn't resolve in the factory's sandbox.
 - A verified cell is graded as SWE-bench grades it: every fail-to-pass and pass-to-pass test must pass. `report` gives resolved out of every task with an interval, and `export` writes SWE-bench predictions for an official re-grade.

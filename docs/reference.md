@@ -67,8 +67,8 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `models` | `{}` | Model per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role, the `land` role and the `release` role, e.g. `{review: "anthropic:claude-…"}`; over the prompt's frontmatter |
 | `max_steps` | `{}` | Model calls per agent run, per step kind (`plan`, `test`, `build`, `review`, `verify`), the candidates `select` role, the `land` role and the `release` role; over the prompt's frontmatter |
 | `denied_commands` | `[]` | Extra regexes the agents' `run` tool refuses, matched anywhere in the command. Built in: git push/commit/reset…, `sudo`, `gh`, `terraform apply/destroy` and `factory`, matched only where the shell runs a command, so a heredoc body, a quoted string or a path that mentions one is allowed |
-| `sandbox.image` | `""` | Docker image reference. When set, agent and gate commands run in Docker even if `--no-sandbox` is passed; SWE-rebench preparation inspects or pulls the image and bench preflight resolves its exact id |
-| `sandbox.mount` | `/workspace` | Absolute Docker destination for the mounted task worktree and its working directory. Prepared SWE-rebench cases use `/testbed`; relative paths are refused |
+| `sandbox.image` | — | Optional Docker image reference. When set, agent and gate commands run in Docker even if `--no-sandbox` is passed; SWE-rebench preparation inspects or pulls the image and bench preflight resolves its exact id |
+| `sandbox.mount` | — | Optional absolute path inside the container where the worktree is additionally mounted. Commands still execute in the worktree's host path; prepared SWE-rebench cases use `/testbed` so image tooling that names that path still works. Relative paths are refused |
 | `sandbox.ro_binds` / `rw_binds` | rustup + uv read-only, `~/.cargo` writable | Host paths visible inside the sandbox (missing ones are skipped) |
 | `sandbox.hide` | cargo credentials | Files masked with `/dev/null` |
 | `sandbox.path` | `~/.cargo/bin`, `~/.local/bin` | Prepended to `PATH` |
