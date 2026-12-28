@@ -1462,15 +1462,50 @@ def cmd_trace(a) -> int:
     return 0
 
 
+def cmd_thoughts(a) -> int:
+    db = _db()
+    if db.task(a.task_id) is None:
+        print(f"unknown task {a.task_id}", file=sys.stderr)
+        return 1
+    groups = observe.thought_timeline(db, a.task_id, role=a.role, step=a.step, attempt=a.attempt)
+    if not groups:
+        print(f"no thoughts for {a.task_id}")
+        return 0
+    for index, group in enumerate(groups):
+        if index:
+            print()
+        print(f"=== run {group.run_id} · role {group.role} · flow step {group.step} "
+              f"· attempt {group.attempt} ===")
+        if group.missing:
+            print(f"transcript unavailable: {group.transcript}")
+        for entry in group.entries:
+            label = f"reply {entry.reply}"
+            if entry.recorded_at:
+                label += f" · recorded {entry.recorded_at}"
+            print(label)
+            if entry.thought.strip():
+                print(f"thought: {entry.thought}")
+            elif entry.thinking_tokens > 0:
+                print(f"thought: {entry.thinking_tokens} thinking tokens; "
+                      "the model did not share its reasoning")
+            if entry.tool_names:
+                print("tools: " + ", ".join(entry.tool_names))
+            elif entry.reply_excerpt:
+                print("reply: " + entry.reply_excerpt)
+        print(f"factory transcript {a.task_id} --run-id {group.run_id} --full")
+    return 0
+
+
 def cmd_transcript(a) -> int:
     db = _db()
     runs = [r for r in db.runs(a.task_id) if r["transcript"]
+            and (a.run_id is None or r["id"] == a.run_id)
             and (not a.role or r["role"] == a.role) and (a.attempt is None or r["attempt"] == a.attempt)
             and (not a.step or r["step"] == a.step)]
     if not runs:
         print(f"no transcripts for {a.task_id}" + (f" role={a.role}" if a.role else ""), file=sys.stderr)
         return 1
-    if not a.all:
+    if a.run_id is None and not a.all:
         runs = runs[-1:]
     for r in runs:
         path = Path(r["transcript"])
@@ -1479,7 +1514,7 @@ def cmd_transcript(a) -> int:
               f"{r['steps']} steps, {r['tokens_in']} in / {r['tokens_out']} out{cost}, {r['refused']} refused) ===")
         print(f"    {path}")
         if path.is_file():
-            print(observe.render_transcript(path, full=a.full))
+            print(observe.render_transcript(path, full=a.full, active=r["outcome"] is None))
         print()
     return 0
 
@@ -2334,8 +2369,16 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--all", action="store_true", help="every matching run, not just the latest")
     s.set_defaults(fn=cmd_trace)
 
+    s = sub.add_parser("thoughts", help="one task's saved model thoughts, in run and reply order")
+    s.add_argument("task_id")
+    s.add_argument("--role", choices=ROLES)
+    s.add_argument("--attempt", type=int)
+    s.add_argument("--step", help="only runs of this flow step")
+    s.set_defaults(fn=cmd_thoughts)
+
     s = sub.add_parser("transcript", help="full agent transcript (every message, tool call and result)")
     s.add_argument("task_id")
+    s.add_argument("--run-id", type=int, help="select this exact run of the task")
     s.add_argument("--role", choices=ROLES)
     s.add_argument("--attempt", type=int)
     s.add_argument("--step", help="only runs of this flow step")
