@@ -12,7 +12,7 @@ from typing import Callable
 
 from . import ci, config as C, contracts, gates as G, handoff, lander, landstate, prbody, sandbox as S, stack
 from .db import ACTIVE, DB, pid_alive
-from .pipeline import Stopped, git, remove_worktree
+from .pipeline import PipelineError, Stopped, git, remove_worktree
 from .stack import PR_NUMBER, comment
 
 
@@ -57,6 +57,8 @@ def readiness(row, task, pr: dict, cfg) -> tuple[str, str | None]:
         return "waits", f"stacked on {base.removeprefix('factory/')}"
     if base != trunk:
         return "human", f"targets {base}, not the trunk {trunk}"
+    if row["stacked_on"]:       # GitHub retargeted it, but its commits aren't on the trunk's yet
+        return "waits", f"stacked on {row['stacked_on']} until a refresh restacks it"
 
     candidate = row["candidate_sha"]
     if not candidate or pr.get("headRefOid") != candidate:
@@ -686,6 +688,22 @@ def _patch_id(root: Path, base: str, head: str) -> bytes | None:
 def _replay_behind(root: Path, home: Path, db: DB, task: contracts.Task, row, cfg: C.Config,
                    trunk_head: str, log: Callable[[str], None]) -> None:
     """Replay one otherwise-ready PR onto the fetched trunk, carrying an unchanged change's MERGE."""
+    with stack.task_lock(home, task.id):
+        now = db.task(task.id)      # the pass read `row` earlier, and another process may have moved the PR since
+        if any(now[column] != row[column] for column in ("status", "candidate_sha", "base_sha")):
+            log(f"{task.id}: its PR moved during this pass; the next pass looks at it again")
+            return
+        try:
+            _replay_locked(root, home, db, task, row, cfg, trunk_head, log)
+        except stack.PushRejected:
+            log(f"{task.id}: its PR moved; the next refresh takes up its head")
+        except PipelineError as e:
+            log(f"{task.id}: couldn't replay it onto {cfg.trunk}, the next pass tries again: {e}")
+
+
+def _replay_locked(root: Path, home: Path, db: DB, task: contracts.Task, row, cfg: C.Config,
+                   trunk_head: str, log: Callable[[str], None]) -> None:
+    """`_replay_behind`, with the task's lock held and `row` current."""
     old = row["candidate_sha"]
     base = row["base_sha"]
     merge = db.conn.execute(

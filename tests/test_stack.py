@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import threading
 
 import pytest
 
@@ -105,6 +106,35 @@ def test_restack_clears_a_leftover_directory_git_no_longer_knows(tmp_path, repo,
     (stale / "NEXT.md").write_text("left over\n")
     assert stack.restack(db, repo, tmp_path, "demo-t02") == "demo-t02: rebased onto main, PR retargeted"
     assert not stale.exists() and str(stale) not in git(repo, "worktree", "list")
+
+
+def test_two_refreshes_restacking_one_task_take_turns(tmp_path, repo, fake_gh, monkeypatch):
+    # `factory start` and `factory land --watch` both refresh the board. A second restack of demo-t02 used to
+    # clear the first one's worktree between its rebase and its push (`src refspec HEAD does not match any`);
+    # now it waits for the first, then finds the PR already moved.
+    db, dep, task = _stacked_on_merged_dependency(tmp_path, repo, fake_gh, "dep\n")
+    git(repo, "push", "-q", "origin", f"{task}:refs/heads/factory/demo-t02")
+    run_git = stack.git
+    other, second = [], []
+
+    def other_refresh():
+        second.append(stack.restack(open_db(tmp_path), repo, tmp_path, "demo-t02"))
+
+    def push_while_another_refresh_restacks(cwd, *args, **kwargs):
+        if args[:1] == ("push",) and not other:
+            other.append(threading.Thread(target=other_refresh))
+            other[0].start()
+            other[0].join(0.5)          # long enough to clear this worktree, were it free to
+        return run_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(stack, "git", push_while_another_refresh_restacks)
+    assert stack.restack(db, repo, tmp_path, "demo-t02") == "demo-t02: rebased onto main, PR retargeted"
+    other[0].join()
+    assert second == [None]
+    pushed = git(repo, "ls-remote", "origin", "refs/heads/factory/demo-t02").split()[0]
+    assert db.task("demo-t02")["candidate_sha"] == pushed != task
+    calls = json.loads(fake_gh.read_text())["calls"]
+    assert len([c for c in calls if c[0] == "api" and c[1].endswith("/issues/2/comments")]) == 1
 
 
 def test_restack_records_its_push_when_marking_the_candidate_fails(tmp_path, repo, fake_gh, monkeypatch):

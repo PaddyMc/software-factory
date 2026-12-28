@@ -24,6 +24,8 @@ it; still open, it will; merged (or closed) first, nothing will, and the task is
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -112,10 +114,24 @@ class PushRejected(RuntimeError):
     """The leased restack push lost to a head somebody else pushed."""
 
 
+@contextlib.contextmanager
+def task_lock(home: Path, task_id: str):
+    """Hold this board's lock on one task's restack worktree and branch. `factory start`, `factory land` and
+    `factory status --refresh` each refresh the board, and two of them restacking one task at once cleared each
+    other's worktree mid-rebase; the second now waits for the first, then works from what it left. Read the
+    task's row after taking it. Not reentrant: taking it twice in one process waits forever."""
+    path = home / "locks" / f"restack-{task_id}"      # not in restack/, which holds only worktrees
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)     # released when the file closes, also when the process dies
+        yield
+
+
 def rebase(root: Path, home: Path, task_id: str, candidate: str, old_base: str, onto: str,
            remote: str = "origin") -> str | None:
     """Replay the task's own commits (old_base..candidate) onto `onto` and force-push them to its branch.
-    Returns the new candidate sha, or None when the commits do not apply cleanly (nothing is pushed)."""
+    Returns the new candidate sha, or None when the commits do not apply cleanly (nothing is pushed).
+    The caller holds the task's `task_lock`, from reading its row to recording the new candidate."""
     wt = home / "restack" / task_id
     if wt.exists():
         remove_worktree(wt, root)      # also a directory git no longer knows, left by an interrupted cleanup
@@ -142,7 +158,13 @@ def rebase(root: Path, home: Path, task_id: str, candidate: str, old_base: str, 
 
 
 def restack(db: DB, root: Path, home: Path, task_id: str, remote: str = "origin") -> str | None:
-    """Bring one open stacked PR up to date with its dependencies. Returns what changed, or None."""
+    """Bring one open stacked PR up to date with its dependencies. Returns what changed, or None.
+    The task's row is read under its lock, so a restack that waited sees the one before it."""
+    with task_lock(home, task_id):
+        return _restack(db, root, home, task_id, remote)
+
+
+def _restack(db: DB, root: Path, home: Path, task_id: str, remote: str) -> str | None:
     row = db.task(task_id)
     deps = [d for d in (row["stacked_on"] or "").split(",") if d] if row else []
     if not deps or row["status"] not in ("pr_open", "ci_failed", "changes_requested"):
