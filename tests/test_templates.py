@@ -2001,3 +2001,156 @@ def test_the_docs_describe_steering():
     # ------------------------------------------------------------------ the session log
     assert sorted((repo / "docs/sessions").glob("*-steer-t05.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-steer-t05.md)"
+
+
+# The security step, its gates and the secure flow (security-review-t07): the architecture's Policy,
+# Gates and Roles tables and its `## Security review` section, the reference's `security` keys, role
+# and kind with the written-out `secure` flow and its troubleshooting rows, this repository's own
+# threat model, NEXT.md's item 16, the config template's commented `security:` block and the skill.
+
+
+def test_the_docs_describe_the_security_review():
+    """The factory's own docs describe the security review: the architecture says guidance comes from
+    the main checkout and lists the `secrets` and `guarded_paths` gates and the security reviewer; its
+    `## Security review` section covers the step, the findings format, the blocking rule and outcomes,
+    what reaches the builder and the PR, and `### The secure flow` sets secure beside default and
+    strict; the reference documents the `security` config, role and kind and the secure flow, with a
+    troubleshooting row per security failure; docs/security.md is this repository's threat model;
+    NEXT.md marks item 16 done; the config template and the factory-ops skill offer it."""
+    repo = PACKAGE.parent
+
+    # --------------------------------------- docs/architecture.md: policy, gates, roles
+    policy = _section(_doc("architecture.md"), "## Policy")
+    assert any("guidance" in line and "main checkout" in line for line in policy.splitlines()), \
+        "the Policy section doesn't say agent guidance also comes from the main checkout"
+
+    gates = _table(_section(_doc("architecture.md"), "## Gates"))
+    for gate in ("secrets", "guarded_paths"):
+        row = next((r for r in gates if r.startswith(f"| `{gate}`")), "")
+        assert row, f"the Gates table has no `{gate}` gate"
+        assert "configured" in row, f"the `{gate}` gate isn't marked as configured"
+
+    roles = _table(_section(_doc("architecture.md"), "### Roles"))
+    assert any(re.match(r"\| security( reviewer)? \|", row) for row in roles), \
+        "the Roles table has no row for the security reviewer"
+
+    # ------------------------------------- docs/architecture.md: the review, the flow
+    review = _section(_doc("architecture.md"), "## Security review")
+    assert re.search(r"security step|kind `security`", review, re.I), \
+        "the Security review section doesn't cover the security step"
+    assert "confidence" in review and "Exploit" in review, \
+        "the Security review section doesn't give the findings format (confidence, an Exploit line)"
+    assert re.search(r"critical", review, re.I) and re.search(r"high", review, re.I), \
+        "the Security review section doesn't give the blocking rule: critical or high severity"
+    for outcome in (r"CHANGES \((?:N|\d+) blocking\)", r"APPROVE \((?:N|\d+) below threshold\)",
+                    r"CHANGES \(unparsed\)"):
+        assert re.search(outcome, review), \
+            f"the Security review section doesn't give the outcome `{outcome}`"
+    assert re.search(r"builder[\s\S]{0,200}blocking|blocking[\s\S]{0,200}builder", review, re.I), \
+        "the Security review section doesn't say the builder gets only the blocking findings"
+    assert re.search(r"Security section|## Security", review), \
+        "the Security review section doesn't say what reaches the PR's Security section"
+
+    assert "\n### The secure flow\n" in review, \
+        "the Security review section has no `### The secure flow` subsection"
+    secure_flow = _section(review, "### The secure flow")
+    for name in ("secure", "default", "strict"):
+        assert name in secure_flow, f"`### The secure flow` doesn't set secure beside {name}"
+
+    # ------------------------- docs/reference.md: the config keys, the role, the kind, the flow
+    config = _section(_doc("reference.md"), "## Configure a project")
+    rows = _table(config)
+    security_row = next((r for r in rows if r.startswith("| `security` |")), "")
+    assert security_row, "the configuration table has no `security` row"
+    for key in ("guarded_paths", "allow_secrets", "threat_model"):
+        assert key in security_row, f"the `security` row doesn't document `{key}`"
+    for key in ("models", "max_steps"):
+        assert "security" in _row(rows, key), f"the `{key}` row doesn't list the `security` role"
+    assert "security" in _row(rows, "flows"), \
+        "the flows documentation doesn't list the `security` step kind"
+    documented = []
+    for block in re.findall(r"```yaml\n(.*?)```", config, re.S):
+        parsed = yaml.safe_load(block)
+        for name, steps in (parsed.get("flows", {}) if isinstance(parsed, dict) else {}).items():
+            if name == "secure" and isinstance(steps, list):   # a documented flow must parse
+                documented.append(flows.parse_flow("secure", steps))
+    assert documented, "the flows documentation doesn't write out the `secure` flow"
+    assert any([s.kind for s in flow.steps] == ["plan", "build", "gates", "review", "security", "verify"]
+               for flow in documented), \
+        "the documented `secure` flow isn't plan, build, gates, review, security, verify"
+
+    # ------------------------------------------------- docs/reference.md: troubleshooting
+    trouble = _table(_section(_doc("reference.md"), "## Troubleshooting"))
+    assert any("secrets" in row for row in trouble), \
+        "Troubleshooting has no row for a failed `secrets` gate"
+    assert any("guarded_paths" in row for row in trouble), \
+        "Troubleshooting has no row for a failed `guarded_paths` gate"
+    assert any("threat_model" in row for row in trouble), \
+        "Troubleshooting has no row for a missing threat model"
+    assert any("CHANGES (unparsed)" in row for row in trouble), \
+        "Troubleshooting has no row for a security review recorded as `CHANGES (unparsed)`"
+    assert any(re.search(r"APPROVE \((?:N|\d+) below threshold\)", row) for row in trouble), \
+        "Troubleshooting has no row for a security review recorded as `APPROVE (N below threshold)`"
+
+    # ----------------------------------------------------- docs/security.md: the threat model
+    threat_model_path = repo / "docs/security.md"
+    assert threat_model_path.is_file(), \
+        "docs/security.md is missing: this repository's own threat model for `security.threat_model`"
+    threat_model = threat_model_path.read_text()
+    assert 0 < len(threat_model) < 8000, \
+        f"docs/security.md holds {len(threat_model)} characters; the security step cuts it at 8000"
+    lowered = threat_model.lower()
+    for what, terms in (
+        ("what the factory protects", ("credential", "checkout", "trunk")),
+        ("what is untrusted", ("untrusted", "dependenc", "comment")),
+        ("the trust boundaries", ("sandbox", "main checkout", "gate", "merge")),
+        ("the changes that deserve a security reviewer's attention",
+         ("sandbox.py", "tools.py", "github.py", "agents.py")),
+    ):
+        for term in terms:
+            assert term in lowered, f"docs/security.md doesn't cover {what}: no {term!r}"
+
+    # ------------------------------------------------------------------------- NEXT.md
+    items = [line for line in (repo / "NEXT.md").read_text().splitlines()
+             if line.startswith("|") and "reviews a change for security" in line]
+    assert items, "NEXT.md's table has no item 16 row (nothing reviews a change for security)"
+    assert items[0].startswith("| ✓ |"), "item 16 isn't marked done in NEXT.md's table"
+    assert "architecture.md#security-review" in items[0], \
+        "the done item doesn't link docs/architecture.md#security-review"
+
+    # ----------------------------------------------- the config template, shipped and here
+    template = (PACKAGE / "templates/config.yaml").read_text()
+    lines = template.splitlines()
+    assert not re.search(r"^(security|flow):", template, re.M), \
+        "the template ships `security:` and `flow:` commented out, never active"
+    assert any(re.match(r"#\s*security:", line) for line in lines), \
+        "the config template has no commented `security:` block"
+    for key in ("guarded_paths", "allow_secrets", "threat_model"):
+        line = next((l for l in lines if key in l and l.lstrip().startswith("#")), "")
+        assert line, f"the template's `security:` block has no commented `{key}`"
+        assert re.match(rf"#\s*{key}:\s*\S+\s+#", line), \
+            f"the commented `{key}` line carries no one-line explanation"
+    flow_secure = next((l for l in lines if re.match(r"#\s*flow: secure\b", l)), "")
+    assert flow_secure, "the config template has no commented `flow: secure` line"
+    assert re.match(r"#\s*flow: secure\s+#", flow_secure), \
+        "the commented `flow: secure` line carries no one-line explanation"
+    prose = [l for l in lines if re.match(r"# [A-Z]", l) and re.search(r"secur", l, re.I)]
+    assert prose, "the template has no prose comment explaining the `security:` block"
+    repo_config = (repo / ".factory/config.yaml").read_text().splitlines()
+    for line in prose:
+        assert line in repo_config, f".factory/config.yaml lacks the template's comment {line!r}"
+
+    # ------------------------------------------------- the factory-ops skill, shipped and here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    slines = skill.splitlines()
+    assert any("secure" in line and ("--flow" in line or "flow:" in line) for line in slines), \
+        "the factory-ops skill doesn't cover choosing the `secure` flow"
+    assert any("secrets" in line and re.search(r"gate|fail", line, re.I) for line in slines), \
+        "the factory-ops skill doesn't cover reading a failed `secrets` gate"
+    assert any("guarded_paths" in line for line in slines), \
+        "the factory-ops skill doesn't cover reading a failed `guarded_paths` gate"
+    assert any("security" in line.lower() and re.search(r"APPROVE|CHANGES|threshold", line)
+               for line in slines), \
+        "the factory-ops skill doesn't cover reading a security review's outcome"
+    assert "guarded_paths" in (repo / ".claude/skills/factory-ops/SKILL.md").read_text(), \
+        ".claude/skills/factory-ops/SKILL.md is not the updated factory-ops template"
