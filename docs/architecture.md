@@ -357,7 +357,7 @@ Unsafe checkouts are left untouched. Once per distinct reason the worker logs `n
 
 ## Pull requests
 
-A factory PR leads with the human summary and keeps the longer evidence collapsed. Its body has this shape (the three opening lines and Acceptance tests block appear only when they apply, and there is one reviewer block per review step, in flow order):
+A factory PR leads with the human summary and keeps the longer evidence collapsed. Its body has this shape (the three opening lines, Messages during the run and Acceptance tests block appear only when they apply, and there is one reviewer block per review step, in flow order):
 
 ```markdown
 **Stacked** on DEPENDENCIES: merge those first. …
@@ -375,6 +375,7 @@ All N gates passed on CANDIDATE after N build attempts. …
 
 <details><summary>Gate table</summary> … </details>
 <details><summary>The task</summary> goal, non-goals, acceptance criteria, verification commands </details>
+<details><summary>Messages during the run (N)</summary> each message's send time, fate and text </details>
 <details><summary>Acceptance tests (test)</summary> tester report and red commands </details>
 <details><summary>Reviewer report (first-review)</summary> … </details>
 <details><summary>Reviewer report (second-review)</summary> … </details>
@@ -392,6 +393,7 @@ The parts, in order, come from:
 | `## Checks` | The factory | Gate results, build attempts, command and test counts, skipped gates and each review run's outcome |
 | Collapsed **Gate table** | The factory | The gate table, with detail lines shortened |
 | Collapsed **The task** | The factory | The contract's goal, non-goals, acceptance criteria and verification commands |
+| Collapsed **Messages during the run (N)**, when the current run has messages | The factory | Each board message's send time, delivery fate and text, capped at the collapsed-block limit |
 | Collapsed **Acceptance tests (NAME)**, when a test step committed tests | The tester | Its report, cleaned and capped, including the red commands and any commands that already passed |
 | One collapsed **Reviewer report (NAME)** per review step, in flow order | The reviewers | Each report's last draft only, cleaned and capped |
 | `---`, then the `<sub>` footer | The factory | Factory task and plan, flow and its steps, candidate and base, recorded cost, and the full-report pointer |
@@ -411,7 +413,7 @@ The verifier's whole report stays in its run record rather than being pasted int
 
 The verifier prompt asks for 1–5 What changed bullets and 0–6 What to check bullets; the factory allows up to 8 in the latter so a bounded summary can carry all the reviewers' findings. When bullets are omitted, the replacement reads `N more bullets: factory show ID --step STEP`. A capped report ends `… kept N of M characters: factory show ID --step STEP`.
 
-When the assembled body exceeds 60,000 characters, it shrinks in a fixed order: reviewer blocks shrink to 2,000 characters each, longest first; each reviewer block then becomes its `factory show` line; an Acceptance tests block shrinks and then becomes its pointer; The task becomes its pointer; then the gate table becomes its pointer; finally the whole body is capped if necessary.
+When the assembled body exceeds 60,000 characters, it shrinks in a fixed order: reviewer blocks shrink to 2,000 characters each, longest first; each reviewer block then becomes its `factory show` line; an Acceptance tests block shrinks and then becomes its pointer; Messages during the run becomes its `factory show` pointer; The task becomes its pointer; then the gate table becomes its pointer; finally the whole body is capped if necessary.
 
 **Fallback summary.** If the verifier's response cannot be parsed in the fixed shape (there is no readable What changed bullet), or the flow has no verify step, the factory writes the summary itself. The title is the contract goal shortened to 72 characters; What changed contains the goal and a count of changed files with up to 10 paths; What to check collects every reviewer's findings, labelled by step. There is no second verifier call. An unparseable verify run gets outcome `report (fallback)` instead of `report`; a verify-less flow has no verify run to label. The PR still opens with the fallback summary.
 
@@ -593,7 +595,7 @@ Before a promotion is merged, the maintainer also runs the **live smoke** by han
 - `/` — the board: what needs you, counts, running tasks and every plan. Every plan card starts closed with its status strip, accessible counts, cost and eligible actions in the summary; its single native toggle reveals every task in dependency order. Live plans stay first, finished plans keep their stable counted group, and **Search plans** links to `/plans`. Live refresh restores each card's open or closed state by its stable ID;
 - `/plans` — every plan doc, with its tasks' statuses, searchable by name, title, repository-relative path or defined task ID. Ordinary browsing folds unchanged, valid, fully finished plans into a counted group; a nonblank search reveals every match, including finished plans, and an ID-only match links to that task's anchor;
 - `/plans/NAME` — the plan rendered, with its contracts as task rows and their statuses, task ids and other plans linked, and a notice when the plan and the board disagree;
-- `/tasks/TASK` — the next step and note, contract, runs with reports, and the last 200 log lines;
+- `/tasks/TASK` — the next step and note, contract, runs with reports, and the last 200 log lines. While the task runs, its next-step panel has a **Tell the `<role>`** message box and the current run's message history with delivery fates; neither the box nor a send action is offered without a live run;
 - `/tasks/TASK/runs/RUN` — one agent run's transcript;
 - `/activity` — commands from the page with their output, and every task's log merged;
 - `/run?plan=…` and `/run?task=…` — what will run, the required cost cap and other limits, the exact command and the cost warning;
@@ -603,7 +605,7 @@ With **`land:` configured**, the board adds a land banner and a **Landing** sect
 
 **Plan pages read only discovered plan docs and render their text safely.** The `plans` globs find plan docs in the checkout, the same files `factory sync` loads. `/plans/NAME` looks NAME up among those docs' file stems, never treating a path in the URL as a file to read. `factory/web/markdown.py` renders a built-in Markdown subset; raw HTML is escaped and shown as text. Contract blocks become task rows with board statuses, while task ids and links to other discovered plans become links. A plan page doesn't refresh itself: it is read rather than watched, and reloading updates its statuses. When the checkout's plan and the board disagree, a notice explains the difference and Load plans runs `factory sync` to bring the board up to date with the changed plan.
 
-**The server only reads the board and every change is a `factory` command run as a job.** After the CLI's one startup migration open, each request reads through its own `file:PATH?mode=ro` SQLite connection, so the web application cannot write the board. Every change is `factory sync`, `factory status --refresh`, `factory abandon`, `factory requeue`, `factory clean`, `factory stop` or `factory run`, started detached in its own session. The command, output and result are recorded under `$FACTORY_HOME/web/jobs/NNNNNN/`. Jobs survive the server stopping, a restart finds them, and only the newest 200 directories are kept. The activity page lists the newest 50 of those retained commands with their output.
+**The server only reads the board and every change is a `factory` command run as a job.** After the CLI's one startup migration open, each request reads through its own `file:PATH?mode=ro` SQLite connection, so the web application cannot write the board. Every change is `factory sync`, `factory status --refresh`, `factory abandon`, `factory requeue`, `factory clean`, `factory stop`, `factory say` or `factory run`, started detached in its own session. The command, output and result are recorded under `$FACTORY_HOME/web/jobs/NNNNNN/`. Jobs survive the server stopping, a restart finds them, and only the newest 200 directories are kept. The activity page lists the newest 50 of those retained commands with their output.
 
 Safeguards mirror the fact that this is a local control surface, not a general web service:
 
@@ -614,6 +616,19 @@ Safeguards mirror the fact that this is a local control surface, not a general w
 **Loopback only.** There is no `--host` option. To reach another machine's board, tunnel with `ssh -L 8765:127.0.0.1:8765 HOST`, then open `http://127.0.0.1:8765/`.
 
 **WAL mode.** The board opens in WAL mode with a 30-second busy timeout, so the page's 2-second refreshes read alongside parallel runs without `database is locked`. Heartbeats and progress writes that still can't get the lock are skipped rather than ending a run. WAL needs a local filesystem, so `$FACTORY_HOME` must not live on a network share.
+
+---
+
+## Steering a run
+
+While a task runs, `factory say TASK "…"` — or the **Tell the `<role>`** message box on its web page, which runs the same command as a job — gets a message to the running agent before its next model call. `factory say` refuses a task that isn't on the board or isn't running, an empty message and one over 4,000 characters.
+
+- **The board.** Each message is a row in the board's `messages` table, tied to the run by the task's `started_at`, so `factory show`, the web page and the PR body all read the same rows and a message from an earlier run never reaches a later one. `factory show TASK` prints them under `## Messages this run` with what became of each.
+- **Delivery.** A middleware in every agent step asks the board before each model call, so a model call or a tool run in progress is never interrupted: the message arrives before the next model call after it, and one sent while no agent can take it waits for the run's next agent. Each message is added to the conversation state, so it stays in the conversation for the rest of that agent's run — the model sees it on that call and every later one, and a resumed build carries it. The transcript records a `said` event and the run log a `you said:` line.
+- **Later agents.** Every later agent step in the run gets the run's messages as a section at the end of its task message, each with its send time, the agent that received it and its text.
+- **Scope.** A message is guidance only: the contract still decides what is in scope. The reviewer reports work a message asked for outside the contract as a `[minor]` finding that names the message, not on its own a reason for `VERDICT: CHANGES`. The verifier names message-requested work under What to check. A message can redirect the work; it cannot change the task's acceptance criteria, non-goals or gates.
+- **The PR body.** A collapsed **Messages during the run (N)** block after The task lists each message's time, fate and text. When the body must shrink, that block becomes a `factory show TASK` pointer before The task does.
+- **Not delivered.** A message still waiting when the run ends, however it ends short of SIGKILL, is marked dropped and logged as not delivered; it is not kept for the next run. Delivered messages keep their delivery record. See [Pull requests](#pull-requests) for the message block's place in the body and its limits.
 
 ---
 
