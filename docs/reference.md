@@ -269,6 +269,7 @@ Use `factory init --no-skills` to skip the skills, and `factory init --force` to
 | `factory trace TASK [--role R] [--step S] [--attempt N] [--all]` | Per-step model time, tool time, context size, cached tokens, output and thinking tokens, cost, calls, largest results; `--step` filters by flow step |
 | `factory transcript TASK [--role R] [--step S] [--attempt N] [--all] [--full]` | Exactly what the model saw and did, with each step's thoughts above its text and tool calls; `--step` filters by flow step |
 | `factory show TASK [--role R] [--step S]` | Every step's report and stats, labelled with its flow, step, model and prompt version; `--step` filters by flow step. `--role human_review` shows the review brief a `changes_requested` rework gave the builder. `factory show TASK --role merge` shows a merged task's merge record. With `land:` configured, show reads the cached shared land records and adds a `## land` section after the task's fields when its current head has a record: state, reason, next step, age, blocked PRs, shared counts, writing board and check time |
+| `factory say TASK MESSAGE` / `factory say TASK -` | Steer a running task: the agent gets MESSAGE before its next model call as guidance, while the contract still decides what is in scope. `-` reads the message from standard input. It must be non-empty and at most 4,000 characters; a task that isn't running is refused. See [Steering a run](architecture.md#steering-a-run) |
 | `factory stats [--since DATE] [--until DATE] [--plan P] [--json]` | How the factory is doing over a window: outcomes, attempts, cost, gate failures, reworks, human edits and per-step measurements by flow, model and prompt version. See [Measuring the factory](#measuring-the-factory) |
 | `factory gates TASK [--ref R] [--base B] [--skip …]` | Deterministic gates only, in a throwaway worktree. The base defaults to the PR a stacked task is built on, else the default branch |
 | `factory requeue TASK…` | Put `failed` or `abandoned` tasks back to `queued` so the next plan run picks them up (refuses running, open-PR and merged tasks) |
@@ -310,7 +311,7 @@ Useful `run` flags:
 | `/` | The board: what needs you, counts, running tasks and every plan. Every plan starts closed, with its name, one square per task, counts, cost and available **Read the plan** and **Run plan** actions in the summary; toggle the summary to show every task in dependency order. Live plans come first and finished plans keep their counted group. **Search plans** in the Plans heading links to `/plans`. |
 | `/plans` | Search plan names, titles, repository-relative paths, or defined task IDs with `?q=…`; blank queries list every document and fold only fully merged or abandoned (held), unchanged, valid plans into a counted **Finished** group. Search reveals finished matches, and ID-only hits link to the task anchor. Whole-checkout totals, per-document counts and costs, and `Load plans` remain; invalid, changed, waiting-only, unloaded, and prose-only documents stay visible. |
 | `/plans/NAME` | The plan rendered, its contracts as task rows with their statuses, task ids and other plans linked, and a notice when the plan and the board disagree |
-| `/tasks/TASK` | The next step and note, contract, runs with their reports, and the last 200 log lines |
+| `/tasks/TASK` | The next step and note, contract, runs with their reports, and the last 200 log lines. While the task runs, the next-step panel has a **Tell the `<role>`** message box and the current run's messages with their delivery fates; the box is gone when no run is live |
 | `/tasks/TASK/runs/RUN` | One agent run's transcript |
 | `/activity` | Commands the page ran, with output, plus every task's log merged |
 | `/run?plan=…` or `/run?task=…` | The run form: what will run, the required cost cap, limits, the exact command and the cost warning |
@@ -324,6 +325,7 @@ Useful `run` flags:
 | Take off hold | `factory requeue TASK` |
 | Remove worktree | `factory clean TASK`, after confirmation |
 | Stop / Stop this run | `factory stop TASK` or `factory stop PLAN`, after confirmation |
+| Send (in a running task's **Tell the `<role>`** box) | `factory say TASK MESSAGE`, run as a quick job; it returns to the task page, whose message history then shows the message waiting, delivered or not delivered |
 | Run plan / Run again / Start run | Run plan and Run again open the form; Start run runs its displayed `factory run TARGET …` with the chosen limits |
 
 The command buttons' tooltips name their commands, and the run form displays its exact command before Start run. Quick actions return to the page with a job notice; Stop and Start run go to the activity page.
