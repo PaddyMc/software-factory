@@ -31,6 +31,7 @@ from langgraph.graph import END, StateGraph
 
 from . import agents, claims, flows, globs, tools
 from . import gates as G
+from . import security as S
 from . import github
 from . import prbody
 from . import verification
@@ -194,6 +195,8 @@ class State(TypedDict, total=False):
     selection: tuple[int, int, str]  # first-attempt candidates: total, passing, "selector" | "smallest diff"
     reviews: dict[str, str]  # review step name -> its report (one PR-body block per review step)
     review_outcomes: dict[str, str]  # review step name -> its run's verdict, in this attempt
+    security_reports: dict[str, str]  # security step name -> its report on this attempt's candidate
+    security_outcomes: dict[str, str]  # security step name -> its verdict, in this attempt
     verify: str
     summary: prbody.Summary
     outcome: str
@@ -363,7 +366,7 @@ class Pipeline:
         self.start_sha = opts.rework.old_candidate if opts.rework else base_sha
         self.test_sha: str | None = None
         self.passing_before: tuple[str, ...] = ()   # test commands that already pass at the base, if all do
-        # The flow's shape: [plan]? [test]? build+ (review | gates)* [verify]? (validated in flows.py).
+        # The flow's shape: [plan]? [test]? build+ (review | security | gates)* [verify]? (flows.py validates it).
         steps = opts.flow.steps
         self.plan_step = steps[0] if steps[0].kind == "plan" else None
         test_at = 1 if self.plan_step else 0
@@ -726,7 +729,8 @@ class Pipeline:
                     "feedback": KINDS[r.kind].no_change
                     if r else "The previous attempt produced no changes. Implement the task."}
         self.db.update(self.task.id, candidate_sha=sha)
-        return {"attempt": attempt, "sha": sha, "reviews": {}, "review_outcomes": {}, "gates_ran": False}
+        return {"attempt": attempt, "sha": sha, "reviews": {}, "review_outcomes": {},
+                "security_reports": {}, "security_outcomes": {}, "gates_ran": False}
 
     def _candidate_worktree(self, number: int, start: str) -> tuple[Path, object]:
         wt = self.opts.config.home_dir() / "worktrees" / f"{self.task.id}.c{number}"
@@ -826,7 +830,8 @@ class Pipeline:
             self.db.update(self.task.id, candidate_sha=sha)
             if "resume" in step.loop:
                 self.roles.resumes[step.name] = snapshots[chosen["number"]]
-            out = {"attempt": attempt, "sha": sha, "reviews": {}, "review_outcomes": {}, "gates_ran": True,
+            out = {"attempt": attempt, "sha": sha, "reviews": {}, "review_outcomes": {},
+                   "security_reports": {}, "security_outcomes": {}, "gates_ran": True,
                    "gates_ok": bool(passing), "gates": chosen["table"], "gates_pr": chosen["table_pr"],
                    "checks": chosen["checks"]}
             if selection is not None:
@@ -885,6 +890,37 @@ class Pipeline:
                     "feedback": fb}
         return node
 
+    def security_step(self, step: flows.Step):
+        """One security review: only its blocking findings go back to the builder."""
+        def node(s: State) -> State:
+            if self._no_build_changes(s["sha"]):
+                return {"verdict": "CHANGES"}
+            result = {}
+
+            def run():
+                # A human-review rework's brief is builder feedback, not a security finding or review brief.
+                out = self.roles.step(step, self.ctx({**s, "feedback": ""}))
+                verdict, outcome = S.verdict(out.text)
+                result.update(report=out.text, verdict=verdict, outcome=outcome)
+                return out, outcome, out.text, s["sha"]
+
+            self.role("security", "reviewing", s["attempt"], run, step=step.name)
+            report, verdict, outcome = result["report"], result["verdict"], result["outcome"]
+            who = "Security reviewer" if step.name == step.kind else f"Security reviewer `{step.name}`"
+            if verdict == "APPROVE":
+                fb = ""
+            elif outcome == "CHANGES (unparsed)":
+                capped = prbody.cap(report, prbody.BLOCK_LIMIT, f"factory show {self.task.id} --step {step.name}")
+                fb = f"{who}: the report had no findings section.\n\n{capped}"
+            else:
+                blocking = [finding.raw for finding in S.parse_findings(report) if finding.blocking]
+                fb = (f"{who} found {len(blocking)} blocking issue(s):\n\n" + "\n\n".join(blocking))
+            return {"verdict": verdict,
+                    "security_reports": {**s.get("security_reports", {}), step.name: report},
+                    "security_outcomes": {**s.get("security_outcomes", {}), step.name: outcome},
+                    "feedback": fb}
+        return node
+
     def _gates_once(self, s: State, attempt: int, wt: Path, sbx, sha: str, candidate: int | None = None):
         """Run and record the gates once, on either the task worktree or one candidate's worktree."""
         def run():
@@ -939,17 +975,24 @@ class Pipeline:
         return {name: prbody.cap(report, prbody.BLOCK_LIMIT, f"factory show {self.task.id} --step {name}")
                 for name, report in cleaned.items() if report}
 
+    def _cleaned_security(self, s: State) -> dict[str, str]:
+        reports = s.get("security_reports", {})
+        return {step.name: prbody.clean_report(reports.get(step.name, ""), "## Findings")
+                for step in self.opts.flow.steps if step.kind == "security"}
+
     def _changed_files(self, s: State) -> list[str]:
         return git(self.wt, "diff", "--name-only", f"{self.base_sha}..{s['sha']}").splitlines()
 
     def verify(self, s: State) -> State:
         step = self.verify_step
         reviews = self._capped_reviews(self._cleaned_reviews(s))
+        security_reports = self._capped_reviews(self._cleaned_security(s))
         summary = None
 
         def run():
             nonlocal summary
-            out = self.roles.step(step, self.ctx(s, gates=s["gates"], reviews=reviews))
+            reports = {**reviews, **security_reports}
+            out = self.roles.step(step, self.ctx(s, gates=s["gates"], reviews=reports))
             parsed = prbody.parse_summary(out.text)
             if parsed is not None:
                 summary = prbody.bound_summary(parsed, self.task.id, step.name)
@@ -1083,8 +1126,16 @@ class Pipeline:
         t = self.task
         flow = self.opts.flow
         review_steps = [step for step in flow.steps if step.kind == "review"]
+        security_steps = [step for step in flow.steps if step.kind == "security"]
         cleaned = self._cleaned_reviews(s)
+        cleaned_security = self._cleaned_security(s)
         pointers = {step.name: f"factory show {t.id} --step {step.name}" for step in review_steps}
+        security_pointers = {step.name: f"factory show {t.id} --step {step.name}" for step in security_steps}
+        guarded = [path for path in S.changed_guarded_paths(self.wt, self.base_sha, self.opts.config)
+                   if S.named_by_contract(t, path)]
+        security_findings = [(step.name, S.parse_findings(cleaned_security[step.name])) for step in security_steps]
+        security_visible = prbody.security_section(security_findings, guarded, S.PR_FINDINGS) \
+            if security_steps or guarded else ""
         tail = f"The planner's plan and every agent's full report: `factory show {t.id}`"
         marker = prbody.candidate_marker(s["sha"])
         summary = s.get("summary")
@@ -1094,7 +1145,10 @@ class Pipeline:
         check = "\n".join(f"- {bullet}" for bullet in summary.check) or "Nothing flagged."
         outcomes = s.get("review_outcomes", {})
         reviews = [(step.name, outcomes.get(step.name)) for step in review_steps]
-        checks = prbody.checks_paragraph(s.get("checks", []), reviews, s["sha"], s.get("attempt", 1))
+        security_outcomes = s.get("security_outcomes", {})
+        security_reviews = [(step.name, security_outcomes.get(step.name)) for step in security_steps]
+        checks = prbody.checks_paragraph(s.get("checks", []), reviews + security_reviews,
+                                         s["sha"], s.get("attempt", 1))
         if selection := s.get("selection"):
             total, passing, how = selection
             checks += f" Chosen from {total} candidates ({passing} passed the gates; {how})."
@@ -1109,6 +1163,13 @@ class Pipeline:
                     + prbody.demote(report) + "\n\n</details>")
 
         blocks = {step.name: review_block(step, prbody.BLOCK_LIMIT) for step in review_steps}
+
+        def security_block(step: flows.Step, limit: int) -> str:
+            report = prbody.cap(cleaned_security[step.name], limit, security_pointers[step.name])
+            return (f"<details><summary>Security report ({step.name})</summary>\n\n"
+                    + prbody.demote(report) + "\n\n</details>")
+
+        security_blocks = {step.name: security_block(step, prbody.BLOCK_LIMIT) for step in security_steps}
         gate_block = ("<details><summary>Gate table</summary>\n\n"
                       + prbody.demote("## Gates\n\n" + s.get("gates_pr", "")) + "\n\n</details>")
         task_report = prbody.cap(prbody.demote(prbody.task_text(t)), prbody.BLOCK_LIMIT, f"factory show {t.id}")
@@ -1150,22 +1211,31 @@ class Pipeline:
                 *([KINDS[r.kind].body_line(r)] if (r := self.opts.rework) else []),
                 "## What changed\n\n" + changed,
                 "## What to check\n\n" + check,
+                *([security_visible] if security_visible else []),
                 "## Checks\n\n" + checks,
                 gate_block,
                 task_block,
                 *([message_block] if run_messages else []),
                 *([test_block] if test_report else []),
                 *blocks.values(),
+                *security_blocks.values(),
                 "---\n\n" + end + ("\n\n" + marker if with_marker else ""),
             ])
 
         longest = sorted(review_steps, key=lambda step: len(cleaned[step.name]), reverse=True)
+        security_longest = sorted(security_steps, key=lambda step: len(cleaned_security[step.name]), reverse=True)
 
         def shrink(step: flows.Step) -> None:
             blocks[step.name] = review_block(step, SHRUNK_LIMIT)
 
         def replace(step: flows.Step) -> None:
             blocks[step.name] = f"Reviewer report ({step.name}): `{pointers[step.name]}`"
+
+        def shrink_security(step: flows.Step) -> None:
+            security_blocks[step.name] = security_block(step, SHRUNK_LIMIT)
+
+        def replace_security(step: flows.Step) -> None:
+            security_blocks[step.name] = f"Security report ({step.name}): `{security_pointers[step.name]}`"
 
         def shrink_test() -> None:
             nonlocal test_block
@@ -1188,7 +1258,9 @@ class Pipeline:
             gate_block = f"Gate table: `factory show {t.id} --step gates`"
 
         steps = [*(lambda step=step: shrink(step) for step in longest),
+                 *(lambda step=step: shrink_security(step) for step in security_longest),
                  *(lambda step=step: replace(step) for step in longest),
+                 *(lambda step=step: replace_security(step) for step in security_longest),
                  *([shrink_test, replace_test] if test_report else []),
                  *([replace_messages] if run_messages else []), replace_task, replace_gates]
 
@@ -1205,9 +1277,11 @@ class Pipeline:
 
     def graph(self):
         g = StateGraph(State)
-        # The post-build steps (review steps and the gates step, in flow order) get one node each;
-        # the review nodes are prefixed so a custom step name can never collide with a fixed one.
-        post = [f"review-{s.name}" if s.kind == "review" else "gates" for s in self.post_steps]
+        # The post-build steps (review/security steps and the gates step, in flow order) get one node
+        # each; agent nodes are prefixed so a custom step name can never collide with a fixed one.
+        post = [f"{s.kind}-{s.name}" if s.kind in ("review", "security") else "gates" for s in self.post_steps]
+        gate_at = next(i for i, step in enumerate(self.post_steps) if step.kind == "gates")
+        security_before_gates = any(step.kind == "security" for step in self.post_steps[:gate_at])
         after = dict(zip([s.name for s in self.post_steps], post))
         for name in ("resolve", "rework", "attempt", "gates", "pr", "answer", "fail"):
             g.add_node(name, getattr(self, name))
@@ -1220,6 +1294,8 @@ class Pipeline:
         for step in self.post_steps:
             if step.kind == "review":
                 g.add_node(after[step.name], self.review_step(step))
+            elif step.kind == "security":
+                g.add_node(after[step.name], self.security_step(step))
         if self.verify_step:
             g.add_node("verify", self.verify)
             g.add_edge("verify", "pr")
@@ -1229,8 +1305,7 @@ class Pipeline:
         more = lambda s: s["attempt"] < self.opts.max_attempts and not s.get("stuck")
         # A flow may put the gates step before some review steps; on pass the gates node routes on
         # to the next post step (or verify/pr when it is last), never past the remaining reviewers.
-        gates_at = next(i for i, s in enumerate(self.post_steps) if s.kind == "gates")
-        next_after_gates = post[gates_at + 1] if gates_at + 1 < len(post) else (
+        next_after_gates = post[gate_at + 1] if gate_at + 1 < len(post) else (
             "verify" if self.verify_step else "pr")
 
         def attempt_next(s):
@@ -1241,13 +1316,14 @@ class Pipeline:
             return (("attempt" if more(s) else "fail") if self._no_build_changes(s["sha"]) else post[0])
 
         g.add_conditional_edges("attempt", attempt_next)
-        g.add_conditional_edges("resolve", lambda s: "gates" if s["verdict"] == "APPROVE"
+        g.add_conditional_edges("resolve", lambda s: post[0] if s["verdict"] == "APPROVE" and security_before_gates
+                                else "gates" if s["verdict"] == "APPROVE"
                                 else post[0] if not s["verdict"]
                                 else ("attempt" if more(s) else "fail"))
         g.add_conditional_edges("gates", lambda s, nxt=next_after_gates: nxt if s["gates_ok"]
                                 else ("attempt" if more(s) else "fail"))
         for i, step in enumerate(self.post_steps):
-            if step.kind != "review":
+            if step.kind not in ("review", "security"):
                 continue
             nxt = post[i + 1] if i + 1 < len(post) else ("verify" if self.verify_step else "pr")
             g.add_conditional_edges(after[step.name],

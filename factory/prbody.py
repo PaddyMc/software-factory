@@ -260,6 +260,27 @@ def checks_paragraph(checks: list[Check], reviews: list[tuple[str, str | None]],
     return " ".join(sentences)
 
 
+def security_section(reports: Iterable[tuple[str, list]], guarded_paths: Iterable[str] = (), limit: int = 20) -> str:
+    """The PR's visible security findings, capped independently of its collapsed full reports."""
+    guarded = list(guarded_paths)
+    findings = [finding for _, report_findings in reports for finding in report_findings]
+    lines = []
+    if guarded:
+        paths = ", ".join(f"`{path}`" for path in guarded)
+        lines.append(f"- Guarded paths named by the contract: {paths}")
+    for finding in findings[:limit]:
+        severity = finding.severity or "unrated"
+        confidence = finding.confidence or "unrated"
+        location = finding.location or "security report"
+        lines.append(shorten(f"- [{severity}] [confidence: {confidence}] {location} — {finding.title}", 300))
+    if len(findings) > limit:
+        rest = len(findings) - limit
+        lines.append(f"- … {rest} more finding{'' if rest == 1 else 's'} not shown.")
+    if not lines:
+        lines.append("Nothing flagged.")
+    return "## Security\n\n" + "\n".join(lines)
+
+
 def demote(text: str) -> str:
     """Move markdown headings down two levels, without touching fenced code."""
     result = []

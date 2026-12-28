@@ -20,8 +20,10 @@ TEST = ('import unittest\n'
         '        self.assertTrue(Path("src/greet.txt").read_text().startswith("hello"))\n')
 
 
-def scripts(review_verdicts: list[str], greeting: str = "hello") -> dict[str, list]:
-    """Build role scripts; an empty review verdict means a report without a VERDICT line."""
+def scripts(review_verdicts: list[str], greeting: str = "hello",
+            security_reports: list[str] = ()) -> dict[str, list]:
+    """Build role scripts; an empty review verdict means a report without a VERDICT line, and an
+    empty security report means the all-clear `None.` findings."""
     return {
         "PLANNER": [call("list_dir", path="."), AIMessage("**Files**: src/greet.txt, crates/e2e/tests/greet.rs\n**Steps**: write them")],
         "TESTER": [call("write_file", path="tests/test_greet.py", content=TEST), AIMessage(
@@ -35,12 +37,13 @@ def scripts(review_verdicts: list[str], greeting: str = "hello") -> dict[str, li
             AIMessage("Wrote the greeting and e2e test.\nRESULT: DONE"),
         ],
         "REVIEWER": [call("git_diff", stat=True), "VERDICT"],
-        "SECURITY": [call("git_diff", stat=True), AIMessage("## Findings\n\nNone.\n")],
+        "SECURITY": [call("git_diff", stat=True), "FINDINGS"],
         "SELECTOR": [call("list_dir", path="."), "CHOICE"],
         "VERIFIER": [call("read_file", path="src/greet.txt"), AIMessage(
             "TITLE: Adds the greeting\n\n## What changed\n- src/greet.txt says hello\n\n"
             "## What to check\n- the greeting is the one the contract asks for\n")],
         "_verdicts": list(review_verdicts),
+        "_findings": list(security_reports),   # one report per security run, in run order
         "_choices": [],          # the numbers the fake selector reports; empty = a report with no CHOICE line
         "_calls": [],
     }
@@ -73,6 +76,9 @@ class ScriptedModel(BaseChatModel):
         step = sum(isinstance(m, AIMessage) for m in messages)
         script = self.plays[role]
         msg = script[min(step, len(script) - 1)]
+        if msg == "FINDINGS":
+            msg = AIMessage(self.plays["_findings"].pop(0) if self.plays.get("_findings") else
+                            "## Findings\n\nNone.\n")
         if msg == "VERDICT":
             v = self.plays["_verdicts"].pop(0) if self.plays["_verdicts"] else "APPROVE"
             if v:
