@@ -260,6 +260,44 @@ Do not move `dev` between starting the smoke and merging its promotion PR: the s
 
 This repository's [`.github/workflows/live-smoke.yml`](.github/workflows/live-smoke.yml) is an example for other projects: it is manual-only, checks out the ref on which it was started, uses a throwaway `$FACTORY_HOME`, and runs the shipped bench cases with the pinned models. Copy and adapt its case inputs and required secret when setting up another trunk.
 
+## Run the tag gate
+
+The **tag gate** proves a release path with real models, not scripted ones. It materializes the shipped **notes** project — a small notes REST app with **three tasks** — and drives `factory sync`, `factory run`, `factory land` (the real lander) and `factory promote` against a local origin and a local GitHub stand-in. It then merges the dev → main **promotion PR** and runs **hidden checks** on main's head; those checks are never given to the agents.
+
+A local run needs the **configured models' provider keys** in the environment. On this repository that key is `OPENROUTER_API_KEY`; export it before running. It also needs **bwrap** (bubblewrap) for the sandbox and **node** for the JavaScript checks, alongside git and Python.
+
+```bash
+factory tag-gate
+factory tag-gate --max-cost 12 --out /tmp/tag-gate
+factory tag-gate --dry-run
+```
+
+The total board spend cap is **$10** by default; `--max-cost USD` changes it. `--dry-run` materializes and validates the project and prints its steps, models and budget without calling a model. The run directory defaults to `$FACTORY_HOME/tag-gate/TIMESTAMP/`; `--out DIR` chooses it. A real run leaves **`summary.md`** there — pass/fail, the failed step, per-task status, lander verdicts, spend and hidden-check results — plus machine-readable `summary.json` and the step **`logs/`** in `logs/`. Read the summary first on a failure, then that step's log. See [The tag gate](docs/architecture.md#the-tag-gate) for the pass rule and timeout.
+
+On GitHub the `tag gate` workflow runs on **every push to `main`**. To run it by hand on another branch:
+
+```bash
+gh workflow run tag-gate.yml --ref dev
+gh workflow run tag-gate.yml --ref dev -f max_cost=12
+```
+
+The run's **job summary** shows the result, and the **`tag-gate` artifact** contains the whole run directory, including both summaries and the logs.
+
+Tag a release **in this order**:
+
+1. Merge the **promotion PR** into `main`.
+2. Wait for **`tag gate`** to pass on **main's head** (the push starts it; you can also start it with `gh workflow run tag-gate.yml --ref main`).
+3. Tag **that commit** and push the tag:
+
+   ```bash
+   git tag -a v0.2.0 <main-head-sha> -m "Software factory v0.2.0"
+   git push origin refs/tags/v0.2.0
+   ```
+
+4. If the tag was pushed before the gate passed, wait for the pass and then **re-run the release workflow** (`gh run rerun RUN_ID`). `release.yml` refuses to publish until the tagged commit has a successful `tag gate` check.
+
+The **live smoke** is different: it starts only by hand and runs small `factory bench` cases with real models, but never lands or promotes.
+
 ## Where things live
 
 The state is local to your machine, in `$FACTORY_HOME`. That defaults to `~/.local/share/factory/<name>`, where `<name>` is `name` in `.factory/config.yaml` (the repository's directory name by default).
