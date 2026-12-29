@@ -336,42 +336,94 @@ def _thought_entry(event: dict, ordinal: int) -> ThoughtEntry:
                         reply_excerpt=_reply_excerpt(event))
 
 
+@dataclass
+class _ThoughtPosition:
+    """The first unread byte and the AI-turn count before it in one transcript."""
+    transcript: Path
+    offset: int = 0
+    turn: int = 0
+
+
+class ThoughtCursor:
+    """Incrementally read a task timeline, retaining each run's unterminated trailing line."""
+
+    def __init__(self, db: DB, task_id: str, *, role: str | None = None, step: str | None = None,
+                 attempt: int | None = None):
+        self.db, self.task_id = db, task_id
+        self.role, self.step, self.attempt = role, step, attempt
+        self.positions: dict[int, _ThoughtPosition] = {}
+
+    def read(self, *, final: bool = False) -> list[ThoughtRun]:
+        """Return only entries not consumed by earlier reads, discovering runs on every call.
+
+        A final drain also accepts an unterminated JSON record from a run whose worker is gone.
+        """
+        groups = []
+        for run in sorted(self.db.runs(self.task_id), key=lambda row: row["id"]):
+            run_role = str(run["role"] or "")
+            run_step = str(run["step"] or run_role)  # runs recorded before step names use their role
+            if self.role is not None and run_role != self.role:
+                continue
+            if self.step is not None and run_step != self.step:
+                continue
+            if self.attempt is not None and run["attempt"] != self.attempt:
+                continue
+            if not run["transcript"]:
+                continue
+            path = Path(run["transcript"])
+            position = self.positions.get(run["id"])
+            first = position is None or position.transcript != path
+            if first:
+                position = _ThoughtPosition(path)
+                self.positions[run["id"]] = position
+            common = dict(run_id=run["id"], role=run_role, step=run_step, attempt=run["attempt"],
+                          transcript=path)
+            try:
+                # Unchanged files need not even be opened; in particular, idle polls never reread history.
+                if path.stat().st_size == position.offset:
+                    continue
+                with path.open("rb") as f:
+                    f.seek(position.offset)
+                    data = f.read()
+            except OSError:
+                # A run can be wired to its path before the writer creates it. Announce that once, then retry it.
+                if first:
+                    groups.append(ThoughtRun(**common, missing=True))
+                continue
+
+            # An active writer's last value is not committed until its newline arrives. Leave its first byte
+            # unread so a later poll can reread that line, including when valid JSON arrives before its newline.
+            consumed = data.rfind(b"\n") + 1 if run["outcome"] is None and not final else len(data)
+            raw_records = data[:consumed].split(b"\n")
+            position.offset += consumed
+            entries = []
+            turn = position.turn
+            for raw in raw_records:
+                if not raw.strip():
+                    continue
+                try:
+                    event = json.loads(raw.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict) or event.get("type") != "ai":
+                    continue
+                turn += 1
+                entry = _thought_entry(event, turn)
+                # Before thoughts were recorded, AI replies have neither text nor a positive token count.
+                if not entry.thought.strip() and entry.thinking_tokens == 0:
+                    continue
+                entries.append(entry)
+            position.turn = turn
+            if entries:
+                groups.append(ThoughtRun(**common, entries=tuple(entries)))
+        return groups
+
+
 def thought_timeline(db: DB, task_id: str, *, role: str | None = None, step: str | None = None,
-                     attempt: int | None = None) -> list[ThoughtRun]:
-    """Read one task's saved thoughts in run and transcript order, scoped by the task's own run rows."""
-    groups = []
-    for run in sorted(db.runs(task_id), key=lambda row: row["id"]):
-        run_role = str(run["role"] or "")
-        run_step = str(run["step"] or run_role)  # runs recorded before step names use their role
-        if role is not None and run_role != role:
-            continue
-        if step is not None and run_step != step:
-            continue
-        if attempt is not None and run["attempt"] != attempt:
-            continue
-        if not run["transcript"]:
-            continue
-        path = Path(run["transcript"])
-        common = dict(run_id=run["id"], role=run_role, step=run_step, attempt=run["attempt"], transcript=path)
-        try:
-            records = transcript_records(path, active=run["outcome"] is None, skip_invalid=True)
-        except OSError:
-            groups.append(ThoughtRun(**common, missing=True))
-            continue
-        entries = []
-        turn = 0
-        for event in records:
-            if event.get("type") != "ai":
-                continue
-            turn += 1
-            entry = _thought_entry(event, turn)
-            # Before thoughts were recorded, AI replies have neither text nor a positive token count.
-            if not entry.thought.strip() and entry.thinking_tokens == 0:
-                continue
-            entries.append(entry)
-        if entries:
-            groups.append(ThoughtRun(**common, entries=tuple(entries)))
-    return groups
+                     attempt: int | None = None, _cursor: ThoughtCursor | None = None) -> list[ThoughtRun]:
+    """Read a task's thoughts in run and transcript order, optionally acquiring follow positions as it reads."""
+    cursor = _cursor or ThoughtCursor(db, task_id, role=role, step=step, attempt=attempt)
+    return cursor.read()
 
 
 def render_transcript(path: Path, full: bool = False, limit: int = 2000, *, active: bool = False) -> str:

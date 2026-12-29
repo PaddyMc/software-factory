@@ -1467,15 +1467,7 @@ def cmd_trace(a) -> int:
     return 0
 
 
-def cmd_thoughts(a) -> int:
-    db = _db()
-    if db.task(a.task_id) is None:
-        print(f"unknown task {a.task_id}", file=sys.stderr)
-        return 1
-    groups = observe.thought_timeline(db, a.task_id, role=a.role, step=a.step, attempt=a.attempt)
-    if not groups:
-        print(f"no thoughts for {a.task_id}")
-        return 0
+def _print_thought_groups(task_id: str, groups, *, flush: bool = False) -> None:
     for index, group in enumerate(groups):
         if index:
             print()
@@ -1497,7 +1489,55 @@ def cmd_thoughts(a) -> int:
                 print("tools: " + ", ".join(entry.tool_names))
             elif entry.reply_excerpt:
                 print("reply: " + entry.reply_excerpt)
-        print(f"factory transcript {a.task_id} --run-id {group.run_id} --full")
+        print(f"factory transcript {task_id} --run-id {group.run_id} --full")
+    if flush and groups:
+        sys.stdout.flush()
+
+
+def _follow_thoughts(db, a) -> int:
+    cursor = observe.ThoughtCursor(db, a.task_id, role=a.role, step=a.step, attempt=a.attempt)
+    shown = False
+    try:
+        # The reader records positions before returning the snapshot, so an append just after this
+        # read is picked up by the first poll rather than skipped by seeking to the current EOF.
+        groups = observe.thought_timeline(db, a.task_id, role=a.role, step=a.step, attempt=a.attempt,
+                                         _cursor=cursor)
+        while True:
+            if groups:
+                shown = True
+                _print_thought_groups(a.task_id, groups, flush=True)
+            row = db.task(a.task_id)
+            following = row is not None and (
+                row["status"] == "queued"
+                or (row["status"] in ACTIVE and not observe.liveness(row)))
+            if not following:
+                # Completion and a dead worker can coincide with the last append or a newly visible run.
+                groups = cursor.read(final=True)
+                if groups:
+                    shown = True
+                    _print_thought_groups(a.task_id, groups, flush=True)
+                break
+            time.sleep(0.5)
+            groups = cursor.read()
+    except KeyboardInterrupt:
+        return 0
+    if not shown:
+        print(f"no thoughts for {a.task_id}")
+    return 0
+
+
+def cmd_thoughts(a) -> int:
+    db = _db()
+    if db.task(a.task_id) is None:
+        print(f"unknown task {a.task_id}", file=sys.stderr)
+        return 1
+    if a.follow:
+        return _follow_thoughts(db, a)
+    groups = observe.thought_timeline(db, a.task_id, role=a.role, step=a.step, attempt=a.attempt)
+    if not groups:
+        print(f"no thoughts for {a.task_id}")
+        return 0
+    _print_thought_groups(a.task_id, groups)
     return 0
 
 
@@ -2403,6 +2443,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--role", choices=ROLES)
     s.add_argument("--attempt", type=int)
     s.add_argument("--step", help="only runs of this flow step")
+    s.add_argument("-f", "--follow", action="store_true", help="keep printing replies until the task ends")
     s.set_defaults(fn=cmd_thoughts)
 
     s = sub.add_parser("transcript", help="full agent transcript (every message, tool call and result)")
