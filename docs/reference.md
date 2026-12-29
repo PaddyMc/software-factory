@@ -336,7 +336,7 @@ Useful `run` flags:
 
 The command buttons' tooltips name their commands, and the run form displays its exact command before Start run. Quick actions return to the page with a job notice; Stop and Start run go to the activity page.
 
-Commands run as detached jobs under `$FACTORY_HOME/web/jobs/` that survive `factory web` stopping; a restart finds them, and only the newest 200 are kept. Live pages refresh every 2 seconds, and every page works without JavaScript. A thought timeline refreshes only while one of its task's runs is unfinished, keeps expanded long thoughts by a run-and-reply key across handoffs, and stops after the final run. The page is loopback-only; its safeguards are described in [architecture](architecture.md#the-web-page).
+Commands run as detached jobs under `$FACTORY_HOME/web/jobs/` that survive `factory web` stopping; a restart finds them, and only the newest 200 are kept. Live pages refresh every 2 seconds, and every page works without JavaScript. A thought timeline refreshes while its task has an active status and a live worker, including between agent runs, keeps expanded long thoughts by a run-and-reply key across handoffs, and stops when the task ends or its worker is gone. The page is loopback-only; its safeguards are described in [architecture](architecture.md#the-web-page).
 
 ---
 

@@ -4,7 +4,7 @@
 - Rendered chronological run and turn context, intersecting GET filters with clearable selections, escaped thought text and tool/reply context, empty and missing-transcript states, and exact `#turn-N` transcript links.
 - Added run-and-reply thought fold IDs, preserved transcript folds, and made live refresh adopt the fetched page's polling setting so finished timelines stop refreshing.
 - Kept refresh tied to task and worker liveness through the gap between agent runs, bounded openings with a whitespace or hard cut when no suitable newline exists, and covered both cases with request regressions.
-- Updated the README, reference and architecture documentation, plus timeline styling.
+- Updated the README, reference and architecture documentation, plus timeline styling, and aligned the polling prose with active-status/live-worker behavior through handoffs and after worker loss.
 
 Files: `factory/web/views.py`, `factory/web/server.py`, `factory/web/static/app.js`, `factory/web/static/app.css`, `tests/test_web.py`, `README.md`, `docs/reference.md`, `docs/architecture.md`, this session log.
 
