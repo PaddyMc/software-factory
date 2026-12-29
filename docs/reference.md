@@ -201,6 +201,29 @@ A fine-grained token scoped to the repository needs Contents and Pull requests: 
 
 ---
 
+### A custom OpenAI-compatible endpoint
+
+`openai:` models use any OpenAI-compatible API when `OPENAI_BASE_URL` is set. No other setting is needed. For Ollama Cloud:
+
+```bash
+export OPENAI_BASE_URL=https://ollama.com/v1
+export OPENAI_API_KEY=...            # the endpoint's key, here an Ollama API key
+```
+
+Then give every role an `openai:` model by the endpoint's own name for it, in `.factory/config.yaml` or for one run with `--model`:
+
+```yaml
+models:
+  plan: "openai:gpt-oss:120b"        # everything after the first colon is the model name
+  build: "openai:gpt-oss:120b"
+```
+
+A role left out keeps its own model and still needs that provider's key.
+
+- **One endpoint.** The URL applies to every `openai:` model, so a run can't mix OpenAI's API with another endpoint. `openrouter:` and `anthropic:` models are unaffected.
+- **No prices.** Costs show `-`, and `--max-cost` and `--budget` don't count this usage. Set a spending limit with the provider.
+- **Tools.** The model must support tool calling. Match `--parallel` to the number of concurrent requests your plan allows.
+
 ## Task contracts
 
 A plan carries a fenced `yaml` list. Each item has **exactly** these 8 keys; status lives in the database, never in the plan:
