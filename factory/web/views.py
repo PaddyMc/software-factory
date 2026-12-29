@@ -1428,9 +1428,15 @@ def _timeline_thought(group, entry, task_id: str) -> str:
     if entry.thought.strip():
         text = entry.thought
         body = f"<p>{esc(text)}</p>"
-        split = text.find("\n", 400) if len(text) > 400 else -1
-        if split >= 0:
-            rest = text[split + 1:].strip()
+        if len(text) > 400:
+            split = text.find("\n", 400)
+            if split < 0 or split > 600:
+                opening = text[:600]
+                split = next((index for index in range(len(opening) - 1, -1, -1)
+                              if opening[index].isspace()), -1)
+                if split < 0:
+                    split = 600
+            rest = text[split:].strip()
             if rest:
                 opening = text[:split].rstrip() + "…"
                 # The run id is part of the fold key: reply numbers restart in every run.
@@ -1468,6 +1474,8 @@ def thoughts(db: DB, home: Path, project: str, port: int | None, task_id: str,
              filters: dict[str, str] | None = None, plan_links: dict[str, str] | None = None) -> str:
     selected = {name: (filters or {}).get(name, "") for name in ("role", "step", "attempt")}
     row = db.task(task_id)
+    if row is None:
+        return error_page(project, home, port, "Page not found.", f"{task_id} isn't on this board")
     contract = db.contract(task_id)
     runs = db.runs(task_id)
     roles = [run["role"] for run in runs]
@@ -1514,7 +1522,7 @@ def thoughts(db: DB, home: Path, project: str, port: int | None, task_id: str,
             content += (f'<p class="thought-missing">Run {group.run_id}: transcript unavailable or unreadable; '
                         'no thoughts from it are shown.</p>')
     content += "\n</section>\n"
-    refresh = 2 if any(run["ended_at"] is None for run in runs) else None
+    refresh = 2 if row["status"] in ACTIVE and pid_alive(row["pid"]) else None
     return _page(f"{task_id}, Thoughts", project, home, port, content, refresh=refresh)
 
 

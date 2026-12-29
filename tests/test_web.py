@@ -1302,13 +1302,21 @@ def test_thought_timeline_refreshes_across_runs_and_stops(home, repo):
     db = open_db(home)
     db.finish_run(first, "committed")
     db.update("tl-live-t01", status="reviewing")
+    db.close()
+
+    # between agents no run is open yet, but the live task must not stop polling
+    status, _, body = _get(app, "/tasks/tl-live-t01/thoughts")
+    assert status == 200
+    assert '<main class="wrap" data-refresh="2">' in body
+
+    db = open_db(home)
     second = db.start_run("tl-live-t01", "review", 1, step="review")
     opening_two, rest_two = "w" * 600, "b" * 300
     _write_transcript(db, home, "tl-live-t01", second, [
         _ai(1, "2026-12-02T09:10:00.000+00:00", "Reviewing.",
             reasoning="The reviewer turn-one thought."),
         _ai(2, "2026-12-02T09:10:05.000+00:00", "Still reviewing.",
-            reasoning=opening_two + "\n" + rest_two),
+            reasoning=opening_two + rest_two),       # no newline: still fold after a bounded opening
     ])
     db.close()
     status, _, body = _get(app, "/tasks/tl-live-t01/thoughts")
