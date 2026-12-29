@@ -7,6 +7,7 @@
   const banner = document.querySelector(".banner");
   let timer = null;
   let refreshing = false;
+  let polling = true;
 
   function clock(date) {
     return [date.getHours(), date.getMinutes(), date.getSeconds()]
@@ -143,7 +144,7 @@
 
   function schedule(seconds) {
     window.clearTimeout(timer);
-    if (!document.hidden) timer = window.setTimeout(() => refresh(seconds), seconds * 1000);
+    if (polling && !document.hidden) timer = window.setTimeout(() => refresh(seconds), seconds * 1000);
   }
 
   async function refresh(seconds) {
@@ -167,6 +168,14 @@
       if (editing()) return;
       const state = snapshot();
       main.replaceChildren(...replacement.childNodes);
+      const nextSeconds = Number.parseFloat(replacement.dataset.refresh);
+      if (Number.isFinite(nextSeconds) && nextSeconds > 0) {
+        seconds = nextSeconds;
+        main.dataset.refresh = replacement.dataset.refresh;
+      } else {
+        polling = false;
+        main.removeAttribute("data-refresh");
+      }
       restore(state);
       formatTimes(main);
       setupCopy(main);
@@ -193,7 +202,7 @@
         if (document.hidden) {
           window.clearTimeout(timer);
           indicator("paused", "Paused");
-        } else {
+        } else if (polling) {
           live();
           refresh(seconds);
         }

@@ -63,6 +63,8 @@ def _board(home, contracts=(), plan=PLAN):
 
 
 def _at(seconds):
+    if isinstance(seconds, str):       # a test can also name its recorded time exactly
+        return seconds
     base = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
     return (base + dt.timedelta(seconds=seconds)).isoformat(timespec="milliseconds")
 
@@ -944,6 +946,408 @@ def test_a_half_written_transcript_line_is_skipped(home, repo):
     assert result in body
     assert filler not in body
     assert body.count('id="t-1-') == 1
+
+
+# -------------------------------- a task-wide thought timeline (thought-timeline-t03)
+
+
+def _timeline_board(home):
+    """tl-t01's five finished runs: the strict flow's tester, a build retry on a named flow step,
+    a reviewer on attempt zero that shared no text, a build turn with no action to show, and a
+    run whose transcript file never appeared. Plus a task whose only reply predates recorded
+    thoughts, and one that has yet to record a run."""
+    task = "tl-t01"
+    long_thought = "The tester second thought opens the long way.\n\n" + "z" * 400
+    long_reply = "Start of the tester reply.\n   with   folded\n\nspaces\n" + "y" * 190
+    db = _board(home, [_contract(task), _contract("tl-silent-t01"), _contract("tl-fresh-t01")])
+
+    tester = db.start_run(task, "test", 1, step="test")
+    _write_transcript(db, home, task, tester, [
+        _system(0, "SECRET-SYSTEM-PROMPT"),
+        _human(1, "SECRET-TASK-MESSAGE"),
+        _ai(1, "2026-12-02T09:00:03.000+00:00", "TESTER-REPLY-WITH-TOOLS",
+            reasoning="The tester first thought reads the failing test.", think=152,
+            calls=[("read_file", {"path": "SECRET-TOOL-ARGS"})]),
+        _tool("2026-12-02T09:00:04.000+00:00", "read_file", "SECRET-TOOL-RESULT"),
+        _ai(2, "2026-12-02T09:00:05.000+00:00", long_reply, reasoning=long_thought),
+    ])
+    db.finish_run(tester, "committed")
+
+    builder = db.start_run(task, "build", 2, step="implement")
+    _write_transcript(db, home, task, builder, [
+        _ai(3, "2026-12-02T09:15:17.000+00:00", "I will fix the parser.",
+            reasoning="The builder turn-three thought, first paragraph.\n\nIts second paragraph follows.",
+            think=318, calls=[("read_file", {"path": "SECRET-TOOL-ARGS"}),
+                              ("grep", {"pattern": "SECRET-TOOL-ARGS"})]),
+        _ai(4, "2026-12-02T09:05:00.000+00:00", "Done for this turn.",   # earlier clock, later line
+            reasoning="The builder turn-four thought was appended last."),
+    ])
+    db.finish_run(builder, "committed")
+
+    reviewer = db.start_run(task, "review", 0, step="review")
+    _write_transcript(db, home, task, reviewer, [
+        _ai(1, "2026-12-02T09:20:00.000+00:00", "The reviewer reply.", reasoning="", think=121),
+    ])
+    db.finish_run(reviewer, "APPROVE")
+
+    quiet = db.start_run(task, "build", 1, step="build")
+    _write_transcript(db, home, task, quiet, [
+        _ai(1, "2026-12-02T09:25:00.000+00:00", "",
+            reasoning="The quiet run thought had no action to show."),
+    ])
+    db.finish_run(quiet, "committed")
+
+    absent = db.start_run(task, "review", 2, step="review")
+    db.conn.execute("UPDATE runs SET transcript=? WHERE id=?",
+                    (str(home / "transcripts" / task / "absent.jsonl"), absent))
+    db.conn.commit()
+    db.finish_run(absent, "APPROVE")
+
+    legacy = db.start_run("tl-silent-t01", "build", 1, step="build")
+    _write_transcript(db, home, "tl-silent-t01", legacy, [
+        _system(0, "prompt"),
+        _ai(1, "2026-12-02T09:45:00.000+00:00", "A reply from before thoughts were recorded."),
+    ])
+    db.finish_run(legacy, "committed")
+    db.close()
+    return {"tester": tester, "builder": builder, "reviewer": reviewer, "quiet": quiet,
+            "absent": absent, "reply": long_reply}
+
+
+def _region(body, later, earlier=None):
+    """The markup from the previous entry's thought through this one's, so one entry is asserted
+    together with whatever labels the page renders beside it."""
+    start = 0 if earlier is None else body.index(earlier) + len(earlier)
+    return body[start:body.index(later) + len(later)]
+
+
+def _filter_options(page, field):
+    """One filter's (value, selected) option pairs, as the submitted URL would carry them."""
+    select = re.search(rf'<select[^>]*\bname="{field}"[^>]*>(.*?)</select>', page, re.S)
+    assert select, field
+    options = []
+    for attrs, text in re.findall(r"<option\b([^>]*)>([^<]*)</option>", select.group(1)):
+        value = re.search(r'value="([^"]*)"', attrs)
+        options.append((value.group(1) if value else text, "selected" in attrs))
+    return options
+
+
+def test_task_links_to_filterable_thought_timeline(home, repo, monkeypatch):
+    ids = _timeline_board(home)
+    app = App(home, repo)
+
+    # the task page links its heading to the timeline, including before any thought is recorded
+    for task_id in ("tl-t01", "tl-fresh-t01"):
+        status, _, page = _get(app, f"/tasks/{task_id}")
+        assert status == 200
+        head = page[page.index('<div class="page-head">'):page.index('<section class="next-step"')]
+        assert re.search(rf'<a[^>]*href="/tasks/{task_id}/thoughts"[^>]*>Thoughts</a>', head), task_id
+
+    # an unknown task is a 404; a known task without recorded thoughts has an empty state
+    status, _, missing = _get(app, "/tasks/tl-nope-t01/thoughts")
+    assert status == 404
+    assert "tl-nope-t01 isn&#x27;t on this board" in missing
+    assert '<a href="/">Back to the board</a>' in missing
+    for task_id in ("tl-silent-t01", "tl-fresh-t01"):
+        status, _, empty = _get(app, f"/tasks/{task_id}/thoughts")
+        assert status == 200, task_id
+        assert re.search(r"(?i)no\s+(?:matching\s+|recorded\s+)?thoughts", empty), task_id
+        assert "The tester first thought reads the failing test." not in empty
+
+    # the timeline reads the board through one read-only connection, like every other page
+    opened = []
+    real_open = web_server.open_db
+
+    def capture(home_path, readonly=False):
+        opened.append(readonly)
+        return real_open(home_path, readonly=readonly)
+
+    monkeypatch.setattr(web_server, "open_db", capture)
+    status, _, body = _get(app, "/tasks/tl-t01/thoughts")
+    assert status == 200 and opened == [True]
+
+    # the existing page layout, with ordinary HTML navigation only
+    assert '<main class="wrap"' in body
+    assert '<li><a href="/">Board</a></li>' in body
+    assert '<li><a href="/tasks/tl-t01">tl-t01</a></li>' in body
+    assert "<li>Thoughts</li>" in body
+    title = re.search(r"<title>(.*?)</title>", body).group(1)
+    assert "Thoughts" in title and "tl-t01" in title
+    assert 'method="post"' not in body and "onclick" not in body
+
+    # every entry of every run, in run ID then transcript order
+    marks = ["The tester first thought reads the failing test.",
+             "The tester second thought opens the long way.",
+             "The builder turn-three thought, first paragraph.",
+             "Its second paragraph follows.",
+             "The builder turn-four thought was appended last.",
+             "The reviewer reply.",
+             "The quiet run thought had no action to show."]
+    found = [body.index(mark) for mark in marks]
+    assert found == sorted(found), "the timeline is not in run ID then transcript order"
+
+    # the builder's entry carries the same labels as the CLI, including its run ID and clock time
+    labels = _region(body, "The builder turn-four thought was appended last.",
+                     earlier="The tester second thought opens the long way.")
+    for pattern in (rf"\brun\W{{0,2}}{ids['builder']}\b", r"\bbuild\b",
+                    r"flow\W{0,2}step\W{0,2}implement", r"attempt\W{0,2}2\b",
+                    r"\b(?:turn|reply)\W{0,2}3\b"):
+        assert re.search(pattern, labels, re.I), pattern
+    assert "09:15:17" in labels
+
+    # the whole saved thought shows, its paragraph break still legible
+    assert "z" * 400 in body
+    gap = body[body.index("opens the long way."):body.index("z" * 400)]
+    assert re.search(r"\n|<br\b|</p>", gap)
+
+    # a turn that called tools shows the tool names in their recorded order, and not its reply
+    after = body[body.index("The builder turn-three thought, first paragraph."):]
+    assert after.index("read_file") < after.index("grep")
+    assert body.count("read_file") == 2 and body.count("grep") == 1
+
+    # a turn with no tool calls shows a one-line reply excerpt, capped at 160 characters
+    expected_excerpt = " ".join(ids["reply"].split())[:159] + "…"
+    assert expected_excerpt in body
+    assert "with   folded" not in body and "y" * 190 not in body
+
+    # a reply that shared no text shows its thinking-token count, with the explanation
+    review = _region(body, "The quiet run thought had no action to show.",
+                     earlier="The builder turn-four thought was appended last.")
+    assert re.search(r"attempt\W{0,2}0\b", review, re.I)
+    assert "121" in review
+    assert re.search(r"(?i)didn.{0,8}t share|did not share", review)   # the apostrophe may be escaped
+
+    # the run whose file never arrived is identified, without losing the other runs or its path
+    tail = body[body.index("The quiet run thought had no action to show."):]
+    assert re.search(rf"\b{ids['absent']}\b", tail)
+    assert re.search(r"(?i)unavailable|missing|absent|not found", tail)
+    assert "absent.jsonl" not in body
+
+    # prompts, call arguments, tool results and stored paths stay out of the timeline
+    for secret in ("SECRET-SYSTEM-PROMPT", "SECRET-TASK-MESSAGE", "SECRET-TOOL-ARGS",
+                   "SECRET-TOOL-RESULT", "TESTER-REPLY-WITH-TOOLS"):
+        assert secret not in body, secret
+    assert "/transcripts/" not in body and ".jsonl" not in body
+
+    # three labeled GET filters sit above the entries, their choices from the task's run metadata
+    form = re.search(r'<form method="get" action="/tasks/tl-t01/thoughts">(.*?)</form>', body, re.S)
+    assert form and form.start() < body.index("The tester first thought reads the failing test.")
+    assert "<button" in form.group(1)
+    for field, label in (("role", "role"), ("step", "flow step"), ("attempt", "attempt")):
+        marked = re.search(rf'<label[^>]*for="{field}"[^>]*>(.*?)</label>', body, re.S)
+        assert marked, field
+        assert label in re.sub(r"<[^>]+>", " ", marked.group(1)).lower()
+    roles, steps, attempts = (_filter_options(body, name) for name in ("role", "step", "attempt"))
+    assert {value for value, _ in roles} >= {"test", "build", "review"}
+    assert {value for value, _ in steps} >= {"test", "implement", "review", "build"}
+    assert {value for value, _ in attempts} >= {"0", "1", "2"}
+    assert not [value for value, on in roles + steps + attempts if on and value]
+
+    # the filters combine, and the URL carries them, so a bookmark or live refresh restores them
+    status, _, filtered = _get(app, "/tasks/tl-t01/thoughts?role=build&step=implement&attempt=2")
+    assert status == 200
+    assert "The builder turn-three thought, first paragraph." in filtered
+    assert "Its second paragraph follows." in filtered
+    assert "The builder turn-four thought was appended last." in filtered
+    for dropped in ("The tester first thought reads the failing test.",
+                    "The tester second thought opens the long way.",
+                    "The reviewer reply.", "The quiet run thought had no action to show."):
+        assert dropped not in filtered
+    for field, value in (("role", "build"), ("step", "implement"), ("attempt", "2")):
+        assert [v for v, on in _filter_options(filtered, field) if on and v] == [value]
+    assert re.search(r'<a[^>]*href="/tasks/tl-t01/thoughts"[^>]*>[^<]*[Cc]lear', filtered)
+
+    # each filter works alone, and a selection with no matches explains itself
+    for query, keep, drop in (
+            ("role=test", "The tester first thought reads the failing test.",
+             "The builder turn-three thought, first paragraph."),
+            ("attempt=0", "The reviewer reply.",
+             "The tester first thought reads the failing test."),
+            ("role=build&attempt=0", None,
+             "The builder turn-three thought, first paragraph.")):
+        status, _, one = _get(app, f"/tasks/tl-t01/thoughts?{query}")
+        assert status == 200
+        if keep:
+            assert keep in one
+        else:
+            assert re.search(r"(?i)no\s+(?:matching\s+|recorded\s+)?thoughts", one)
+        assert drop not in one
+
+    # the web entry point and the page route are documented
+    root = Path(__file__).resolve().parents[1]
+    assert re.search(r"(?i)thoughts", (root / "README.md").read_text())
+    assert "/tasks/TASK/thoughts" in (root / "docs" / "reference.md").read_text()
+    assert "/tasks/TASK/thoughts" in (root / "docs" / "architecture.md").read_text()
+
+
+def test_thought_links_open_the_exact_turn_and_escape_text(home, repo):
+    payload = "<script>alert(1)</script> & <b>bold</b>"
+    db = _board(home, [_contract("tl-link-t01")])
+    special = Task(id="tl think+%", goal="A quoted task id", spec_refs=(), depends_on=(), non_goals=(),
+                   acceptance=("Done",), verification=("true",), risk="low", plan=PLAN)
+    db.upsert_task(special)
+    first = db.start_run("tl-link-t01", "build", 1, step="implement")
+    second = db.start_run("tl-link-t01", "review", 0, step="review&ship")
+    _write_transcript(db, home, "tl-link-t01", first, [
+        _system(0, "SECRET-SYSTEM-PROMPT"),
+        _human(1, "SECRET-TASK-MESSAGE"),
+        _ai(1, "2026-12-02T09:00:03.000+00:00", "Run one replies first.",
+            reasoning="Run one turn-one thought.",
+            calls=[("read_file", {"path": "SECRET-TOOL-ARGS"})]),
+        _tool("2026-12-02T09:00:04.000+00:00", "read_file", "SECRET-TOOL-RESULT"),
+        _ai(2, "2026-12-02T09:00:05.000+00:00", "Run one replies second.",
+            reasoning="Run one turn-two thought."),
+    ])
+    _write_transcript(db, home, "tl-link-t01", second, [
+        _ai(1, "2026-12-02T09:30:00.000+00:00", "Run two replies first.",
+            reasoning="Run two turn-one thought."),
+        _ai(2, "2026-12-02T09:30:05.000+00:00", "Run two replies second.",
+            reasoning="Run two turn-two thought: " + payload),
+    ])
+    db.finish_run(first, "committed")
+    db.finish_run(second, "APPROVE")
+    quoted = quote(special.id, safe="")
+    quoted_run = db.start_run(special.id, "build", 1, step="build")
+    _write_transcript(db, home, special.id, quoted_run, [
+        _ai(1, "2026-12-02T09:40:00.000+00:00", "Quoted reply.", reasoning="The quoted task thought."),
+    ])
+    db.finish_run(quoted_run, "committed")
+    db.close()
+
+    app = App(home, repo)
+    status, _, page = _get(app, f"/tasks/{quoted}")
+    assert status == 200
+    assert f'href="/tasks/{quoted}/thoughts"' in page
+
+    status, _, body = _get(app, "/tasks/tl-link-t01/thoughts")
+    assert status == 200
+    found = [body.index(mark) for mark in ("Run one turn-one thought.", "Run one turn-two thought.",
+                                           "Run two turn-one thought.", "Run two turn-two thought")]
+    assert found == sorted(found)
+
+    # every entry links to its own run and its own turn, with both runs replying twice
+    links = set(re.findall(r'href="/tasks/tl-link-t01/runs/(\d+)#turn-(\d+)"', body))
+    assert links == {(str(first), "1"), (str(first), "2"), (str(second), "1"), (str(second), "2")}
+
+    # model text and labels are escaped, links are encoded, and stored material stays out
+    escaped = html.escape(payload, quote=True)
+    assert escaped in body
+    assert "<script>alert(1)" not in body and "<b>bold</b>" not in body
+    assert html.escape("review&ship", quote=True) in body and "review&ship" not in body
+    assert "read_file" in body
+    for secret in ("SECRET-SYSTEM-PROMPT", "SECRET-TASK-MESSAGE", "SECRET-TOOL-ARGS",
+                   "SECRET-TOOL-RESULT"):
+        assert secret not in body, secret
+    assert "/transcripts/" not in body and ".jsonl" not in body
+
+    # the link opens the matching run at the matching turn, not the other run with the same labels
+    status, _, trace = _get(app, f"/tasks/tl-link-t01/runs/{second}")
+    assert status == 200
+    assert "Run one turn" not in trace
+    assert re.findall(r'id="turn-(\d+)"', trace) == ["1", "2"]
+    for turn, thought in (("1", "Run two turn-one thought."), ("2", "Run two turn-two thought")):
+        opened = re.search(rf'<div class="step[^"]*"[^>]*\bid="turn-{turn}"', trace)
+        assert opened, turn
+        end = trace.find('<div class="step"', opened.start() + 1)
+        step = trace[opened.start():end if end != -1 else len(trace)]
+        assert thought in step, turn
+
+    # a task id that needs encoding gets it, in the page link and in each entry link
+    status, _, quoted_page = _get(app, f"/tasks/{quoted}/thoughts")
+    assert status == 200
+    assert "The quoted task thought." in quoted_page
+    assert f'href="/tasks/{quoted}/runs/{quoted_run}#turn-1"' in quoted_page
+
+
+def test_thought_timeline_refreshes_across_runs_and_stops(home, repo):
+    db = _board(home, [_contract("tl-live-t01")])
+    db.update("tl-live-t01", status="building")
+    db.claim("tl-live-t01", os.getpid())
+    first = db.start_run("tl-live-t01", "build", 1, step="implement")
+    opening_one, rest_one = "x" * 600, "a" * 300
+    path = _write_transcript(db, home, "tl-live-t01", first, [
+        _system(0, "prompt"),
+        _ai(1, "2026-12-02T09:00:03.000+00:00", "Building.",
+            reasoning="The live builder turn-one thought."),
+    ])
+    db.close()
+    app = App(home, repo)
+
+    # a live task refreshes at the board's cadence, and its committed replies show at once
+    status, _, body = _get(app, "/tasks/tl-live-t01/thoughts")
+    assert status == 200
+    assert '<main class="wrap" data-refresh="2">' in body
+    assert "The live builder turn-one thought." in body
+
+    # an active writer's last record waits for its newline, on every refresh
+    with path.open("a") as transcript:
+        transcript.write(json.dumps(_ai(2, "2026-12-02T09:00:05.000+00:00", "Still writing.",
+                                        reasoning=opening_one + "\n" + rest_one)))
+    status, _, body = _get(app, "/tasks/tl-live-t01/thoughts")
+    assert '<main class="wrap" data-refresh="2">' in body
+    assert opening_one not in body and rest_one not in body
+    with path.open("a") as transcript:
+        transcript.write("\n")
+
+    # once the line lands, the long thought folds after its opening, under an id that names its
+    # run and turn so the existing refresh code can restore the reader's expanded fold
+    status, _, body = _get(app, "/tasks/tl-live-t01/thoughts")
+    assert status == 200
+    assert '<main class="wrap" data-refresh="2">' in body
+    assert opening_one + "…" in body
+    fold = re.search(rf'<details class="fold" id="t-{first}-2-thought">(.*?)</details>', body, re.S)
+    assert fold and rest_one in fold.group(1)
+
+    # the same page keeps following through an agent handoff, in run order, at the same cadence
+    db = open_db(home)
+    db.finish_run(first, "committed")
+    db.update("tl-live-t01", status="reviewing")
+    db.close()
+
+    # between agents no run is open yet, but the live task must not stop polling
+    status, _, body = _get(app, "/tasks/tl-live-t01/thoughts")
+    assert status == 200
+    assert '<main class="wrap" data-refresh="2">' in body
+
+    db = open_db(home)
+    second = db.start_run("tl-live-t01", "review", 1, step="review")
+    opening_two, rest_two = "w" * 600, "b" * 300
+    _write_transcript(db, home, "tl-live-t01", second, [
+        _ai(1, "2026-12-02T09:10:00.000+00:00", "Reviewing.",
+            reasoning="The reviewer turn-one thought."),
+        _ai(2, "2026-12-02T09:10:05.000+00:00", "Still reviewing.",
+            reasoning=opening_two + rest_two),       # no newline: still fold after a bounded opening
+    ])
+    db.close()
+    status, _, body = _get(app, "/tasks/tl-live-t01/thoughts")
+    assert status == 200
+    assert '<main class="wrap" data-refresh="2">' in body
+    found = [body.index(mark) for mark in ("The live builder turn-one thought.", opening_one,
+                                           "The reviewer turn-one thought.", opening_two)]
+    assert found == sorted(found)
+    # two runs share reply number two: their folds keep separate ids and separate texts
+    assert re.findall(r'<details class="fold" id="([^"]+)"', body) == [
+        f"t-{first}-2-thought", f"t-{second}-2-thought"]
+    for run, rest in ((first, rest_one), (second, rest_two)):
+        fold = re.search(rf'<details class="fold" id="t-{run}-2-thought">(.*?)</details>', body, re.S)
+        assert fold and rest in fold.group(1)
+
+    # once the task has finished, the final entries stay and opening the page starts no timer
+    db = open_db(home)
+    db.finish_run(second, "APPROVE")
+    db.update("tl-live-t01", status="merged")
+    db.close()
+    status, _, body = _get(app, "/tasks/tl-live-t01/thoughts")
+    assert status == 200
+    assert '<main class="wrap">' in body
+    assert "data-refresh" not in body
+    for mark in ("The live builder turn-one thought.", "The reviewer turn-one thought.",
+                 rest_one, rest_two):
+        assert mark in body
+
+    # the refresh loop reschedules from the page it just fetched, so an open page stops polling
+    _, _, script = _get(app, "/static/app.js")
+    assert "replacement.dataset.refresh" in script
 
 
 def test_a_run_of_another_task_or_without_a_transcript(home, repo):

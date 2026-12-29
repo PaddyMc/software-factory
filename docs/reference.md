@@ -316,8 +316,9 @@ Useful `run` flags:
 | `/` | The board: what needs you, counts, running tasks and every plan. Every plan starts closed, with its name, one square per task, counts, cost and available **Read the plan** and **Run plan** actions in the summary; toggle the summary to show every task in dependency order. Live plans come first and finished plans keep their counted group. **Search plans** in the Plans heading links to `/plans`. |
 | `/plans` | Search plan names, titles, repository-relative paths, or defined task IDs with `?q=…`; blank queries list every document and fold only fully merged or abandoned (held), unchanged, valid plans into a counted **Finished** group. Search reveals finished matches, and ID-only hits link to the task anchor. Whole-checkout totals, per-document counts and costs, and `Load plans` remain; invalid, changed, waiting-only, unloaded, and prose-only documents stay visible. |
 | `/plans/NAME` | The plan rendered, its contracts as task rows with their statuses, task ids and other plans linked, and a notice when the plan and the board disagree |
-| `/tasks/TASK` | The next step and note, contract, runs with their reports, and the last 200 log lines. While the task runs, the next-step panel has a **Tell the `<role>`** message box and the current run's messages with their delivery fates; the box is gone when no run is live |
-| `/tasks/TASK/runs/RUN` | One agent run's transcript |
+| `/tasks/TASK` | The next step and note, contract, runs with their reports, and the last 200 log lines. While the task runs, the next-step panel has a **Tell the `<role>`** message box and the current run's messages with their delivery fates; the box is gone when no run is live. **Thoughts** beside the heading opens the task-wide thought timeline |
+| `/tasks/TASK/thoughts` | Every saved thought in chronological run order, with the run, role, flow step, attempt, reply and recording time. Ordinary GET filters `?role=…&step=…&attempt=…` combine, survive refresh and have a **Clear filters** link. Long thoughts fold after their opening, hidden reasoning shows its thinking-token count, and each entry links to its exact transcript turn without exposing prompts, paths, tool arguments or results |
+| `/tasks/TASK/runs/RUN` | One agent run's transcript; thought links address its `#turn-N` anchors |
 | `/activity` | Commands the page ran, with output, plus every task's log merged |
 | `/run?plan=…` or `/run?task=…` | The run form: what will run, the required cost cap, limits, the exact command and the cost warning |
 | `/confirm` | What Stop and Remove worktree will do, so one click never acts alone |
@@ -335,7 +336,7 @@ Useful `run` flags:
 
 The command buttons' tooltips name their commands, and the run form displays its exact command before Start run. Quick actions return to the page with a job notice; Stop and Start run go to the activity page.
 
-Commands run as detached jobs under `$FACTORY_HOME/web/jobs/` that survive `factory web` stopping; a restart finds them, and only the newest 200 are kept. Live pages refresh every 2 seconds, and every page works without JavaScript. The page is loopback-only; its safeguards are described in [architecture](architecture.md#the-web-page).
+Commands run as detached jobs under `$FACTORY_HOME/web/jobs/` that survive `factory web` stopping; a restart finds them, and only the newest 200 are kept. Live pages refresh every 2 seconds, and every page works without JavaScript. A thought timeline refreshes while its task has an active status and a live worker, including between agent runs, keeps expanded long thoughts by a run-and-reply key across handoffs, and stops when the task ends or its worker is gone. The page is loopback-only; its safeguards are described in [architecture](architecture.md#the-web-page).
 
 ---
 

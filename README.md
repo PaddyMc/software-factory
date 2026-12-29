@@ -57,6 +57,8 @@ Plain `factory status` lists running, ready, PR-bearing and problem tasks, and k
 
 `factory web` opens a page that says what needs you, where every button runs the `factory` command you'd type ([the web page](docs/reference.md#the-web-page)); `factory stop <task>` stops one running task.
 
+Read one task's saved model reasoning with `factory thoughts TASK` (add `--role`, `--step`, `--attempt` to filter, or `--follow` to watch). On the web board, open **Thoughts** beside the task heading, or visit `/tasks/TASK/thoughts`: the same chronological entries have role, flow-step and attempt filters, plus links back to the exact transcript turn. Long thoughts keep their complete text behind a fold, and a running task's timeline refreshes with its handoffs.
+
 A task whose dependency isn't merged yet is built on top of the dependency's open PR, so one run covers the whole plan. Without `land:` configured, merge from the bottom of each stack up, and after each merge run:
 
 ```bash

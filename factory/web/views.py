@@ -1187,7 +1187,7 @@ def _step(ai: dict, results: list[dict], row: dict) -> str:
 </div>""")
     surplus = "".join(_result(result.get("content", ""), row["step"], None)
                       for result in results[len(call_events):])
-    return f"""<div class="step">
+    return f"""<div class="step" id="turn-{esc(row['step'])}">
   <div>
     <div class="step-n">Step {esc(row['step'])}</div>
     <div class="step-facts">{facts_html}</div>
@@ -1394,7 +1394,7 @@ def task(db: DB, home: Path, project: str, port: int | None, task_id: str, token
     <li><a href="{esc(plan_href)}">{esc(plan_name)}</a></li>
     <li>{esc(task_id)}</li>
   </ol>
-  <div class="task-id"><span>{esc(task_id)}</span>{status_html(info)}</div>
+  <div class="task-id"><span>{esc(task_id)}</span>{status_html(info)}<a class="thoughts-link" href="/tasks/{quote(task_id, safe='')}/thoughts">Thoughts</a></div>
   <h1 class="task-goal">{esc(contract.goal)}</h1>
   <dl class="facts">{facts_html}</dl>
 </div>
@@ -1406,6 +1406,124 @@ def task(db: DB, home: Path, project: str, port: int | None, task_id: str, token
 {_log_block(home, task_id)}
 """
     return _page(contract.goal, project, home, port, content, refresh=2)
+
+
+def _thought_filter(name: str, label: str, values, selected: str, all_label: str) -> str:
+    choices = sorted({str(value) for value in values} | ({selected} if selected else set()))
+    options = [f'<option value=""{(" selected" if not selected else "")}>{esc(all_label)}</option>']
+    options.extend(
+        f'<option value="{esc(value)}"{" selected" if value == selected else ""}>{esc(value)}</option>'
+        for value in choices
+    )
+    return (f'<div class="field"><label for="{name}">{esc(label)}</label>'
+            f'<select id="{name}" name="{name}">{"".join(options)}</select></div>')
+
+
+def _timeline_thought(group, entry, task_id: str) -> str:
+    reply = str(entry.reply)
+    href = (f"/tasks/{quote(task_id, safe='')}/runs/{group.run_id}"
+            f"#turn-{quote(reply, safe='')}")
+    token_label = (f" · {entry.thinking_tokens} thinking tokens"
+                   if entry.thinking_tokens > 0 else "")
+    if entry.thought.strip():
+        text = entry.thought
+        body = f"<p>{esc(text)}</p>"
+        if len(text) > 400:
+            split = text.find("\n", 400)
+            if split < 0 or split > 600:
+                opening = text[:600]
+                split = next((index for index in range(len(opening) - 1, -1, -1)
+                              if opening[index].isspace()), -1)
+                if split < 0:
+                    split = 600
+            rest = text[split:].strip()
+            if rest:
+                opening = text[:split].rstrip() + "…"
+                # The run id is part of the fold key: reply numbers restart in every run.
+                fold_id = f"t-{group.run_id}-{reply}-thought"
+                body = (f"<p>{esc(opening)}</p>"
+                        f'<details class="fold" id="{esc(fold_id)}">'
+                        f'<summary>The rest of the thought, {len(rest):,} characters</summary>'
+                        f'<p>{esc(rest)}</p></details>')
+        thought = (f'<div class="thinks"><div class="thinks-head">Thought{esc(token_label)}</div>'
+                   f'{body}</div>')
+    else:
+        thought = (f'<div class="thinks"><div class="thinks-head">Thought{esc(token_label)}</div>'
+                   '<p class="thinks-none">The model did not share its reasoning.</p></div>')
+
+    if entry.tool_names:
+        names = " → ".join(esc(name) for name in entry.tool_names)
+        context = f'<p class="thought-context"><span>Tools:</span> {names}</p>'
+    elif entry.reply_excerpt:
+        context = (f'<p class="thought-context"><span>Reply:</span> '
+                   f'{esc(entry.reply_excerpt)}</p>')
+    else:
+        context = ""
+    return f"""<article class="thought-entry" id="thought-{group.run_id}-{esc(reply)}">
+  <div class="thought-meta">
+    <a class="thought-source" href="{href}">run {group.run_id} · reply {esc(reply)}</a>
+    <span>role {esc(group.role)}</span><span>flow step {esc(group.step)}</span>
+    <span>attempt {group.attempt}</span><span>recorded {esc(entry.recorded_at)}</span>
+  </div>
+  {thought}
+  {context}
+</article>"""
+
+
+def thoughts(db: DB, home: Path, project: str, port: int | None, task_id: str,
+             filters: dict[str, str] | None = None, plan_links: dict[str, str] | None = None) -> str:
+    selected = {name: (filters or {}).get(name, "") for name in ("role", "step", "attempt")}
+    row = db.task(task_id)
+    if row is None:
+        return error_page(project, home, port, "Page not found.", f"{task_id} isn't on this board")
+    contract = db.contract(task_id)
+    runs = db.runs(task_id)
+    roles = [run["role"] for run in runs]
+    steps = [run["step"] or run["role"] for run in runs]
+    attempts = sorted({run["attempt"] for run in runs})
+    try:
+        attempt = int(selected["attempt"]) if selected["attempt"] else None
+    except ValueError:
+        attempt = -1                 # attempts are non-negative; an invalid filter matches nothing
+    groups = observe.thought_timeline(
+        db, task_id, role=selected["role"] or None, step=selected["step"] or None, attempt=attempt,
+    )
+    entries = [(group, entry) for group in groups for entry in group.entries]
+    task_href = f"/tasks/{quote(task_id, safe='')}"
+    thoughts_href = f"{task_href}/thoughts"
+    plan_name = observe.plan_name(row["plan"])
+    plan_href = _plan_href(plan_links or {}, row["plan"], task_id) or f"/#plan-{plan_name}"
+    content = f"""<div class="page-head">
+  <ol class="crumbs">
+    <li><a href="/">Board</a></li>
+    <li><a href="{esc(plan_href)}">{esc(plan_name)}</a></li>
+    <li><a href="{task_href}">{esc(task_id)}</a></li>
+    <li>Thoughts</li>
+  </ol>
+  <div class="task-id"><span>{esc(task_id)}</span><a class="thoughts-link" href="{task_href}">Back to task</a></div>
+  <h1 class="task-goal">Thoughts for {esc(contract.goal)}</h1>
+</div>
+<div class="thought-filters"><form method="get" action="{thoughts_href}">
+  {_thought_filter('role', 'Role', roles, selected['role'], 'All roles')}
+  {_thought_filter('step', 'Flow step', steps, selected['step'], 'All flow steps')}
+  {_thought_filter('attempt', 'Attempt', attempts, selected['attempt'], 'All attempts')}
+  <div class="thought-filter-actions"><button class="btn" type="submit">Filter</button>
+    <a class="btn btn-quiet" href="{thoughts_href}">Clear filters</a></div>
+</form></div>
+<section class="block thought-timeline" aria-labelledby="h-thoughts">
+  <h2 id="h-thoughts">Thoughts <span class="count">{len(entries)}</span> <span class="aside">Chronological run order</span></h2>
+"""
+    if not entries:
+        empty = "No thoughts match these filters." if any(selected.values()) else "No thoughts recorded for this task."
+        content += f'  <p class="empty">{empty}</p>\n'
+    content += "\n".join(_timeline_thought(group, entry, task_id) for group, entry in entries)
+    for group in groups:
+        if group.missing:
+            content += (f'<p class="thought-missing">Run {group.run_id}: transcript unavailable or unreadable; '
+                        'no thoughts from it are shown.</p>')
+    content += "\n</section>\n"
+    refresh = 2 if row["status"] in ACTIVE and pid_alive(row["pid"]) else None
+    return _page(f"{task_id}, Thoughts", project, home, port, content, refresh=refresh)
 
 
 def _job_item(job: jobs.Job) -> str:
