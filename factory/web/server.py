@@ -445,6 +445,20 @@ class App:
             finally:
                 db.close()
             return self._response(200, "text/html; charset=utf-8", page)
+        thought_match = re.fullmatch(r"/tasks/([^/]+)/thoughts", path)
+        if thought_match:
+            task_id = thought_match.group(1)
+            db = open_db(self.home, readonly=True)
+            try:
+                if db.task(task_id) is None:
+                    return self._error(404, "Page not found.", f"{task_id} isn't on this board")
+                query = self._query(request_path)
+                filters = {name: self._field(query, name) for name in ("role", "step", "attempt")}
+                page = views.thoughts(db, self.home, self.project, self.port, task_id,
+                                      filters=filters, plan_links=self._plan_links()).encode()
+            finally:
+                db.close()
+            return self._response(200, "text/html; charset=utf-8", page)
         run_match = re.fullmatch(r"/tasks/([^/]+)/runs/([^/]+)", path)
         if run_match:
             task_id, run_id = run_match.groups()

@@ -255,6 +255,8 @@ form.inline { display: inline; }
 /* ---------------------------------------------------------------- task page */
 
 .task-id { display: flex; align-items: center; gap: 1.25rem; font: 400 0.875rem var(--font-mono); color: var(--text-secondary); margin-bottom: 1rem; }
+.thoughts-link { color: var(--text-secondary); }
+.thoughts-link:hover { color: var(--text-bright); }
 .task-goal { font: 400 clamp(1.5rem, 3vw, 2rem)/1.25 var(--font-display); letter-spacing: -.01em; color: var(--text-bright); max-width: 46ch; }
 .facts { display: flex; flex-wrap: wrap; gap: 0.4rem 2.25rem; margin-top: 1.75rem; }
 .facts div { display: flex; gap: 0.5rem; align-items: baseline; }
@@ -312,6 +314,21 @@ form.inline { display: inline; }
 .log { margin: 0; background: var(--bg-elevated); border: 1px solid var(--border); padding: 1rem 1.1rem; height: 26rem;
   overflow: auto; font: 400 0.8125rem/1.6 var(--font-mono); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .log .t, .log .tag { color: var(--text-secondary); }
+
+/* ---------------------------------------------------------------- thought timeline */
+
+.thought-filters form { display: grid; grid-template-columns: repeat(3, minmax(8rem, 12rem)) auto; gap: 1rem;
+  align-items: end; }
+.thought-filters { margin-bottom: 3rem; }
+.thought-filter-actions { display: flex; align-items: center; gap: 0.5rem; padding-bottom: 1px; }
+.thought-entry { padding: 1.25rem 0; border-top: 1px solid var(--border); }
+.thought-meta { display: flex; flex-wrap: wrap; gap: 0.4rem 1.25rem; margin-bottom: 0.85rem;
+  font: 400 0.75rem/1.5 var(--font-mono); color: var(--text-secondary); }
+.thought-source { color: var(--text-bright); }
+.thought-context { max-width: 72ch; margin-top: 0.75rem; padding-left: 0.85rem;
+  color: var(--text-secondary); font-size: 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.thought-context span { color: var(--text-bright); }
+.thought-missing { padding: 0.85rem 0; border-top: 1px solid var(--border); color: var(--text-secondary); }
 
 /* ---------------------------------------------------------------- transcript */
 
