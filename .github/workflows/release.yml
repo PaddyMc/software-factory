@@ -15,8 +15,28 @@ jobs:
   verify:
     uses: ./.github/workflows/ci.yml
 
+  tag-gate-passed:
+    name: tag gate passed
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - name: Require a passing tag gate on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          runs="$(gh api "repos/$GH_REPO/commits/$SHA/check-runs?check_name=tag%20gate")"
+          conclusion="$(printf '%s' "$runs" | jq -r '(.check_runs | sort_by(.started_at) | last) as $latest | if $latest == null or $latest.status != "completed" then "" else $latest.conclusion end')"
+          if [[ "$conclusion" != "success" ]]; then
+            echo "::error::The tag gate has not passed on commit $SHA. Start it on main with 'gh workflow run tag-gate.yml --ref main'. Once it is green, re-run this release with 'gh run rerun $GITHUB_RUN_ID'."
+            exit 1
+          fi
+
   publish:
-    needs: verify
+    needs: [verify, tag-gate-passed]
     runs-on: ubuntu-latest
     permissions:
       contents: write
