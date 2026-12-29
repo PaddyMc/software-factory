@@ -33,6 +33,7 @@ class Step:
     loop: tuple[str, ...] = ()            # loop behaviours, e.g. ("trim",)
     prove: bool = False                   # review only: CHANGES needs a reproduced failure or scope finding
     candidates: int = 1                   # build only: first-attempt candidates, built and gated in turn
+    web: bool = False                     # plan/test/build only: the factory-run web_fetch tool
 
 
 @dataclass(frozen=True)
@@ -68,7 +69,8 @@ def parse_step(flow: str, raw) -> Step:
     if not isinstance(name, str):
         raise ConfigError(f"flows.{flow}: a step's `name` must be a string")
     where = f"flows.{flow}.{name}"
-    extra = sorted(str(k) for k in set(raw) - {"kind", "name", "model", "max_steps", "loop", "prove", "candidates"})
+    extra = sorted(str(k) for k in set(raw) - {"kind", "name", "model", "max_steps", "loop", "prove",
+                                                "candidates", "web"})
     if extra:
         raise ConfigError(f"{where}: unknown key(s) {', '.join(extra)}")
     if kind == "gates":
@@ -102,7 +104,12 @@ def parse_step(flow: str, raw) -> Step:
         raise ConfigError(f"{where}: candidates must be an integer from 2 to 5")
     if "candidates" in raw and kind != "build":
         raise ConfigError(f"{where}: 'candidates' is only valid on build steps")
-    return Step(name, kind, model, max_steps, tuple(loop or ()), prove, candidates)
+    web = raw.get("web", False)
+    if not isinstance(web, bool):
+        raise ConfigError(f"{where}: web must be a boolean")
+    if "web" in raw and kind not in ("plan", "test", "build"):
+        raise ConfigError(f"{where}: 'web' is only valid on plan, test and build steps")
+    return Step(name, kind, model, max_steps, tuple(loop or ()), prove, candidates, web)
 
 
 def validate(flow: str, steps: tuple[Step, ...]) -> None:
