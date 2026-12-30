@@ -160,10 +160,22 @@ def _reset(wt: Path, baseline: str) -> None:
     git(wt, "clean", "-fd")
 
 
-def _commit(wt: Path, source: str, report: str) -> str:
+def _commit(wt: Path, source: str, report: str, ingester_report: str = "") -> str:
+    if ingester_report.strip() and report.strip():
+        review_summary = report.strip().splitlines()[0]
+        ingest_summary = ingester_report.strip().splitlines()[0]
+        report = f"{review_summary} — {ingest_summary}\n\n{report}"
     git(wt, "add", "-A", "--", ".")
     git(wt, "commit", "-q", "-m", f"wiki: ingest {source}", "-m", report.strip())
     return git(wt, "rev-parse", "HEAD")
+
+
+def _accumulate(totals: dict, out: agents.Output) -> None:
+    totals["steps"] += out.steps
+    totals["tokens_in"] += out.tokens_in
+    totals["tokens_out"] += out.tokens_out
+    if out.cost_usd is not None:
+        totals["cost_usd"] = (totals["cost_usd"] or 0.0) + out.cost_usd
 
 
 def _branch_commits(wt: Path, base_sha: str) -> list[dict[str, str]]:
@@ -276,8 +288,9 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
     finally:
         selection_db.close()
 
-    resolved_model = agents.role_model(root, "ingest", cfg, model)
-    if keys := agents.missing_keys({"ingest": resolved_model}, os.environ):
+    resolved_models = {"ingest": agents.role_model(root, "ingest", cfg, model),
+                       "wiki_review": agents.role_model(root, "wiki_review", cfg)}
+    if keys := agents.missing_keys(resolved_models, os.environ):
         print("wiki ingest: missing provider key(s): " + ", ".join(keys), file=sys.stderr)
         return 1
 
@@ -302,6 +315,8 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                 final_report = ""
                 for attempt in range(1, ATTEMPTS + 1):
                     active_run["attempts"] = attempt
+                    if attempt > 1:
+                        _reset(wt, baseline)
                     transcript = home / "transcripts" / "wiki" / f"{run_id:06d}-{attempt}.jsonl"
                     transcript.parent.mkdir(parents=True, exist_ok=True)
                     with transcript.open("a") as stream:
@@ -309,13 +324,9 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                             stream.write(json.dumps(event, default=str) + "\n")
                         ctx = agents.Ctx(task=None, worktree=wt, base_sha=base_sha, attempt=attempt,
                                          sandbox=None, feedback=feedback, log=log, record=record)
-                        out = roles.ingest(ctx, source, model=resolved_model, brief=briefs.get(source))
+                        out = roles.ingest(ctx, source, model=resolved_models["ingest"], brief=briefs.get(source))
                     final_report = out.text
-                    totals["steps"] += out.steps
-                    totals["tokens_in"] += out.tokens_in
-                    totals["tokens_out"] += out.tokens_out
-                    if out.cost_usd is not None:
-                        totals["cost_usd"] = (totals["cost_usd"] or 0.0) + out.cost_usd
+                    _accumulate(totals, out)
                     if not _changed(wt, baseline):
                         db.update_wiki_run(run_id, ended_at=now(), outcome="no_change", attempts=attempt,
                                            report=final_report, **totals)
@@ -323,24 +334,47 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                         log("wiki", f"{source}: no change")
                         break
                     errors = _validate(wt, cfg, base_sha, baseline, source)
-                    if not errors:
-                        sha = _commit(wt, source, final_report)
+                    if errors:
+                        feedback = "\n".join(f"- {error}" for error in errors)
+                        log("wiki", f"{source}: attempt {attempt} failed the wiki check")
+                        if attempt == ATTEMPTS:
+                            _reset(wt, baseline)
+                            report = final_report + "\n\nRefused by the wiki check:\n" + feedback
+                            db.update_wiki_run(run_id, ended_at=now(), outcome="refused", attempts=attempt,
+                                               report=report, **totals)
+                            active_run = None
+                            refused = True
+                            log("wiki", f"{source}: refused")
+                        continue
+
+                    with transcript.open("a") as stream:
+                        def record(event: dict) -> None:
+                            stream.write(json.dumps(event, default=str) + "\n")
+                        ctx.record = record
+                        review = roles.wiki_review(ctx, source, baseline, model=resolved_models["wiki_review"],
+                                                   brief=briefs.get(source))
+                    final_report = review.text
+                    _accumulate(totals, review)
+                    if agents.parse_verdict(review.text) == "APPROVE":
+                        sha = _commit(wt, source, review.text, out.text)
                         committed.append(sha)
                         db.update_wiki_run(run_id, ended_at=now(), outcome="committed", attempts=attempt,
-                                           sha=sha, report=final_report, **totals)
+                                           sha=sha, report=review.text, **totals)
                         active_run = None
                         log("wiki", f"{source}: committed {sha[:12]}")
                         break
-                    feedback = "\n".join(f"- {error}" for error in errors)
-                    log("wiki", f"{source}: attempt {attempt} failed the wiki check")
+
+                    feedback = review.text
+                    log("wiki", f"{source}: attempt {attempt} requested wiki changes")
                     if attempt == ATTEMPTS:
                         _reset(wt, baseline)
-                        report = final_report + "\n\nRefused by the wiki check:\n" + feedback
-                        db.update_wiki_run(run_id, ended_at=now(), outcome="refused", attempts=attempt,
+                        summary = review.text.strip()
+                        report = f"Rejected by the wiki reviewer: {summary[:1].lower()}{summary[1:]}"
+                        db.update_wiki_run(run_id, ended_at=now(), outcome="rejected", attempts=attempt,
                                            report=report, **totals)
                         active_run = None
                         refused = True
-                        log("wiki", f"{source}: refused")
+                        log("wiki", f"{source}: rejected")
 
             if not no_pr and (committed or open_pr):
                 if committed:

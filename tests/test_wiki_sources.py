@@ -208,7 +208,14 @@ def _ingest(monkeypatch, scripts: dict[str, list], *args: str) -> int:
 
 def _briefs(events: list[dict]) -> list[str]:
     """Every message the ingester was given, in run order: the brief of each task source."""
-    return [str(e["content"]) for e in events if e.get("type") == "human"]
+    briefs = []
+    ingester = False
+    for event in events:
+        if event.get("type") == "system":
+            ingester = str(event.get("content", "")).startswith("You are the INGESTER")
+        elif event.get("type") == "human" and ingester:
+            briefs.append(str(event["content"]))
+    return briefs
 
 
 def _transcripts(home: Path) -> list[Path]:

@@ -334,15 +334,25 @@ def read_tools(root: Path, guard: PathGuard, cap: int | None = None) -> list:
     return [read_file, list_dir, grep]
 
 
-def diff_tool(root: Path, base_sha: str, outputs: Path | OutputFiles | None = None) -> list:
+def diff_tool(root: Path, base_sha: str, outputs: Path | OutputFiles | None = None,
+              worktree: bool = False) -> list:
     files = _output_files(outputs)
 
     @tool
     def git_diff(path: str = "", stat: bool = False) -> str:
-        """The change under review: `git diff <base>..HEAD`, optionally limited to a path or as --stat.
+        """The change under review: against the base commit, optionally limited to a path or as --stat.
         Diffs over 60,000 characters keep their start and a marker; the full diff is saved when possible."""
-        cmd = ["git", "diff", "--stat" if stat else "--patch", f"{base_sha}..HEAD"] + (["--", path] if path else [])
+        pathspec = ["--", path] if path else []
+        comparison = base_sha if worktree else f"{base_sha}..HEAD"
+        cmd = ["git", "diff", "--stat" if stat else "--patch", comparison] + pathspec
         out = subprocess.run(cmd, capture_output=True, text=True, cwd=root).stdout
+        if worktree:
+            listed = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"] + pathspec,
+                                    capture_output=True, text=True, cwd=root).stdout.splitlines()
+            for name in listed:
+                # `git diff <base>` does not include untracked pages; no-index keeps this tool read-only.
+                out += subprocess.run(["git", "diff", "--no-index", "--stat" if stat else "--patch",
+                                       "--", "/dev/null", name], capture_output=True, text=True, cwd=root).stdout
         if len(out) <= DIFF_CHARS:
             return out or "(no changes)"
 
