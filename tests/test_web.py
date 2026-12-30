@@ -1521,7 +1521,7 @@ def test_unknown_task_is_a_404_that_links_back_to_the_board(home, repo):
     status, _, body = _get(App(home, repo), "/tasks/nope-t01")
     assert status == 404
     assert "nope-t01 isn&#x27;t on this board" in body
-    assert '<a href="/">Back to the board</a>' in body
+    assert re.search(r'<a[^>]*href="/">Back to the board</a>', body)
 
 
 def test_board_links_every_task_to_its_page(home, repo):
@@ -1565,6 +1565,7 @@ def test_web_serves_the_board_and_its_assets_over_http(home, repo):
         assert httpd.server_address[0] == "127.0.0.1" and app.port == httpd.server_address[1]
         for path, content_type in (
                 ("/", "text/html"), ("/static/app.css", "text/css"),
+                ("/static/style.css", "text/css"),
                 ("/static/app.js", "text/javascript"), ("/static/favicon.svg", "image/svg+xml"),
                 ("/static/fonts/dm-mono-400.woff2", "font/woff2")):
             with urllib.request.urlopen(base + path, timeout=5) as response:
@@ -1675,7 +1676,11 @@ def test_each_action_runs_its_factory_command_as_a_job(home, repo):
     for index, (action, target, args, command, kind, job_target) in enumerate(posts, 1):
         status, headers, _ = _post(app, action, {"target": target, "next": "/"})
         assert status == 303
-        expected_location = f"/activity?job={index:06d}" if kind == "stop" else f"/?job={index:06d}"
+        # stopping a task returns to that task's page, stopping a plan returns to the Board
+        if kind == "stop" and target == "act-t04":
+            expected_location = f"/tasks/act-t04?job={index:06d}"
+        else:
+            expected_location = f"/?job={index:06d}"
         assert headers["Location"] == expected_location
         directory = home / "web" / "jobs" / f"{index:06d}"
         record = json.loads((directory / "job.json").read_text())
@@ -1766,25 +1771,39 @@ def test_stop_and_remove_worktree_ask_for_confirmation(home, repo):
         forms = re.findall(r"<form\b.*?</form>", body, re.S)
         assert not any('action="/actions/stop"' in form or 'action="/actions/clean"' in form for form in forms)
 
-    for action, target, command, next_ in (
-            ("stop", "confirm-t01", "factory stop confirm-t01", "/activity"),
-            ("clean", "confirm-t02", "factory clean confirm-t02", "/tasks/confirm-t02")):
-        status, _, body = _get(app, f"/confirm?action={action}&target={target}")
-        assert status == 200 and command in body
-        assert ("terminates" in body if action == "stop" else "removes this task" in body)
-        form = re.search(r"<form\b.*?</form>", body, re.S).group(0)
-        assert f'action="/actions/{action}"' in form
-        assert f'name="token" value="{app.token}"' in form
-        assert f'name="target" value="{target}"' in form
-        assert f'name="next" value="{next_}"' in form
-        assert f'title="{command}"' in form
+    # the confirmation page wears the new frame: a crumb, one heading, its explanation, and the
+    # action beside a quiet way back (docs/design/webui/confirm.html)
+    crumb, heading, button = (
+        ('<p class="crumb"><a href="/tasks/confirm-t01">confirm-t01</a></p>', "Stop confirm-t01?",
+         '<button class="btn btn-stop" title="factory stop confirm-t01">Stop</button>'))
+    status, _, body = _get(app, "/confirm?action=stop&target=confirm-t01")
+    assert status == 200 and "factory stop confirm-t01" in body
+    assert crumb in body and f"<h1>{heading}</h1>" in body
+    assert '<p class="sub">' in body and '<div class="acts">' in body
+    assert '<a class="btn btn-quiet" href="/tasks/confirm-t01">Keep it running</a>' in body
+    form = re.search(r"<form\b.*?</form>", body, re.S).group(0)
+    assert 'action="/actions/stop"' in form
+    assert f'name="token" value="{app.token}"' in form
+    assert 'name="target" value="confirm-t01"' in form
+    assert button in form
+
+    status, _, body = _get(app, "/confirm?action=clean&target=confirm-t02")
+    assert status == 200 and "factory clean confirm-t02" in body
+    assert '<p class="crumb"><a href="/tasks/confirm-t02">confirm-t02</a></p>' in body
+    assert "<h1>Remove confirm-t02&#x27;s worktree?</h1>" in body
+    form = re.search(r"<form\b.*?</form>", body, re.S).group(0)
+    assert 'action="/actions/clean"' in form
+    assert f'name="token" value="{app.token}"' in form
+    assert 'name="target" value="confirm-t02"' in form
+    assert '<button class="btn btn-stop" title="factory clean confirm-t02">Remove worktree</button>' in form
+    assert 'href="/tasks/confirm-t02"' in body
 
     status, _, body = _get(app, "/confirm?action=stop&target=confirm-t03")
     assert status == 200 and "confirm-t03 is queued; nothing to stop" in body
     assert "<form" not in body
     status, _, body = _get(app, "/confirm?action=clean&target=missing")
     assert status == 200 and "missing isn&#x27;t on this board" in body
-    assert '<a class="btn" href="/">Back to the board</a>' in body
+    assert re.search(r'<a[^>]*href="/">Back to the board</a>', body)
     assert 'href="/tasks/missing"' not in body and "<form" not in body
     assert _get(app, "/confirm?action=nonsense&target=confirm-t03")[0] == 404
 
@@ -1828,10 +1847,11 @@ def test_quick_actions_return_to_their_page_with_a_notice(home, repo):
     recording.exit_code = None
     recording.pid = os.getpid()
     status, headers, _ = _post(app, "stop", {"target": "quick-t02", "next": "/tasks/quick-t02"})
-    assert status == 303 and re.fullmatch(r"/activity\?job=\d{6}", headers["Location"])
-    _, _, activity = _get(app, headers["Location"])
-    assert "Still running: factory stop quick-t02" in activity
-    assert '<div class="notice notice-ok" role="status">' in activity
+    # stopping a task returns to that task's page, with the notice the stop job leaves on it
+    assert status == 303 and re.fullmatch(r"/tasks/quick-t02\?job=\d{6}", headers["Location"])
+    _, _, task = _get(app, headers["Location"])
+    assert "Still running: factory stop quick-t02" in task
+    assert '<div class="notice notice-ok" role="status">' in task
     _, _, missing = _get(app, "/?job=999999")
     assert '<div class="notice' not in missing
 
@@ -1879,6 +1899,9 @@ def test_a_job_records_its_output_and_exit_code_and_outlives_the_server(home, re
 
 
 def test_activity_lists_jobs_newest_first_with_their_output(home, repo):
+    """Commands you ran keeps its job anchors and lists commands newest first, each with its
+    outcome and its output, in the new frame (docs/design/webui/activity.html): a block of
+    attempts whose commands are folded — a done one stays folded — with the merged log gone."""
     _board(home).close()
     _job_dir(home, 1, "factory sync", minutes=120, exit_code=0)
     _job_dir(home, 2, "factory requeue wiki-t01", target="wiki-t01", minutes=18,
@@ -1894,37 +1917,50 @@ def test_activity_lists_jobs_newest_first_with_their_output(home, repo):
 
     status, _, body = _get(App(home, repo), "/activity")
     assert status == 200
-    assert '<h1 class="lede">2 commands are running.</h1>' in body
-    assert "Commands from this page <span class=\"count\">5</span>" in body
-    commands = re.findall(r'<span class="run-name">([^<]+)</span>', body)
-    assert commands == [
-        "factory run demo --max-cost 5.00", "factory clean wiki-t01", "factory status --refresh",
-        "factory requeue wiki-t01", "factory sync",
-    ]
-    outcomes = re.findall(r'<span class="outcome ([^"]+)">([^<]+)</span>', body)
-    assert outcomes == [("o-live", "running"), ("o-bad", "lost"), ("o-live", "running"),
-                        ("o-bad", "exit 1"), ("o-good", "done")]
-    opened = {job_id for job_id, open_ in re.findall(r'<details id="job-(\d+)"( open)?>', body) if open_}
-    assert opened == {"000002", "000003", "000004", "000005"}
-    failed = re.search(r'<details id="job-000002" open>(.*?)</details>', body, re.S).group(1)
+    assert "<title>Commands you ran · demo</title>" in body
+    assert '<link rel="stylesheet" href="/static/style.css">' in body
+    assert '<main class="wrap" data-refresh="2">' in body
+    assert "<h1>Commands you ran.</h1>" in body
+    assert re.search(r'<p class="sub">Every button here runs a command\. '
+                     r"These are the last \d+, newest first\.</p>", body)
+    assert '<section class="block" aria-label="Commands">' in body
+    assert '<div class="attempt">' in body
+    assert "Latest from every task" not in body
+    for line in ("alpha zero", "alpha two", "beta one", "beta three"):
+        assert line not in body
+
+    runs = re.findall(r'<details class="run job" id="job-(\d+)"([^>]*)>(.*?)</details>',
+                      body, re.S)
+    # newest first, and every command stays open except a done one
+    assert [job_id for job_id, _, _ in runs] == ["000005", "000004", "000003", "000002", "000001"]
+    assert [attrs.strip() for _, attrs, _ in runs] == ["open", "open", "open", "open", ""]
+    blocks = {job_id: block for job_id, _, block in runs}
+    assert body.count('<i class="dot live"></i>') == 2
+    assert body.count('<i class="dot bad"></i>') == 2
+    assert body.count('<i class="dot ok"></i>') == 1
+
+    running = blocks["000005"]
+    assert '<summary><i class="dot live"></i><code>factory run demo --max-cost 5.00</code>' in running
+    assert "Running" in running and "ago" in running
+    assert "run started" in running
+    assert "Stop this run" in running and 'title="factory stop demo"' in running
+    assert 'href="/confirm?action=stop&amp;target=demo"' in running
+
+    lost = blocks["000004"]
+    assert "<code>factory clean wiki-t01</code>" in lost and "ago" in lost
+
+    assert "<code>factory status --refresh</code>" in blocks["000003"]
+    assert "Running" in blocks["000003"]
+
+    failed = blocks["000002"]
+    assert "<code>factory requeue wiki-t01</code>" in failed
+    assert "Failed, exit code 1" in failed
     assert failed.count("line ") == 200
     assert "line 049" not in failed and "line 050" in failed and "line 249" in failed
-    assert "took 9s" in body
-    assert re.search(r"started \d+ minutes</time> ago, running for \d+m\d\ds", body)
-    assert re.search(r"started \d+ minutes</time> ago, \d+m\d\ds since start", body)
-    assert body.count("Stop this run") == 1
-    assert 'title="factory stop demo" href="/confirm?action=stop&amp;target=demo"' in body
-    assert '<main class="wrap" data-refresh="2">' in body
-    assert ('<a href="/">Board</a><a href="/plans">Plans</a>'
-            '<a href="/activity" aria-current="page">Activity</a>') in body
-    for text in (
-            '<span class="t">12:00:00</span> <span class="tag">alpha</span> [build] alpha zero',
-            '<span class="t">12:00:01</span> <span class="tag">beta</span> [review] beta one',
-            '<span class="t">12:00:02</span> <span class="tag">alpha</span> [build] alpha two',
-            '<span class="t">12:00:03</span> <span class="tag">beta</span> [verify] beta three'):
-        assert text in body
-    positions = [body.index(f"12:00:0{index}") for index in range(4)]
-    assert positions == sorted(positions)
+
+    done = blocks["000001"]
+    assert "<code>factory sync</code>" in done
+    assert "Done in 9s" in done
 
 
 def test_old_jobs_are_pruned(home, repo):
@@ -2762,16 +2798,18 @@ def test_every_page_has_plans_in_its_navigation(home, repo):
              '<a href="/activity">Activity</a>')
     plans = ('<a href="/">Board</a><a href="/plans" aria-current="page">Plans</a>'
              '<a href="/activity">Activity</a>')
-    activity = ('<a href="/">Board</a><a href="/plans">Plans</a>'
-                '<a href="/activity" aria-current="page">Activity</a>')
+    # the pages moved to the new frame keep Board and Plans, with Commands you ran in the menu
+    moved = '<nav class="nav" aria-label="Pages"><a href="/">Board</a><a href="/plans">Plans</a></nav>'
 
     assert board in _get(app)[2]
-    assert activity in _get(app, "/activity")[2]
+    assert moved in _get(app, "/activity")[2]
     assert plans in _get(app, "/plans")[2]
     assert plans in _get(app, "/plans/demo")[2]
     for path in ("/tasks/demo-t01", f"/tasks/demo-t01/runs/{run_id:05d}",
-                 "/run?task=demo-t01", "/confirm?action=stop&target=demo-t01", "/nope"):
+                 "/run?task=demo-t01"):
         assert plain in _get(app, path)[2]
+    for path in ("/confirm?action=stop&target=demo-t01", "/nope"):
+        assert moved in _get(app, path)[2]
 
 
 def test_plan_pages_show_invalid_yaml_instead_of_failing(home, repo):
@@ -3253,7 +3291,7 @@ def test_breadcrumbs_go_to_the_tasks_row_on_its_plan_page(home, repo):
     # the Back to PLAN link on an error page is unchanged
     status, _, body = _post(app, "run", {"target": "done", "max_cost": "5.00"})
     assert status == 409
-    assert '<a href="/#plan-done">Back to done</a>' in body
+    assert re.search(r'<a[^>]*href="/#plan-done">Back to done</a>', body)
 
 
 def test_task_page_links_spec_refs_into_plan_pages(home, repo):
