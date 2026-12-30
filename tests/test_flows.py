@@ -671,3 +671,64 @@ def test_web_rules_join_the_system_prompt_only_with_web(tmp_path, monkeypatch):
         assert word in block, word
     roles.step(F.Step("plan", "plan"), _ctx(tmp_path, events))
     assert "# Web rules" not in systems[-1]                         # the next step without web: none either
+
+
+def test_shell_readonly_is_a_plan_option(repo, tmp_path, monkeypatch, capsys):
+    """`shell` is a step option of the plan kind only, and `readonly` is its only value: kept on
+    flows.Step as `shell`, default None. Any other kind or value raises a ConfigError naming the
+    flow and the step. Under `shell: readonly` the plan step's agent also gets `run`, executed
+    by a sandbox that binds the worktree read-only; a plan step without `shell` keeps only the
+    read tools."""
+    cfg = C.parse({"flow": "sh", "flows": {"sh": [{"kind": "plan", "shell": "readonly"}, "build"]}})
+    steps = cfg.flows["sh"].steps                      # the flow's steps, and what parse appends to them
+    assert steps[0].shell == "readonly"                # kept on flows.Step
+    assert not any(s.shell for s in steps[1:])         # nothing else picks a shell up
+    assert F.Step("plan", "plan").shell is None        # the default: no shell
+    assert F.Step("plan", "plan", shell="readonly").shell == "readonly"
+
+    for value in ("writable", "yes", "read-only", True, 1, ["readonly"]):
+        with pytest.raises(C.ConfigError) as e:        # `readonly` is the only value there is
+            F.parse_step("sh", {"kind": "plan", "shell": value})
+        assert "flows.sh.plan" in str(e.value) and "shell" in str(e.value)
+    for kind in ("review", "verify", "gates"):         # only the planner may opt into a shell
+        with pytest.raises(C.ConfigError) as e:
+            C.parse({"flow": "sh", "flows": {"sh": [{"kind": kind, "shell": "readonly"}]}})
+        assert "flows" in str(e.value) and kind in str(e.value)
+
+    (repo / ".factory/config.yaml").write_text(
+        "flow: sh\n"
+        "flows:\n"
+        "  sh:\n"
+        "    - {kind: plan, shell: readonly}\n"
+        "    - build\n")
+    monkeypatch.chdir(repo)
+    assert main(["config"]) == 0
+    steps = yaml.safe_load(capsys.readouterr().out)["flows"]["sh"]["steps"]
+    assert next(s for s in steps if s["kind"] == "plan")["shell"] == "readonly"  # printed, like any option
+
+    d = tmp_path / ".factory/agents"
+    d.mkdir(parents=True)
+    (d / "planner.md").write_text("You are the PLANNER.\n")
+    plays = {"PLANNER": [AIMessage("the plan")], "_calls": [], "_verdicts": []}
+    monkeypatch.setattr(agents, "build_model", lambda spec: ScriptedModel(plays=plays))
+    toolsets, real_create_agent = [], agents.create_agent
+
+    def capture(model, tools, **kw):
+        toolsets.append([t.name for t in tools])
+        return real_create_agent(model, tools, **kw)
+
+    monkeypatch.setattr(agents, "create_agent", capture)
+    roles = agents.LangChainRoles(tmp_path)
+    events = []
+    read = ["read_file", "list_dir", "grep"]
+
+    roles.step(F.Step("plan", "plan"), _ctx(tmp_path, events))
+    assert toolsets[-1] == read                                   # no shell: today's read-only tools
+    roles.step(F.Step("plan", "plan", shell="readonly"), _ctx(tmp_path, events))
+    assert toolsets[-1] == read + ["run"]                         # with `shell: readonly`: `run`
+    roles.step(F.Step("plan", "plan", web=True, shell="readonly"), _ctx(tmp_path, events))
+    assert set(toolsets[-1]) == set(read + ["web_fetch", "run"])  # shell and web combine freely
+    roles.step(F.Step("plan", "plan"), _ctx(tmp_path, events))
+    assert toolsets[-1] == read                                   # the next step without shell: none either
+
+
