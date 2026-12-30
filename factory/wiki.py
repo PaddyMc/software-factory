@@ -132,6 +132,11 @@ def _parse_page(path: Path, root: Path, wiki_root: Path, errors: list[str]) -> t
     return page, text
 
 
+def parse_page(path: Path, root: Path, wiki_root: Path, errors: list[str]) -> tuple[Page, str]:
+    """Parse one wiki page for callers that need its metadata as well as validation errors."""
+    return _parse_page(path, root, wiki_root, errors)
+
+
 def _inline_links(text: str) -> list[str]:
     """Local inline Markdown targets; external URLs and pure fragments are not repository links."""
     targets = []

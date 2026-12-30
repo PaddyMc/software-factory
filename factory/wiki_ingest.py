@@ -8,7 +8,6 @@ import os
 import re
 import subprocess
 import sys
-from contextlib import closing
 from pathlib import Path, PurePosixPath
 
 from . import agents, stack, wiki
@@ -147,7 +146,7 @@ def _validate(wt: Path, cfg: Config, base_sha: str, baseline: str, source: str) 
         page_path = wt / path
         if not page_path.is_file():
             continue                         # deleting a page needs no new verified field
-        page, _ = wiki._parse_page(page_path, wt, wiki_root, [])
+        page, _ = wiki.parse_page(page_path, wt, wiki_root, [])
         if page.verified != base_sha:
             errors.append(f"{path}: verified must be the base tip {base_sha}")
         if _run(wt, "git", "cat-file", "-e", f"{baseline}:{path}").returncode != 0:
@@ -235,15 +234,19 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
         wt, remote_head = _prepare(root, home, base_sha, open_pr, no_pr)
         roles = agents.LangChainRoles(root, cfg=cfg)
         committed = []
-        with closing(DB(home / "factory.db")) as db:
+        db = DB(home / "factory.db")
+        active_run = None
+        try:
             for source in paths:
                 baseline = git(wt, "rev-parse", "HEAD")
                 run_id = db.start_wiki_run("ingest", source, BRANCH)
                 run_ids.append(run_id)
                 feedback = ""
                 totals = {"steps": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": None}
+                active_run = {"id": run_id, "baseline": baseline, "attempts": 0, "totals": totals}
                 final_report = ""
                 for attempt in range(1, ATTEMPTS + 1):
+                    active_run["attempts"] = attempt
                     transcript = home / "transcripts" / "wiki" / f"{run_id:06d}-{attempt}.jsonl"
                     transcript.parent.mkdir(parents=True, exist_ok=True)
                     with transcript.open("a") as stream:
@@ -251,13 +254,7 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                             stream.write(json.dumps(event, default=str) + "\n")
                         ctx = agents.Ctx(task=None, worktree=wt, base_sha=base_sha, attempt=attempt,
                                          sandbox=None, feedback=feedback, log=log, record=record)
-                        try:
-                            out = roles.ingest(ctx, source, model=resolved_model)
-                        except Exception as e:
-                            db.update_wiki_run(run_id, ended_at=now(), outcome="error", attempts=attempt,
-                                               report=f"{type(e).__name__}: {e}", **totals)
-                            _reset(wt, baseline)
-                            raise
+                        out = roles.ingest(ctx, source, model=resolved_model)
                     final_report = out.text
                     totals["steps"] += out.steps
                     totals["tokens_in"] += out.tokens_in
@@ -267,6 +264,7 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                     if not _changed(wt, baseline):
                         db.update_wiki_run(run_id, ended_at=now(), outcome="no_change", attempts=attempt,
                                            report=final_report, **totals)
+                        active_run = None
                         log("wiki", f"{source}: no change")
                         break
                     errors = _validate(wt, cfg, base_sha, baseline, source)
@@ -275,6 +273,7 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                         committed.append(sha)
                         db.update_wiki_run(run_id, ended_at=now(), outcome="committed", attempts=attempt,
                                            sha=sha, report=final_report, **totals)
+                        active_run = None
                         log("wiki", f"{source}: committed {sha[:12]}")
                         break
                     feedback = "\n".join(f"- {error}" for error in errors)
@@ -284,6 +283,7 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                         report = final_report + "\n\nRefused by the wiki check:\n" + feedback
                         db.update_wiki_run(run_id, ended_at=now(), outcome="refused", attempts=attempt,
                                            report=report, **totals)
+                        active_run = None
                         refused = True
                         log("wiki", f"{source}: refused")
 
@@ -300,6 +300,15 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                 for run_id in run_ids:
                     db.update_wiki_run(run_id, pr_url=pr_url)
                 log("wiki", pr_url)
+        except Exception as e:
+            if active_run is not None:
+                db.update_wiki_run(active_run["id"], ended_at=now(), outcome="error",
+                                   attempts=active_run["attempts"], report=f"{type(e).__name__}: {e}",
+                                   **active_run["totals"])
+                _reset(wt, active_run["baseline"])
+            raise
+        finally:
+            db.close()
     except (PipelineError, WikiIngestError, OSError) as e:
         print(f"wiki ingest: {e}", file=sys.stderr)
         return 1

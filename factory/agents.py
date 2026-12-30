@@ -964,13 +964,13 @@ class LangChainRoles:
         """A step's tools and task message, plus the test or build tool log when needed."""
         outputs = ctx.outputs()                  # late-bound: role() has opened this run's transcript by now
         files = OutputFiles(outputs) if outputs is not None else None
-        guard = self._guard(ctx, outputs)
         cap = READ_CAP if "trim" in step.loop else None
         if step.kind == "ingest":
             sources = self.cfg.dependency_dirs(home=Path.home(), root=self.root) + ((outputs,) if outputs else ())
             guard = WikiPathGuard(ctx.worktree, ctx.worktree / self.cfg.wiki, sources)
             tools = read_tools(ctx.worktree, guard, cap) + write_tools(ctx.worktree, guard, ToolLog())
             return tools, "Ingest the source named in the task message.", None
+        guard = self._guard(ctx, outputs)
         if step.kind == "plan":
             tools = read_tools(ctx.worktree, guard, cap)
             if step.shell == "readonly":
