@@ -9,7 +9,7 @@ import hashlib
 from importlib import resources
 import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -225,10 +225,19 @@ def _repo_guidance(worktree: Path, files: tuple[str, ...]) -> str:
     return ""
 
 
-def project_rules(cfg: Config, tester: bool = False) -> str:
+def project_rules(cfg: Config, tester: bool = False, root: Path | None = None, shell: bool = False) -> str:
     """What the gates will check beyond the contract, generated from .factory/config.yaml. The tester's
     version leaves the session log to the builder: it may write only under test_paths."""
+    root = (root or Path.cwd()).resolve()
     rules = []
+    sources = [p for p in cfg.dependency_dirs(root=root) if p.is_dir()]
+    if sources:
+        rules.append("Dependency source directories (read-only, by absolute path): "
+                     + ", ".join(f"`{p}`" for p in sources) + ".")
+    interpreter = root / ".venv/bin/python"
+    if shell and interpreter.is_file():
+        rules.append(f"The main checkout's Python interpreter is `{interpreter}`. Read installed package "
+                     f"documentation offline with `{interpreter} -c \"import pkg; help(pkg.name)\"`.")
     if cfg.session_log and tester:
         rules.append(f"The builder writes this task's session log entry under `{cfg.session_log.rstrip('/')}/`, "
                      "even when an acceptance criterion names it. Don't write one: the factory discards it.")
@@ -676,7 +685,8 @@ class LangChainRoles:
         parts = [                                    # (text, per_task): per-task parts stay out of the version
             (instructions.strip(), False),
             (contract_block(ctx.task) if step.kind != "release" else "", True),
-            (project_rules(self.cfg, tester=step.kind == "test") if step.kind != "release" else "", False),
+            (project_rules(self.cfg, tester=step.kind == "test", root=self.root,
+                           shell=step.shell == "readonly") if step.kind != "release" else "", False),
             (f"Today: {dt.date.today().isoformat()}. Worktree root is the tools' working directory.", True),
             (_repo_guidance(self.root, self.cfg.guidance), False),
         ]
@@ -898,7 +908,11 @@ class LangChainRoles:
         guard = self._guard(ctx, outputs)
         cap = READ_CAP if "trim" in step.loop else None
         if step.kind == "plan":
-            return read_tools(ctx.worktree, guard, cap), f"Plan task {ctx.task.id}.", None
+            tools = read_tools(ctx.worktree, guard, cap)
+            if step.shell == "readonly":
+                box = replace(ctx.sandbox, worktree_readonly=True) if ctx.sandbox is not None else None
+                tools += run_tool(box, ToolLog(), self.cfg.denied_commands, outputs=files)
+            return tools, f"Plan task {ctx.task.id}.", None
         if step.kind == "test":
             log = ToolLog()
             tools = (read_tools(ctx.worktree, guard, cap)
@@ -1023,7 +1037,7 @@ class LangChainRoles:
             ctx.log(tag, f"← {flag}{m.name}: {clip(content, 160) or '(empty)'}")
 
     def _guard(self, ctx: Ctx, outputs: Path | None = None) -> PathGuard:
-        sources = self.cfg.dependency_dirs() + ((outputs,) if outputs is not None else ())
+        sources = self.cfg.dependency_dirs(root=self.root) + ((outputs,) if outputs is not None else ())
         return PathGuard(ctx.worktree, sources)
 
     def plan(self, ctx: Ctx) -> Output:

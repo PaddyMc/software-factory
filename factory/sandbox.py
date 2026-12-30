@@ -52,6 +52,7 @@ class Bwrap:
     extra_rw: list[Path] = field(default_factory=list)
     cfg: SandboxConfig = field(default_factory=SandboxConfig)
     cache_readonly: bool = False
+    worktree_readonly: bool = False
 
     def _expand(self, value: str) -> str:
         return value.replace("{cache}", str(self.cache_dir)).replace("~", str(_home()), 1 if value.startswith("~") else 0)
@@ -60,7 +61,7 @@ class Bwrap:
         path = [self._expand(p) for p in self.cfg.path] + ["/usr/local/bin", "/usr/bin", "/bin"]
         env = {"HOME": str(_home()), "PATH": ":".join(path), "LANG": "C.UTF-8", "TERM": "dumb"}
         env |= {k: self._expand(v) for k, v in self.cfg.env.items()}
-        if not self.network:
+        if not self.network or self.worktree_readonly:
             env |= {k: self._expand(v) for k, v in self.cfg.offline_env.items()}
         return env
 
@@ -68,7 +69,7 @@ class Bwrap:
         home = _home()
         wt = self.worktree.resolve()
         a = ["bwrap", "--die-with-parent", "--unshare-all"]
-        if self.network:
+        if self.network and not self.worktree_readonly:
             a.append("--share-net")
         a += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
               "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", str(home)]
@@ -86,10 +87,12 @@ class Bwrap:
         admin = _admin_dir(wt)
         if admin is not None:
             common = admin.parent.parent  # <repo>/.git
-            a += ["--ro-bind", str(common), str(common), "--bind", str(admin), str(admin)]
+            a += ["--ro-bind", str(common), str(common),
+                  "--ro-bind" if self.worktree_readonly else "--bind", str(admin), str(admin)]
         for p in self.extra_rw:
             a += ["--bind", str(p), str(p)]
-        a += ["--bind", str(wt), str(wt), "--chdir", str(wt), "--clearenv"]
+        a += ["--ro-bind" if self.worktree_readonly else "--bind", str(wt), str(wt),
+              "--chdir", str(wt), "--clearenv"]
         for k, v in self.env().items():
             a += ["--setenv", k, v]
         return a + ["bash", "-c", cmd]
