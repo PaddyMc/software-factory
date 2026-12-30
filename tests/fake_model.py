@@ -6,6 +6,7 @@ from __future__ import annotations
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from pydantic import PrivateAttr
 
 
 def call(name: str, **args) -> AIMessage:
@@ -51,6 +52,7 @@ def scripts(review_verdicts: list[str], greeting: str = "hello",
 
 class ScriptedModel(BaseChatModel):
     plays: dict
+    _tools_recorded: bool = PrivateAttr(default=False)
 
     def __init__(self, **data):
         plays = data.get("plays")
@@ -64,7 +66,10 @@ class ScriptedModel(BaseChatModel):
         return "scripted"
 
     def bind_tools(self, tools, **kwargs):
-        self.plays.setdefault("_tools", []).append([getattr(t, "name", str(t)) for t in tools])
+        # LangChain binds before every model call; record each agent's model once, in creation order.
+        if not self._tools_recorded:
+            self.plays.setdefault("_tools", []).append([getattr(t, "name", str(t)) for t in tools])
+            self._tools_recorded = True
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
