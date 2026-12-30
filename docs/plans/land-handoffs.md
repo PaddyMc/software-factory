@@ -553,7 +553,7 @@ The land comment on #158 has the same why, do and blocks under the heading **fac
   - [land](land.md) and [land-fix](land-fix.md) (shipped): readiness, the lander, holds, fixes and their caps.
   - [devbox](devbox.md) (shipped): `claims.board_id`, the leased-push pattern of `factory/claims.py`, and the refresh the worker runs.
   - [compact-status](compact-status.md) supplies the board layout for `land-handoffs-t05` through `compact-status-t03` and the terminal row rule for `land-handoffs-t07` through `compact-status-t01`.
-- **Required by:** none yet. [tag-gate](tag-gate.md) can read `landstate` to say why a gate run got stuck, but doesn't need it.
+- **Required by:** [polish](polish.md) (planned 2026-12-29), which shows this plan's records in one Needs you list for the terminal and the web page, and replaces the land banner with a light. [tag-gate](tag-gate.md) can read `landstate` to say why a gate run got stuck, but doesn't need it.
 - **Shares files with:** [devbox](devbox.md)'s later tasks and [steer](steer.md) `steer-t01` also change `factory/cli.py`, in other functions. The factory's conflict rework handles a clash.
 
 ## Notes / Out of Scope

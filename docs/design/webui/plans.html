@@ -1,98 +1,64 @@
-<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Plans — factory</title><link rel="stylesheet" href="../../../factory/web/static/app.css"></head>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plans · software-factory</title>
+<link rel="stylesheet" href="../../../factory/web/static/style.css">
+</head>
 <body>
 <header class="top"><div class="wrap">
-  <a class="brand" href="board.html">factory</a><span class="repo">software-factory</span>
-  <nav class="nav"><a href="board.html">Board</a><a href="plans.html" aria-current="page">Plans</a></nav>
-  <span class="spacer"></span>
-  <form method="post" action="#"><button class="btn" type="submit">Load plans</button></form>
+  <a class="brand" href="board.html">software-factory</a>
+  <nav class="nav" aria-label="Pages"><a href="board.html">Board</a><a href="plans.html" aria-current="page">Plans</a></nav>
+  <div class="lights">
+    <span title="Up 7 minutes, process 2603186"><i class="light"></i>Worker running</span>
+    <span title="Stopped at 21:07 UTC on ghost"><i class="light bad"></i>Landing stopped</span>
+    <span title="$368.49 since the first run">$9.42 of $100 today</span>
+  </div>
+  <details class="menu" id="menu"><summary aria-label="More">•••</summary><div>
+    <form method="post" action="#"><button class="item" title="factory sync">Load plans</button></form>
+    <form method="post" action="#"><button class="item" title="factory status --refresh">Check GitHub</button></form>
+    <a class="item" href="activity.html">Commands you ran</a>
+    <a class="item" href="#">Open promotion #138</a>
+  </div></details>
 </div></header>
-<main class="wrap">
-<div class="page-head"><h1 class="lede">8 plans, 3 with work left.</h1>
-<p class="fine">1 isn't on the board yet.</p></div>
-<section class="block" aria-labelledby="h-plans">
-  <h2 id="h-plans">Plans <span class="count">8</span> <span class="aside mono">docs/plans/**/*.md</span></h2>
-  <form class="plan-search" method="get" action="/plans">
-    <div class="field">
-      <label for="plan-search-q">Search plans</label>
-      <input id="plan-search-q" type="search" name="q" value="" aria-describedby="plan-search-hint" autocomplete="off">
-      <span class="hint" id="plan-search-hint">Name, title, path or task ID</span>
-    </div>
-    <div class="plan-search-actions"><button class="btn" type="submit">Search</button></div>
-  </form>
-  <ul class="plan-list">
-    <li id="plan-bench">
-      <a class="plan-name" href="plan.html">bench</a>
-      <span class="strip" role="img" aria-label="1 merged, 1 ready, 1 failed, 1 running">
-        <i class="s-merged" title="merged"></i><i class="s-ready" title="ready"></i><i class="s-failed" title="failed"></i><i class="s-live" title="running"></i>
-      </span>
-      <span class="plan-about"><span class="plan-title">Measure the factory, decide with evidence</span>
-        <span class="plan-path">docs/plans/bench/bench.md</span></span>
-      <span class="plan-end"><span class="plan-counts">1 of 4 merged, 1 CI failing, 1 failed, 1 waiting</span><span class="num">$14.20</span></span>
-    </li>
-    <li id="plan-example">
-      <a class="plan-name" href="plan.html">example</a>
-      <span class="strip" role="img" aria-label="2 merged, 1 ready">
-        <i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i><i class="s-ready" title="ready"></i>
-      </span>
-      <span class="plan-about"><span class="plan-title">Grep workstream tasks across every plan file</span>
-        <span class="plan-path">docs/plans/example/example.md</span></span>
-      <span class="plan-end"><span class="plan-counts">2 of 3 merged, 1 ready</span><span class="num">$6.10</span></span>
-    </li>
-    <li id="plan-measure">
-      <a class="plan-name" href="plan.html">measure</a>
-      <span class="strip" role="img" aria-label="2 merged, 3 waiting">
-        <i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i><i class="s-waiting" title="waiting"></i><i class="s-waiting" title="waiting"></i><i class="s-waiting" title="waiting"></i>
-      </span>
-      <span class="plan-about"><span class="plan-title">Measure the factory, decide with evidence</span>
-        <span class="plan-path">docs/plans/measure/measure.md</span></span>
-      <span class="plan-end"><span class="plan-counts">2 of 5 merged, 3 waiting</span><span class="num">$11.40</span></span>
-    </li>
-    <li id="plan-plan-pages">
-      <a class="plan-name" href="plan.html">plan-pages</a>
-      <span class="strip" role="img" aria-label="4 not on the board">
-        <i class="s-new" title="not on the board"></i><i class="s-new" title="not on the board"></i><i class="s-new" title="not on the board"></i><i class="s-new" title="not on the board"></i>
-      </span>
-      <span class="plan-about"><span class="plan-title">Plan pages, a next step, and costs on the board</span>
-        <span class="plan-path">docs/plans/plan-pages.md</span></span>
-      <span class="plan-end"><span class="plan-counts">Not on the board yet</span><span class="num">—</span></span>
-    </li>
-    <li id="plan-thoughts-notes">
-      <a class="plan-name" href="plan.html">thoughts-notes</a>
-      <span class="strip" role="img" aria-label="no task contracts"></span>
-      <span class="plan-about"><span class="plan-title">Notes without contracts stay readable</span>
-        <span class="plan-path">docs/plans/thoughts/notes.md</span></span>
-      <span class="plan-end"><span class="plan-counts">No task contracts</span><span class="num">—</span></span>
-    </li>
-  </ul>
-  <details class="finished plans-finished" id="finished">
-    <summary>3 finished plans</summary>
-    <ul class="plan-list">
-      <li id="plan-agent-flows">
-        <a class="plan-name" href="plan.html">agent-flows</a>
-        <span class="strip" role="img" aria-label="3 merged"><i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i></span>
-        <span class="plan-about"><span class="plan-title">Agent flows</span>
-          <span class="plan-path plan-path-finished">docs/plans/agent-flows.md</span></span>
-        <span class="plan-end"><span class="plan-counts">3 of 3 merged</span><span class="num">$8.40</span></span>
-      </li>
-      <li id="plan-thoughts">
-        <a class="plan-name" href="plan.html">thoughts</a>
-        <span class="strip" role="img" aria-label="3 merged"><i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i></span>
-        <span class="plan-about"><span class="plan-title">Factory design thoughts</span>
-          <span class="plan-path plan-path-finished">docs/plans/thoughts/thoughts.md</span></span>
-        <span class="plan-end"><span class="plan-counts">3 of 3 merged</span><span class="num">$4.80</span></span>
-      </li>
-      <li id="plan-webui">
-        <a class="plan-name" href="plan.html">webui</a>
-        <span class="strip" role="img" aria-label="6 merged"><i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i><i class="s-merged" title="merged"></i></span>
-        <span class="plan-about"><span class="plan-title">WebUI</span>
-          <span class="plan-path plan-path-finished">docs/plans/webui.md</span></span>
-        <span class="plan-end"><span class="plan-counts">6 of 6 merged</span><span class="num">$28.30</span></span>
-      </li>
-    </ul>
-  </details>
+<div class="banner" role="alert" hidden>Can’t reach factory web. This page stopped updating.</div>
+<main class="wrap" data-refresh="2">
+<div class="head"><h1>10 plans are open.</h1></div>
+
+<form class="search" method="get" action="#" role="search">
+  <input type="search" name="q" aria-label="Find a plan or a task" placeholder="Find a plan or a task"><button class="btn">Search</button>
+</form>
+
+<section class="block" aria-label="Open plans">
+<ul class="plans">
+  <li class="plan with-title" id="plan-agent-loop-perf"><span><a href="plan.html"><b>agent-loop-perf</b></a><span class="title">Agent loop performance</span></span><span class="strip" role="img" aria-label="4 merged, 1 ready"><i class="mark s-merged" title="agent-loop-perf-t01: Merged"></i><i class="mark s-merged" title="agent-loop-perf-t02: Merged"></i><i class="mark s-merged" title="agent-loop-perf-t03: Merged"></i><i class="mark s-merged" title="agent-loop-perf-t04: Merged"></i><i class="mark s-ready" title="agent-loop-perf-t05: Ready"></i></span><span class="num">4 of 5</span><span class="num cost">$9.07</span></li>
+  <li class="plan with-title" id="plan-evals"><span><a href="plan.html"><b>evals</b></a><span class="title">Better evals, and a loop that uses them</span></span><span class="strip" role="img" aria-label="8 merged, 1 ready"><i class="mark s-merged" title="evals-t01: Merged"></i><i class="mark s-merged" title="evals-t02: Merged"></i><i class="mark s-merged" title="evals-t03: Merged"></i><i class="mark s-merged" title="evals-t04: Merged"></i><i class="mark s-merged" title="evals-t05: Merged"></i><i class="mark s-merged" title="evals-t06: Merged"></i><i class="mark s-merged" title="evals-t07: Merged"></i><i class="mark s-merged" title="evals-t08: Merged"></i><i class="mark s-ready" title="evals-t09: Ready"></i></span><span class="num">8 of 9</span><span class="num cost">$41.34</span></li>
+  <li class="plan with-title" id="plan-external-evals"><span><a href="plan.html"><b>external-evals</b></a><span class="title">Measure the factory on SWE-rebench</span></span><span class="strip" role="img" aria-label="4 merged, 1 running, 1 waiting, 4 on hold"><i class="mark s-merged" title="external-evals-t01: Merged"></i><i class="mark s-merged" title="external-evals-t02: Merged"></i><i class="mark s-merged" title="external-evals-t03: Merged"></i><i class="mark s-merged" title="external-evals-t04: Merged"></i><i class="mark s-live" title="external-evals-t05: Running"></i><i class="mark s-waiting" title="external-evals-t06: Waiting"></i><i class="mark s-held" title="external-evals-t07: On hold"></i><i class="mark s-held" title="external-evals-t08: On hold"></i><i class="mark s-held" title="external-evals-t09: On hold"></i><i class="mark s-held" title="external-evals-t10: On hold"></i></span><span class="num">4 of 10</span><span class="num cost">$17.76</span></li>
+  <li class="plan with-title" id="plan-flow-tuning"><span><a href="plan.html"><b>flow-tuning</b></a><span class="title">Tune the strict flow from data</span></span><span class="strip" role="img" aria-label="5 merged, 1 waiting"><i class="mark s-merged" title="flow-tuning-t01: Merged"></i><i class="mark s-merged" title="flow-tuning-t02: Merged"></i><i class="mark s-merged" title="flow-tuning-t03: Merged"></i><i class="mark s-merged" title="flow-tuning-t04: Merged"></i><i class="mark s-merged" title="flow-tuning-t05: Merged"></i><i class="mark s-waiting" title="flow-tuning-t06: Waiting"></i></span><span class="num">5 of 6</span><span class="num cost">$8.63</span></li>
+  <li class="plan with-title" id="plan-land-handoffs"><span><a href="plan.html"><b>land-handoffs</b></a><span class="title">Land says what it needs from you</span></span><span class="strip" role="img" aria-label="8 merged, 1 failed"><i class="mark s-merged" title="land-handoffs-t01: Merged"></i><i class="mark s-merged" title="land-handoffs-t02: Merged"></i><i class="mark s-merged" title="land-handoffs-t03: Merged"></i><i class="mark s-merged" title="land-handoffs-t04: Merged"></i><i class="mark s-merged" title="land-handoffs-t05: Merged"></i><i class="mark s-merged" title="land-handoffs-t06: Merged"></i><i class="mark s-merged" title="land-handoffs-t07: Merged"></i><i class="mark s-merged" title="land-handoffs-t08: Merged"></i><i class="mark s-failed" title="land-handoffs-t09: Failed"></i></span><span class="num">8 of 9</span><span class="num cost">$35.81</span></li>
+  <li class="plan with-title" id="plan-security-review"><span><a href="plan.html"><b>security-review</b></a><span class="title">Review every change for security</span></span><span class="strip" role="img" aria-label="4 merged, 1 PR open, 2 running"><i class="mark s-merged" title="security-review-t01: Merged"></i><i class="mark s-merged" title="security-review-t02: Merged"></i><i class="mark s-merged" title="security-review-t03: Merged"></i><i class="mark s-merged" title="security-review-t04: Merged"></i><i class="mark s-live" title="security-review-t05: Running"></i><i class="mark s-pr" title="security-review-t06: PR open"></i><i class="mark s-live" title="security-review-t07: Running"></i></span><span class="num">4 of 7</span><span class="num cost">$11.38</span></li>
+  <li class="plan with-title" id="plan-tag-gate"><span><a href="plan.html"><b>tag-gate</b></a><span class="title">A live run before every release</span></span><span class="strip" role="img" aria-label="1 merged, 1 failed, 4 waiting"><i class="mark s-merged" title="tag-gate-t01: Merged"></i><i class="mark s-failed" title="tag-gate-t02: Failed"></i><i class="mark s-waiting" title="tag-gate-t03: Waiting"></i><i class="mark s-waiting" title="tag-gate-t04: Waiting"></i><i class="mark s-waiting" title="tag-gate-t05: Waiting"></i><i class="mark s-waiting" title="tag-gate-t06: Waiting"></i></span><span class="num">1 of 6</span><span class="num cost">$5.03</span></li>
+  <li class="plan with-title" id="plan-thought-timeline"><span><a href="plan.html"><b>thought-timeline</b></a><span class="title">Follow what an agent thought</span></span><span class="strip" role="img" aria-label="1 merged, 1 ready, 1 waiting"><i class="mark s-merged" title="thought-timeline-t01: Merged"></i><i class="mark s-ready" title="thought-timeline-t02: Ready"></i><i class="mark s-waiting" title="thought-timeline-t03: Waiting"></i></span><span class="num">1 of 3</span><span class="num cost">$1.37</span></li>
+  <li class="plan with-title" id="plan-web-tools"><span><a href="plan.html"><b>web-tools</b></a><span class="title">Let agents look things up</span></span><span class="strip" role="img" aria-label="1 ready, 5 waiting"><i class="mark s-ready" title="web-tools-t01: Ready"></i><i class="mark s-waiting" title="web-tools-t02: Waiting"></i><i class="mark s-waiting" title="web-tools-t03: Waiting"></i><i class="mark s-waiting" title="web-tools-t04: Waiting"></i><i class="mark s-waiting" title="web-tools-t05: Waiting"></i><i class="mark s-waiting" title="web-tools-t06: Waiting"></i></span><span class="num">0 of 6</span><span class="num cost"></span></li>
+  <li class="plan with-title" id="plan-wiki"><span><a href="plan.html"><b>wiki</b></a><span class="title">Learn from feedback</span></span><span class="strip" role="img" aria-label="7 waiting"><i class="mark s-waiting" title="wiki-t01: Waiting"></i><i class="mark s-waiting" title="wiki-t02: Waiting"></i><i class="mark s-waiting" title="wiki-t03: Waiting"></i><i class="mark s-waiting" title="wiki-t04: Waiting"></i><i class="mark s-waiting" title="wiki-t05: Waiting"></i><i class="mark s-waiting" title="wiki-t06: Waiting"></i><i class="mark s-waiting" title="wiki-t07: Waiting"></i></span><span class="num">0 of 7</span><span class="num cost"></span></li>
+  <li class="plan with-title" id="plan-polish"><span><a href="plan.html"><b>polish</b></a><span class="title">A finished look for status and the web page</span></span><span class="strip" role="img" aria-label="10 not loaded"><i class="mark s-new" title="polish-t01: Not loaded"></i><i class="mark s-new" title="polish-t02: Not loaded"></i><i class="mark s-new" title="polish-t03: Not loaded"></i><i class="mark s-new" title="polish-t04: Not loaded"></i><i class="mark s-new" title="polish-t05: Not loaded"></i><i class="mark s-new" title="polish-t06: Not loaded"></i><i class="mark s-new" title="polish-t07: Not loaded"></i><i class="mark s-new" title="polish-t08: Not loaded"></i><i class="mark s-new" title="polish-t09: Not loaded"></i><i class="mark s-new" title="polish-t10: Not loaded"></i></span><span class="num">Not loaded</span><span class="num cost"></span></li>
+  <li class="plan with-title" id="plan-notes"><span><a href="plan.html"><b>notes</b></a><span class="title">Notes without task contracts</span></span><span class="strip" role="img" aria-label=""></span><span class="num">No tasks</span><span class="num cost"></span></li>
+</ul>
 </section>
+
+<section class="block" aria-label="Finished plans">
+  <details class="fold" id="finished"><summary><b>Finished</b><span class="soft">21 plans</span></summary><div>
+<ul class="plans">
+  <li class="plan with-title" id="plan-agent-flows"><span><a href="plan.html"><b>agent-flows</b></a><span class="title">Choose the agents and the order they run in</span></span><span class="strip" role="img" aria-label="5 merged"><i class="mark s-merged" title="agent-flows-t01: Merged"></i><i class="mark s-merged" title="agent-flows-t02: Merged"></i><i class="mark s-merged" title="agent-flows-t03: Merged"></i><i class="mark s-merged" title="agent-flows-t04: Merged"></i><i class="mark s-merged" title="agent-flows-t05: Merged"></i></span><span class="num">5 of 5</span><span class="num cost">$8.40</span></li>
+  <li class="plan with-title" id="plan-compact-status"><span><a href="plan.html"><b>compact-status</b></a><span class="title">Find active work and search plans</span></span><span class="strip" role="img" aria-label="3 merged"><i class="mark s-merged" title="compact-status-t01: Merged"></i><i class="mark s-merged" title="compact-status-t02: Merged"></i><i class="mark s-merged" title="compact-status-t03: Merged"></i></span><span class="num">3 of 3</span><span class="num cost">$6.02</span></li>
+  <li class="plan with-title" id="plan-thoughts"><span><a href="plan.html"><b>thoughts</b></a><span class="title">Show what a model thought</span></span><span class="strip" role="img" aria-label="3 merged"><i class="mark s-merged" title="thoughts-t01: Merged"></i><i class="mark s-merged" title="thoughts-t02: Merged"></i><i class="mark s-merged" title="thoughts-t03: Merged"></i></span><span class="num">3 of 3</span><span class="num cost">$4.80</span></li>
+  <li class="plan with-title" id="plan-webui"><span><a href="plan.html"><b>webui</b></a><span class="title">Manage the factory from a browser</span></span><span class="strip" role="img" aria-label="6 merged"><i class="mark s-merged" title="webui-t01: Merged"></i><i class="mark s-merged" title="webui-t02: Merged"></i><i class="mark s-merged" title="webui-t03: Merged"></i><i class="mark s-merged" title="webui-t04: Merged"></i><i class="mark s-merged" title="webui-t05: Merged"></i><i class="mark s-merged" title="webui-t06: Merged"></i></span><span class="num">6 of 6</span><span class="num cost">$12.77</span></li>
+</ul>
+  </div></details>
+</section>
+
+<footer class="foot">factory 0.1.0, board in ~/.local/share/factory/software-factory</footer>
 </main>
-<footer class="foot wrap"><span>docs/plans/**/*.md</span><span>factory 0.1.0</span></footer>
-</body></html>
+</body>
+</html>

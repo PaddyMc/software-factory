@@ -3,133 +3,75 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bench-t04, build 3 · software-factory</title>
-<link rel="stylesheet" href="../../../factory/web/static/app.css">
+<title>tag-gate-t02, build 1 · software-factory</title>
+<link rel="stylesheet" href="../../../factory/web/static/style.css">
 </head>
 <body>
-
-<header class="top">
-  <div class="wrap">
-    <a class="brand" href="board.html">factory <span>/ software-factory</span></a>
-    <nav class="nav" aria-label="Pages">
-      <a href="board.html">Board</a>
-      <a href="plans.html">Plans</a>
-      <a href="activity.html">Activity</a>
-    </nav>
+<header class="top"><div class="wrap">
+  <a class="brand" href="board.html">software-factory</a>
+  <nav class="nav" aria-label="Pages"><a href="board.html">Board</a><a href="plans.html">Plans</a></nav>
+  <div class="lights">
+    <span title="Up 7 minutes, process 2603186"><i class="light"></i>Worker running</span>
+    <span title="Stopped at 21:07 UTC on ghost"><i class="light bad"></i>Landing stopped</span>
+    <span title="$368.49 since the first run">$9.42 of $100 today</span>
   </div>
-</header>
-
+  <details class="menu" id="menu"><summary aria-label="More">•••</summary><div>
+    <form method="post" action="#"><button class="item" title="factory sync">Load plans</button></form>
+    <form method="post" action="#"><button class="item" title="factory status --refresh">Check GitHub</button></form>
+    <a class="item" href="activity.html">Commands you ran</a>
+    <a class="item" href="#">Open promotion #138</a>
+  </div></details>
+</div></header>
+<div class="banner" role="alert" hidden>Can’t reach factory web. This page stopped updating.</div>
 <main class="wrap">
+<div class="head">
+  <p class="crumb"><a href="task.html">tag-gate-t02</a></p>
+  <h1>What the builder did.</h1>
+  <dl class="facts"><div><dt>Result</dt> <dd>Committed</dd></div><div><dt>Steps</dt> <dd>31</dd></div><div><dt>Cost</dt> <dd>$0.77</dd></div><div><dt>Time</dt> <dd>15m in the model, 4m in tools</dd></div><div><dt>Model</dt> <dd>kimi-k3.1-pro</dd></div><div><dt>Tokens</dt> <dd>1.2M in, 14k out, 9.8k of them thinking</dd></div></dl>
+</div>
 
-  <div class="page-head">
-    <ol class="crumbs">
-      <li><a href="board.html">Board</a></li>
-      <li><a href="board.html#plan-bench">bench</a></li>
-      <li><a href="task.html">bench-t04</a></li>
-      <li>build 3</li>
-    </ol>
-    <div class="task-id">
-      <span>build 3</span>
-      <span class="outcome o-good">committed</span>
-    </div>
-    <h1 class="task-goal">What the builder did, step by step.</h1>
-    <dl class="facts">
-      <div><dt>model</dt><dd>openrouter:moonshotai/kimi-k3.1-pro</dd></div>
-      <div><dt>steps</dt><dd>31</dd></div>
-      <div><dt>tokens</dt><dd>1,204k in, 14k out (9,812 thinking)</dd></div>
-      <div><dt>cost</dt><dd>$0.11</dd></div>
-      <div><dt>time</dt><dd>2m 40s in the model, 58s in tools</dd></div>
-      <div><dt>tools</dt><dd>run 9, read_file 12, edit_file 7</dd></div>
-    </dl>
+<section class="block" aria-label="What it was given">
+  <details class="fold" id="t-system"><summary><b>Instructions</b><span class="soft">14,212 characters</span></summary><div><pre class="output">You are the BUILDER for one task contract.</pre></div></details>
+  <details class="fold" id="t-task"><summary><b>Task</b><span class="soft">6,031 characters</span></summary><div><pre class="output">goal: A local stand-in for GitHub answers the gh calls the factory makes.</pre></div></details>
+</section>
+
+<section class="block" aria-label="Steps">
+<div class="step" id="turn-1">
+  <div title="18k tokens in, 210 out, 152 of them thinking"><b>Step 1</b>4s, $0.004</div>
+  <div>
+    <p class="thought">The factory calls gh from github.py, claims.py and reviews.py. Before writing the stand-in I need the exact argument lists, so read those three first and note each call.</p>
+    <p class="says">I’ll list every gh call the factory makes first.</p>
+    <p class="call"><b>Searched</b><code>&quot;gh&quot;, in factory/</code></p>
+    <details class="more" id="t-1-0"><summary>Result, 21,904 characters</summary><pre class="output">factory/github.py:41: run([&quot;gh&quot;, &quot;pr&quot;, &quot;view&quot;, …</pre></details>
   </div>
+</div>
+<div class="step" id="turn-2">
+  <div title="24k tokens in, 412 out, 318 of them thinking"><b>Step 2</b>48s, $0.005</div>
+  <div>
+    <p class="thought">22 calls, in four groups: pr view, pr create, api GET and api PATCH. The checks endpoint is the odd one, because the stand-in has to run the project’s tests to answer it…</p>
+    <details class="more" id="t-2-thought"><summary>The rest of the thought, 246 characters</summary><pre class="output">I’ll cache a commit’s result by its hash, so asking twice doesn’t run the tests twice.</pre></details>
+    <p class="call"><b>Ran</b><code>uv run pytest -q tests/test_tag_gate_github.py</code></p>
+    <pre class="output">exit 1
+FAILED tests/test_tag_gate_github.py::test_pull_requests_follow_their_branches
+6 failed in 3.10s</pre>
+    <p class="call"><b>Ran</b><code>git commit -am wip</code></p>
+    <pre class="output refused">Refused: the factory commits for you.</pre>
+  </div>
+</div>
+<div class="step you">
+  <div><b>You</b><time datetime="2026-12-28T16:38:40Z">5 hours ago</time></div>
+  <div><p class="says">Answer an unknown call with exit code 2 and print the call, so a new one is easy to spot.</p></div>
+</div>
+<div class="step" id="turn-3">
+  <div title="27k tokens in, 640 out"><b>Step 3</b>9s, $0.006</div>
+  <div>
+    <p class="says">Unknown calls now print themselves and exit 2.</p>
+    <p class="call"><b>Edited</b><code>factory/tag_gate/github.py</code></p>
+  </div>
+</div>
+</section>
 
-  <section class="block" aria-labelledby="h-steps">
-    <h2 id="h-steps">Steps <span class="count">31</span></h2>
-
-    <details class="fold" id="t-system"><summary>What the agent was told (14,212 characters)</summary></details>
-    <details class="fold" id="t-task"><summary>The task it was given (6,031 characters)</summary></details>
-
-    <div class="step">
-      <div>
-        <div class="step-n">Step 1</div>
-        <div class="step-facts">4.1s in the model<br>18k in, 210 out<br>152 thinking<br>$0.004</div>
-      </div>
-      <div>
-        <div class="thinks">
-          <div class="thinks-head">Thought, 152 tokens</div>
-          <p>The test that fails compares two runs, and the assertion wants a line saying the build prompt changed. So the header has to compare prompt_sha per step, not per run. report.py builds the header, so start there and check how a run's steps are stored before touching anything.</p>
-        </div>
-        <p class="says">The compare header is missing the per-step prompt_sha line. I'll read the report module first.</p>
-        <div class="call">
-          <div class="call-name"><b>read_file</b>(path=factory/bench/report.py)</div>
-          <details class="fold" id="t-1-0"><summary>Result, 21,904 characters</summary></details>
-        </div>
-      </div>
-    </div>
-
-    <div class="step">
-      <div>
-        <div class="step-n">Step 2</div>
-        <div class="step-facts">6.8s in the model, 41s in tools<br>24k in, 412 out<br>318 thinking<br>$0.005</div>
-      </div>
-      <div>
-        <div class="thinks">
-          <div class="thinks-head">Thought, 318 tokens</div>
-          <p>report.py keeps each run's steps as a list of dicts with name, model and prompt_sha, and compare_header only looks at the first one. That explains the missing line: when only the build prompt changes, the first step is the planner, whose prompt is the same, so nothing differs. I need to walk both runs' steps by name and report every step whose prompt_sha differs.
-
-Before editing, run the bench tests to see the failure as it stands. The second failing test, the interrupted run, raises KeyError: 'outcome', which looks like a different cause: cells that never ran have no outcome key. If the test…</p>
-          <details class="fold" id="t-2-thought"><summary>The rest of the thought, 246 characters</summary><p>run confirms both, fix the header first and handle missing outcomes as not run, rather than defaulting them to failed, because the contract counts cells not run separately.
-
-Committing between the two fixes would make the change easier to review.</p></details>
-        </div>
-        <div class="call">
-          <div class="call-name"><b>run</b>(command=uv run pytest -q tests/test_bench.py)</div>
-          <pre class="result">exit 1
-FAILED tests/test_bench.py::test_compare_flags_changed_cases_models_and_prompts
-1 failed, 21 passed in 40.77s</pre>
-        </div>
-        <div class="call">
-          <div class="call-name"><b>run</b>(command=git commit -am wip)</div>
-          <pre class="result refused">refused: command matches denied pattern '\bgit\s+(push|commit|reset|checkout|switch|rebase|merge|tag|worktree|remote)\b'</pre>
-        </div>
-      </div>
-    </div>
-
-    <div class="step said">
-      <div>
-        <div class="step-n">You said</div>
-        <div class="step-facts">before step 3<br><time datetime="2026-11-13T21:38:40Z">21:38:40</time></div>
-      </div>
-      <div>
-        <p class="says">Don't commit: the factory commits for you. Fix the compare header first, then count the cells that never ran.</p>
-        <p class="said-via">Sent at 21:38:31 with factory say bench-t04.</p>
-      </div>
-    </div>
-
-    <div class="step">
-      <div>
-        <div class="step-n">Step 3</div>
-        <div class="step-facts">3.2s in the model<br>25k in, 388 out<br>121 thinking<br>$0.005</div>
-      </div>
-      <div>
-        <div class="thinks">
-          <div class="thinks-head">Thought, 121 tokens</div>
-          <p class="thinks-none">The model didn't share its reasoning.</p>
-        </div>
-        <p class="says">Understood, the factory commits for me. Adding the prompt_sha comparison to the header.</p>
-        <div class="call">
-          <div class="call-name"><b>edit_file</b>(path=factory/bench/report.py)</div>
-          <pre class="result">ok</pre>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <footer class="foot">
-    <span>factory web 0.1.0</span>
-    <span>127.0.0.1:8765, this machine only</span>
-    <span>state in ~/.local/share/factory/software-factory</span>
-  </footer>
+<footer class="foot">factory 0.1.0, board in ~/.local/share/factory/software-factory</footer>
 </main>
 </body>
 </html>

@@ -166,7 +166,7 @@ Run the exact pytest node IDs in each contract and the configured `uv run pytest
 ## Cross-Workstream Coordination
 
 - **Depends on** [thoughts](thoughts.md). Its merged `thoughts-t02` provides the terminal transcript and `thoughts-t03` the web presentation. The latter builds on [webui](webui.md)’s `webui-t05` transcript route.
-- **Required by** no current workstream. The timeline reads saved events and can be delivered independently of changes to agent flows.
+- **Required by** [polish](polish.md). `polish-t05` and `polish-t06` wait for `thought-timeline-t03`, which edits the same files, and `polish-t10` redraws the thoughts page. The timeline reads saved events and can be delivered independently of changes to agent flows.
 
 ## Notes / Out of Scope
 

@@ -397,6 +397,7 @@ The project configures no `e2e` gate. The `App.handle` tests are the end-to-end 
 
 - **Depends on:** [webui](webui.md), merged. These pages extend `factory web`, its stylesheet, its status words and its Load plans job.
 - **Required by [compact-status](compact-status.md).** `compact-status-t02` adds search and a finished group to the index from `plan-pages-t02`. It reuses the task anchors and links from t02 and t03.
+- **Required by [polish](polish.md).** `polish-t09` redraws the index and the plan page; anchors, links and search stay.
 - **Overlaps:** [flow-tuning](flow-tuning.md) and [security-review](security-review.md). `flow-tuning-t05` and `security-review-t07` also edit `docs/reference.md`, `docs/architecture.md`, `NEXT.md` and the factory-ops skill, and `security-review-t05` touches `factory/web/views.py` (see Risk 9). Neither waits on this plan, nor this plan on them.
 - **Related:** [factory-spec](factory-spec.md) describes the factory shipped at `8bd7012`. Its operator-interfaces chapter (`factory-spec-t04`) therefore leaves out these pages, and a later edition covers them.
 

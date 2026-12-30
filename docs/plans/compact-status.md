@@ -233,6 +233,7 @@ For a browser check, use a mixed board at 360 and 1280 pixels. Find a finished p
 
 - **Depends on shipped work.** [devbox](devbox.md) `devbox-t10` supplies claim details. [plan-pages](plan-pages.md) `plan-pages-t02` and `plan-pages-t03` supply the index, plan links and task anchors. [webui](webui.md) `webui-t03`, `webui-t06` and `webui-t07` supply the cards, live refresh and actions. No unshipped work blocks t01.
 - **Required by [land-handoffs](land-handoffs.md).** `land-handoffs-t07` builds on `compact-status-t01` for `cmd_status`. `land-handoffs-t05` builds on `compact-status-t03` in the same board renderer. That plan owns the Needs you and Landing sections.
+- **Required by [polish](polish.md).** `polish-t03` and `polish-t04` replace the terminal listing from `compact-status-t01`, `polish-t07` the board cards from `compact-status-t03`, and `polish-t09` restyles the search from `compact-status-t02`.
 
 ## Notes / Out of Scope
 
