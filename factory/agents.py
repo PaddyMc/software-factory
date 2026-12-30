@@ -104,7 +104,7 @@ class Roles(Protocol):
     def resolve(self, ctx: Ctx, step: Step = Step("build", "build")) -> Output: ...
     def review(self, ctx: Ctx) -> Output: ...
     def verify(self, ctx: Ctx) -> Output: ...
-    def ingest(self, ctx: Ctx, source: str, model: str | None = None) -> Output: ...
+    def ingest(self, ctx: Ctx, source: str, model: str | None = None, brief: str | None = None) -> Output: ...
 
 
 def parse_verdict(text: str) -> str:
@@ -1121,11 +1121,12 @@ class LangChainRoles:
     def verify(self, ctx: Ctx) -> Output:
         return self.step(Step("verify", "verify"), ctx)
 
-    def ingest(self, ctx: Ctx, source: str, model: str | None = None) -> Output:
-        msg = (f"Ingest `{source}` into `{self.cfg.wiki}/`.\n\n"
-               f"The source and the wiki are being checked at the base tip `{ctx.base_sha}`. "
-               f"Every page you change must have `verified: {ctx.base_sha}`; every new page must include "
-               f"`{source}` in its `sources`. Add exactly one log entry for this source.")
+    def ingest(self, ctx: Ctx, source: str, model: str | None = None, brief: str | None = None) -> Output:
+        msg = brief if brief is not None else (
+            f"Ingest `{source}` into `{self.cfg.wiki}/`.\n\n"
+            f"The source and the wiki are being checked at the base tip `{ctx.base_sha}`. "
+            f"Every page you change must have `verified: {ctx.base_sha}`; every new page must include "
+            f"`{source}` in its `sources`. Add exactly one log entry for this source.")
         if ctx.feedback:
             msg += f"\n\n# Errors to fix from the previous attempt\n\n{ctx.feedback}"
         return self.step(Step("ingest", "ingest", model=model), ctx, tag=f"ingest#{ctx.attempt}", message=msg)
