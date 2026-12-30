@@ -1246,6 +1246,12 @@ def cmd_land(a) -> int:
     return 0
 
 
+def cmd_tag_gate(a) -> int:
+    from .tag_gate.run import main as tag_gate_main
+
+    return tag_gate_main(a)
+
+
 def cmd_promote(a) -> int:
     if a.show:
         db = _db()
@@ -2476,6 +2482,19 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--model", default=None, help="override the lander's model")
     s.add_argument("--no-sandbox", action="store_true")
     s.set_defaults(fn=cmd_land)
+
+    s = sub.add_parser("tag-gate", help="build, land and score the notes project in a disposable directory")
+    s.add_argument("--max-cost", type=float, default=10.0, metavar="USD",
+                   help="total board spend cap (default: 10)")
+    s.add_argument("--out", metavar="DIR",
+                   help="run directory (default: FACTORY_HOME/tag-gate/<UTC timestamp>)")
+    s.add_argument("--model", metavar="SPEC", help="override every factory role's model")
+    s.add_argument("--timeout", type=float, default=90.0, metavar="MINUTES",
+                   help="whole-gate timeout (default: 90)")
+    s.add_argument("--dry-run", action="store_true",
+                   help="materialize and validate the project, list the run, but call no model")
+    s.add_argument("--no-sandbox", action="store_true", help="run factory and check commands without bubblewrap")
+    s.set_defaults(fn=cmd_tag_gate)
 
     s = sub.add_parser("promote", help="open or update the PR from the land trunk to the release branch")
     s.add_argument("--dry-run", action="store_true", help="print the PR title and body without changing GitHub")
