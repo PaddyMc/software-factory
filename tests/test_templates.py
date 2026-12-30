@@ -268,6 +268,16 @@ def test_prompt_command_shows_the_prompt_in_effect(repo, monkeypatch, capsys):
     assert main(["prompt", "judge"]) == 2
 
 
+def test_prompt_command_shows_the_ingester(repo, monkeypatch, capsys):
+    """`factory prompt ingest` prints the ingester's shipped prompt, the knowledge crew's own role."""
+    monkeypatch.chdir(repo)
+    assert main(["prompt", "ingest"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"# {PACKAGE / 'prompts/ingester.md'} · model openrouter:")
+    assert "You are the INGESTER" in out
+    assert main(["prompt", "ingester"]) == 0                       # the prompt file's stem answers too
+
+
 def test_a_repository_can_override_a_prompt_and_set_models(repo):
     override = repo / ".factory/agents/reviewer.md"
     override.parent.mkdir(parents=True)
