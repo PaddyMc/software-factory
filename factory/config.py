@@ -343,6 +343,12 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
             if not isinstance(search, dict) or not all(isinstance(k, str) and isinstance(v, str)
                                                        for k, v in search.items()):
                 raise ConfigError("web.search must be a mapping of string settings")
+            engine = search.get("engine")
+            if engine not in {"searxng", "brave", "exa", "tavily"}:
+                raise ConfigError("web.search.engine must be one of: searxng, brave, exa, tavily")
+            _known(search, {"engine", "url"} if engine == "searxng" else {"engine"}, "web.search")
+            if engine == "searxng" and not search.get("url"):
+                raise ConfigError("web.search.url is required for searxng")
             values["search"] = dict(search)
         kw["web"] = WebConfig(**values)
     from . import flows as F                                  # lazy: flows.py imports ConfigError from this module
