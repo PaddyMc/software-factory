@@ -229,7 +229,7 @@ form { margin: 0; }
 
 /* ------------------------------------------------------------ notices: the result of the last thing you pressed */
 
-.notice { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 1rem; margin-top: 1.5rem; padding: 0.7rem 1rem; border-radius: 8px; background: var(--raised); }
+.notice, .notice-ok { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 1rem; margin-top: 1.5rem; padding: 0.7rem 1rem; border-radius: 8px; background: var(--raised); }
 .notice .mark { width: 8px; height: 8px; }
 .notice .mark + span { flex: 0 1 auto; max-width: calc(100% - 1.75rem); }
 .notice > :last-child:not(:first-child) { margin-left: auto; }

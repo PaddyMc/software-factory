@@ -6,6 +6,7 @@ import importlib.resources
 import re
 import secrets
 import shlex
+import sqlite3
 import sys
 import threading
 import time
@@ -22,6 +23,7 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'
        "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 STATIC_TYPES = {
     "app.css": "text/css; charset=utf-8",
+    "style.css": "text/css; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml",
     "fonts/dm-mono-400.woff2": "font/woff2",
@@ -68,8 +70,18 @@ class App:
         return status, headers + (extra or []), body
 
     def _error(self, status: int, title: str, message: str,
-               extra: list[tuple[str, str]] | None = None, back=("Back to the board", "/")):
-        page = views.error_page(self.project, self.home, self.port, title, message, back).encode()
+               extra: list[tuple[str, str]] | None = None, back=("Back to the board", "/"),
+               request_path: str = "/"):
+        try:
+            db = open_db(self.home, readonly=True)
+        except sqlite3.OperationalError:
+            page = views.error_page(self.project, self.home, self.port, title, message, back).encode()
+            return self._response(status, "text/html; charset=utf-8", page, extra)
+        try:
+            page = views.error(db, self.config, self.home, self.token, request_path,
+                               title, message, back).encode()
+        finally:
+            db.close()
         return self._response(status, "text/html; charset=utf-8", page, extra)
 
     def _redirect(self, location: str):
@@ -338,7 +350,8 @@ class App:
         argv = [sys.executable, "-m", "factory.cli", *args]
         job_id = jobs.start(self.home, self.root, argv, command, kind, job_target, self.launch)
         if kind == "stop":
-            return self._redirect(f"/activity?job={job_id}")
+            destination = back[1] if back[1].startswith("/tasks/") else "/"
+            return self._redirect(f"{destination}?job={job_id}")
         return self._quick_redirect(form, job_id)
 
     def handle(self, method: str, path: str, headers, body: bytes):
@@ -394,8 +407,12 @@ class App:
                 db.close()
             return self._response(200, "text/html; charset=utf-8", page)
         if path == "/activity":
-            page = views.activity(self.home, self.project, self.port,
-                                  self._notice_job(request_path)).encode()
+            db = open_db(self.home, readonly=True)
+            try:
+                page = views.activity(db, self.config, self.home, self.token, request_path,
+                                      self._notice_job(request_path)).encode()
+            finally:
+                db.close()
             return self._response(200, "text/html; charset=utf-8", page)
         if path == "/confirm":
             query = self._query(request_path)
@@ -406,10 +423,10 @@ class App:
             db = open_db(self.home, readonly=True)
             try:
                 applies, why, back = self._validate(db, action, target)
+                page = views.confirm(db, self.config, self.home, self.token, request_path,
+                                     action, target, applies, why, back).encode()
             finally:
                 db.close()
-            page = views.confirm(self.project, self.home, self.port, self.token,
-                                 action, target, applies, why, back).encode()
             return self._response(200, "text/html; charset=utf-8", page)
         if path == "/run":
             query = self._query(request_path)
