@@ -35,7 +35,7 @@ Re-running `factory init` is safe: it keeps existing files, and `--force` overwr
 
 ## Run tasks
 
-A task is a fenced YAML contract in a plan, by default under `docs/plans/` ([format](docs/reference.md#task-contracts)). `/plan-workstream` in Claude Code or OpenCode (`$plan-workstream` in Codex) writes plans with you. Credentials come from the environment, so each shell or service is its own instance: see [credentials](docs/reference.md#credentials).
+A task is a fenced YAML contract in a plan, by default under `docs/plans/` ([format](docs/reference.md#task-contracts)). `/plan-workstream` in Claude Code or OpenCode (`$plan-workstream` in Codex) writes plans with you. Credentials come from the environment, so each shell or service is its own instance: see [credentials](docs/reference.md#credentials). To use Ollama Cloud or another OpenAI-compatible API, see [custom endpoints](docs/reference.md#ollama-and-other-openai-compatible-endpoints).
 
 ```bash
 export OPENROUTER_API_KEY=sk-or-...

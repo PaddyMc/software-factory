@@ -188,7 +188,7 @@ Each factory instance takes its credentials from its own environment, so two she
 
 | Variable | Needed | Used for |
 |---|---|---|
-| `OPENROUTER_API_KEY` | Yes, with the default models | The agents' model calls. `factory run` refuses to start without the key of every provider the roles use (`ANTHROPIC_API_KEY` and `OPENAI_API_KEY` for those providers) |
+| `OPENROUTER_API_KEY` | Yes, with the default models | The agents' model calls. `factory run` refuses to start without the key of every provider the roles use (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `OLLAMA_API_KEY` for those providers) |
 | `GITHUB_TOKEN` or `GH_TOKEN` | No | The GitHub identity. Unset: `gh` uses your `gh auth login`, and git fetches and pushes with the remote's own credentials (often your SSH key). Set: `gh` uses the token, and git fetches and pushes to github.com over HTTPS with it, an SSH remote rewritten for the call, so a PR and its commits come from the same account. `GH_TOKEN` wins when both are set |
 | `HCLOUD_TOKEN` | For `factory deploy` | Hetzner Cloud API token. The provisioning engine reads it from your environment; it is not written to the rendered module or its state |
 | `FACTORY_DEPLOY_GH_TOKEN` | For `factory deploy` (not destroy or dry-run) | Fine-grained GitHub personal access token scoped to this repository. Permissions: Contents, Pull requests and Workflows read and write; Actions, Checks and Commit statuses read. It is used only for `gh auth login --with-token` on the box |
@@ -197,9 +197,32 @@ Each factory instance takes its credentials from its own environment, so two she
 
 A fine-grained token scoped to the repository needs Contents and Pull requests: read and write, Actions and Commit statuses: read (CI checks and job logs), and Workflows: read and write if a task may change `.github/workflows/`. A classic token needs `repo`, plus `workflow` for the same reason.
 
-`factory deploy` also needs the environment key for every model provider the project uses (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`). It sends those keys and the dedicated deploy token to the box only over SSH standard input.
+`factory deploy` also needs the environment key for every model provider the project uses (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OLLAMA_API_KEY`). It sends those keys and the dedicated deploy token to the box only over SSH standard input.
 
 ---
+
+### Ollama and other OpenAI-compatible endpoints
+
+`ollama:` models run on Ollama Cloud. Export its key and name the models in `.factory/config.yaml`, or for one run with `--model`:
+
+```bash
+export OLLAMA_API_KEY=...
+```
+
+```yaml
+models:
+  plan: "ollama:gpt-oss:120b"                  # everything after the first colon is the model name
+  build: "ollama:deepseek-v4.1-flash:1214"
+```
+
+Use the names from `https://ollama.com/api/tags`, which have no `-cloud` suffix. For an Ollama server of your own, set `OLLAMA_BASE_URL=http://HOST:11434/v1`, use the names that server lists, and set `OLLAMA_API_KEY` to any value if it needs no key.
+
+For any other OpenAI-compatible API, set `OPENAI_BASE_URL` and `OPENAI_API_KEY`, and use `openai:` models. That URL applies to every `openai:` model.
+
+- **Always give the prefix.** It chooses the API and the key. Without it, the provider is guessed from the model's name.
+- **Every role.** A role left out keeps its own model and still needs that provider's key.
+- **No prices.** Costs show `-`, and `--max-cost` and `--budget` don't count this usage. Set a spending limit with the provider.
+- **Tools.** The model must support tool calling. Match `--parallel` to the number of concurrent requests your plan allows.
 
 ## Task contracts
 

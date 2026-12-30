@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 from importlib import resources
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -39,7 +40,9 @@ _RELEASE_VERDICT = re.compile(r"VERDICT:\s*(PROMOTE|HOLD)\b")
 _RELEASE_NOTES = re.compile(r"^##[ \t]+Release notes[ \t]*\r?\n(.*?)(?=^#{1,2}[ \t]+|\Z)", re.M | re.S)
 _CHOICE = re.compile(r"^CHOICE:\s*(\d+)\s*$", re.M)
 DEFAULT_MODEL = "openrouter:z-ai/glm-5.3"
-PROVIDER_KEYS = {"openrouter": "OPENROUTER_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+PROVIDER_KEYS = {"openrouter": "OPENROUTER_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
+                 "ollama": "OLLAMA_API_KEY"}
+OLLAMA_CLOUD = "https://ollama.com/v1"      # its OpenAI-compatible API; $OLLAMA_BASE_URL names another server
 
 
 def _empty_inbox(before_step: int) -> list[tuple[str, str]]:
@@ -170,8 +173,13 @@ def load_step(root: Path, step: Step) -> tuple[dict, str]:
 
 
 def build_model(spec: str):
-    """`provider:model`, e.g. openrouter:z-ai/glm-5.3, anthropic:claude-opus-5-5, openai:<model>.
+    """`provider:model`, e.g. openrouter:z-ai/glm-5.3, anthropic:claude-opus-5-5, openai:<model>, ollama:<model>.
     Credentials come from the provider's env var (PROVIDER_KEYS)."""
+    provider, _, name = spec.partition(":")
+    if provider == "ollama":
+        # The key is passed explicitly: without one, the OpenAI client would send $OPENAI_API_KEY to Ollama.
+        return init_chat_model(name, model_provider="openai", api_key=os.environ["OLLAMA_API_KEY"],
+                               base_url=os.environ.get("OLLAMA_BASE_URL") or OLLAMA_CLOUD)
     kwargs = {"max_tokens": 16000} if spec.startswith("anthropic:") else {}
     return init_chat_model(spec, **kwargs)
 
