@@ -145,6 +145,35 @@ def test_step_rows_split_by_flow_model_and_prompt_version(db):
     assert data["summary"]["step_limit_stops"] == {"build": 1}
 
 
+def test_stats_report_the_security_changes_rate(home, capsys):
+    """`factory stats` reports a `security CHANGES rate` over the security runs beside the reviewer
+    CHANGES rate (`security_changes_rate` in --json), and the reviewer rate still counts only the
+    review runs."""
+    db = open_db(home)
+    _task(db, "a")
+    _run(db, "a", "review", 1, "APPROVE")
+    _run(db, "a", "review", 2, "CHANGES")
+    _run(db, "a", "security", 1, "APPROVE (2 below threshold)", step="security")
+    _run(db, "a", "security", 2, "CHANGES (1 blocking)", step="security")
+    _run(db, "a", "security", 3, "CHANGES (unparsed)", step="audit")
+    db.close()
+
+    assert main(["stats"]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    reviewer = [i for i, line in enumerate(lines) if "reviewer CHANGES rate" in line]
+    security = [i for i, line in enumerate(lines) if "security CHANGES rate" in line]
+    assert reviewer and security and abs(reviewer[0] - security[0]) <= 1   # beside it
+    assert "50% (1/2)" in out                                             # the reviewer rate, review runs only
+    assert "67% (2/3)" in out                                             # the security rate, security runs only
+
+    assert main(["stats", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["summary"]["reviewer_changes_rate"] == {"rate": 0.5, "numerator": 1, "denominator": 2}
+    assert data["summary"]["security_changes_rate"] == \
+        {"rate": pytest.approx(2 / 3), "numerator": 2, "denominator": 3}
+
+
 def test_reworks_and_human_edits_are_rates_over_prs(db):
     _task(db, "p1", status="merged")
     _run(db, "p1", "pr", 1, "opened", "2026-11-01T00:00:00+00:00")

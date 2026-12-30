@@ -235,6 +235,15 @@ def test_needs_you_lists_each_task_waiting_on_you_with_its_next_step(home, repo)
         assert f'<a class="id" href="/tasks/{task_id}">{task_id}</a>' not in section
 
 
+def test_the_web_pages_call_the_security_role_a_security_reviewer():
+    """The `security` role is called `security reviewer` on the web pages — like `review` is called
+    `reviewer` — even when the run records the flow step's own name."""
+    from factory.web import views
+    assert views._role_word({"role": "review", "step": None}) == "reviewer"
+    assert views._role_word({"role": "security", "step": "audit"}) == "security reviewer"
+    assert views._role_word({"role": "security", "step": None}) == "security reviewer"
+
+
 def test_running_tasks_show_their_step_activity_and_quiet_time(home, repo):
     db = _board(home, [_contract("run-t01", "Build the whole feature"), _contract("run-t02")])
     db.update("run-t01", status="building", attempts=1)

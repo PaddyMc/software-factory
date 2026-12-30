@@ -10,6 +10,8 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from .security import PR_FINDINGS
+
 BODY_LIMIT = 60_000
 BLOCK_LIMIT = 12_000
 CANDIDATE_RE = re.compile(r"\n*<!-- factory-candidate ([0-9a-fA-F]{40}) -->\s*\Z")
@@ -258,6 +260,28 @@ def checks_paragraph(checks: list[Check], reviews: list[tuple[str, str | None]],
         sentences.append(f"Skipped: {', '.join(skipped)}.")
     sentences.extend(f"Reviewed by {name}: {outcome}." for name, outcome in reviews if outcome)
     return " ".join(sentences)
+
+
+def security_section(reports: Iterable[tuple[str, list]], guarded_paths: Iterable[str] = (),
+                     limit: int = PR_FINDINGS) -> str:
+    """The PR's visible security findings, capped independently of its collapsed full reports."""
+    guarded = list(guarded_paths)
+    findings = [finding for _, report_findings in reports for finding in report_findings]
+    lines = []
+    if guarded:
+        paths = ", ".join(f"`{path}`" for path in guarded)
+        lines.append(f"- Guarded paths named by the contract: {paths}")
+    for finding in findings[:limit]:
+        severity = finding.severity or "unrated"
+        confidence = finding.confidence or "unrated"
+        location = finding.location or "security report"
+        lines.append(shorten(f"- [{severity}] [confidence: {confidence}] {location} — {finding.title}", 300))
+    if len(findings) > limit:
+        rest = len(findings) - limit
+        lines.append(f"- … {rest} more finding{'' if rest == 1 else 's'} not shown.")
+    if not lines:
+        lines.append("Nothing flagged.")
+    return "## Security\n\n" + "\n".join(lines)
 
 
 def demote(text: str) -> str:

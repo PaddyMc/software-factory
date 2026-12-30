@@ -225,6 +225,50 @@ def test_gates_go_after_the_last_review_unless_placed():
         assert flow.steps[kinds(flow).index("gates")].name == "gates"
 
 
+def test_a_security_step_goes_with_the_review_steps():
+    """`security` is a step kind: a post-build step that runs among the review steps and the gates,
+    in flow order, and takes a `model`, a `max_steps` and the review loop behaviours. `prove` stays
+    review-only, and a flow without a gates step gets one after its last review *or security* step."""
+    assert "security" in F.KINDS
+    cfg = C.parse({"flow": "watched", "flows": {"watched": [
+        "plan", "build", "review",
+        {"name": "audit", "kind": "security", "model": "fake:auditor", "max_steps": 25,
+         "loop": ["trim", "map", "nudge"]},
+        "verify"]}})
+    flow = cfg.flows["watched"]
+    assert [s.kind for s in flow.steps] == ["plan", "build", "review", "security", "gates", "verify"]
+    assert flow.steps[3] == F.Step("audit", "security", model="fake:auditor", max_steps=25,
+                                   loop=("trim", "map", "nudge"))                       # as a review step
+    assert F.parse_flow("watched", ["build", "security"]).steps[1] == F.Step("security", "security")
+
+    # Review, security and gates steps may sit in any order after the builds; a flow without a gates
+    # step gets one after the last review or security step, and an explicit place is kept.
+    assert [s.kind for s in F.parse_flow("watched", ["build", "security"]).steps] == \
+        ["build", "security", "gates"]
+    assert [s.kind for s in F.parse_flow("watched", ["build", "security", "review"]).steps] == \
+        ["build", "security", "review", "gates"]
+    assert [s.kind for s in F.parse_flow("watched", ["build", "review", "gates", "security", "verify"]).steps] == \
+        ["build", "review", "gates", "security", "verify"]
+    for steps in (["build", "security"], ["build", "review", "security"]):
+        flow = F.parse_flow("watched", steps)
+        assert sum(s.kind == "gates" for s in flow.steps) == 1 and flow.steps[-1].kind == "gates"
+
+    # But a security step is no build step, and it cannot come before them.
+    with pytest.raises(C.ConfigError) as e:
+        F.parse_flow("watched", ["security"])
+    assert "watched" in str(e.value)                                     # no build step at all
+    with pytest.raises(C.ConfigError) as e:
+        F.parse_flow("watched", ["security", "build"])
+    assert "watched" in str(e.value) and "build" in str(e.value)
+
+    with pytest.raises(C.ConfigError) as e:                             # `prove` is review-only
+        C.parse({"flow": "watched", "flows": {"watched": ["build", {"kind": "security", "prove": True}]}})
+    assert "watched" in str(e.value) and "security" in str(e.value) and "prove" in str(e.value)
+    with pytest.raises(C.ConfigError) as e:                             # so is the `resume` loop behaviour
+        C.parse({"flow": "watched", "flows": {"watched": ["build", {"kind": "security", "loop": ["resume"]}]}})
+    assert "watched" in str(e.value) and "security" in str(e.value) and "resume" in str(e.value)
+
+
 @pytest.mark.parametrize("steps, bad", [
     (["plan", {"name": "plan-b", "kind": "plan"}, "build"], "plan-b"),   # two plan steps
     (["build", "plan"], "plan"),                                         # plan not first

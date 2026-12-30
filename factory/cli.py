@@ -2514,7 +2514,8 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("show", help="a task's runs and reports")
     s.add_argument("task_id")
-    s.add_argument("--role", choices=("plan", "build", "resolve", "ci", "human_review", "review", "verify", "pr", "merge", "land"))
+    s.add_argument("--role", choices=("plan", "build", "resolve", "ci", "human_review", "review", "security", "verify",
+                                      "pr", "merge", "land"))
     s.add_argument("--step", help="only runs of this flow step")
     s.set_defaults(fn=cmd_show)
 

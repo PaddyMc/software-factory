@@ -13,6 +13,7 @@ from .globs import matches_any
 
 
 GUARDED = (".github/**", ".gitlab-ci.yml", ".factory/**", ".claude/**", ".agents/**")
+PR_FINDINGS = 20
 THREAT_MODEL_CAP = 8000
 
 
