@@ -238,12 +238,12 @@ def project_rules(cfg: Config, tester: bool = False, root: Path | None = None, s
     version leaves the session log to the builder: it may write only under test_paths."""
     root = (root or Path.cwd()).resolve()
     rules = []
-    sources = [p for p in cfg.dependency_dirs(root=root) if p.is_dir()]
+    sources = [p for p in cfg.dependency_dirs(home=Path.home(), root=root) if p.is_dir()]
     if sources:
         rules.append("Dependency source directories (read-only, by absolute path): "
                      + ", ".join(f"`{p}`" for p in sources) + ".")
     interpreter = root / ".venv/bin/python"
-    if shell and interpreter.is_file():
+    if shell and sources and interpreter.is_file():
         rules.append(f"The main checkout's Python interpreter is `{interpreter}`. Read installed package "
                      f"documentation offline with `{interpreter} -c \"import pkg; help(pkg.name)\"`.")
     if cfg.session_log and tester:
@@ -1045,7 +1045,7 @@ class LangChainRoles:
             ctx.log(tag, f"← {flag}{m.name}: {clip(content, 160) or '(empty)'}")
 
     def _guard(self, ctx: Ctx, outputs: Path | None = None) -> PathGuard:
-        sources = self.cfg.dependency_dirs(root=self.root) + ((outputs,) if outputs is not None else ())
+        sources = self.cfg.dependency_dirs(home=Path.home(), root=self.root) + ((outputs,) if outputs is not None else ())
         return PathGuard(ctx.worktree, sources)
 
     def plan(self, ctx: Ctx) -> Output:

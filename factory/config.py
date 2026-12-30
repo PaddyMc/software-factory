@@ -158,8 +158,12 @@ class Config:
 
     def dependency_dirs(self, home: Path | None = None, root: Path | None = None) -> tuple[Path, ...]:
         """Readable source directories; `{root}` is the main checkout and `*` globs keep only matches."""
-        home = home or Path.home()
-        root = (root or Path.cwd()).resolve()
+        if root is None:
+            root = Path.cwd().resolve()
+            home = home or Path.home()
+        else:
+            root = root.resolve()
+            home = home or root / "home"
         dirs = []
         for source in self.dependency_sources:
             if source.startswith("{root}"):
