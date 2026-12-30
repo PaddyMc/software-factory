@@ -7,6 +7,7 @@ import pytest
 from factory import config as C
 from factory.agents import project_rules
 from factory.contracts import discover_plans
+from factory.tools import PathGuard
 from conftest import plan_text
 
 
@@ -173,3 +174,59 @@ def test_factory_config_shows_plan_flows(repo, home, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "plan_flows:" in out and "demo: default" in out and "plan_flows: {}" not in out
     assert "flow: default" in out                            # the fallback, the flow in effect, printed
+
+
+def test_dependency_sources_expand_root_and_globs(tmp_path):
+    """`dependency_sources` entries may start with `{root}` (the main checkout) and contain `*`
+    globs: each glob expands to the existing directories that match, so
+    `{root}/.venv/lib/python*/site-packages` reaches the checkout's installed packages, and the
+    file tools read them by absolute path as today. `~` keeps expanding against home."""
+    packages = tmp_path / ".venv/lib/python3.13/site-packages"
+    (packages / "example").mkdir(parents=True)
+    (packages / "example/__init__.py").write_text("name = 'example'\n")
+    (tmp_path / ".venv/lib/python3.12/site-packages").mkdir(parents=True)   # a previous minor
+    (tmp_path / "vendor/dep").mkdir(parents=True)
+    cfg = C.parse({"dependency_sources": ["{root}/.venv/lib/python*/site-packages",
+                                          "{root}/vendor", "~/.cargo/registry/src"]})
+
+    dirs = cfg.dependency_dirs(root=tmp_path)
+    assert packages in dirs and (tmp_path / ".venv/lib/python3.12/site-packages") in dirs
+    assert (tmp_path / "vendor") in dirs
+    assert not any("{" in str(d) for d in dirs)                    # `{root}` never leaks through
+    assert C.parse({"dependency_sources": ["{root}/nowhere*/deps"]}).dependency_dirs(root=tmp_path) == ()
+
+    home = tmp_path / "home"
+    assert (home / ".cargo/registry/src") in cfg.dependency_dirs(home=home, root=tmp_path)
+    assert cfg.dependency_dirs(home=home, root=tmp_path) == cfg.dependency_dirs(root=tmp_path)
+
+    guard = PathGuard(tmp_path, cfg.dependency_dirs(root=tmp_path))     # the file tools, as today
+    assert guard.readable(str(packages / "example/__init__.py")) == (packages / "example/__init__.py")
+    with pytest.raises(PermissionError):        # nothing outside the worktree and the sources
+        guard.readable("/opt/factory/example/__init__.py")
+
+
+def test_project_rules_name_sources_and_the_interpreter(tmp_path):
+    """The project rules list the dependency source directories that exist under the main
+    checkout, and a step with `shell: readonly` names the checkout's interpreter
+    `{root}/.venv/bin/python` when it exists, with an example of reading a package's
+    documentation through it. Without a shell, or without the interpreter, they name no
+    interpreter."""
+    packages = tmp_path / ".venv/lib/python3.13/site-packages"
+    packages.mkdir(parents=True)
+    (tmp_path / "vendor/dep").mkdir(parents=True)
+    interpreter = tmp_path / ".venv/bin/python"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text("#!/bin/sh\n")
+    cfg = C.parse({"dependency_sources": ["{root}/.venv/lib/python*/site-packages",
+                                          "{root}/vendor", "/opt/vendor", "{root}/absent-dir"]})
+
+    rules = project_rules(cfg, root=tmp_path, shell=True)
+    assert str(packages) in rules and str(tmp_path / "vendor") in rules    # the sources that exist
+    assert "/opt/vendor" not in rules and "{root}/absent-dir" not in rules # the others aren't listed
+    assert str(interpreter) in rules                                        # the checkout's interpreter
+    assert "python -c" in rules and "import" in rules and "help(" in rules  # with its doc example
+
+    plain = project_rules(cfg, root=tmp_path)                 # a step without a shell: no interpreter
+    assert str(packages) in plain and ".venv/bin/python" not in plain
+    missing = project_rules(C.parse({"dependency_sources": []}), root=tmp_path, shell=True)
+    assert ".venv/bin/python" not in missing                  # no interpreter: nothing named either
