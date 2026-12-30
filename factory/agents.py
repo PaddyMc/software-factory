@@ -233,6 +233,33 @@ def _repo_guidance(worktree: Path, files: tuple[str, ...]) -> str:
     return ""
 
 
+WIKI_ROLES = {"plan": "planner", "build": "builder", "review": "reviewer", "verify": "verifier"}
+
+
+def _repo_wiki(root: Path, wiki: str, base_sha: str, kind: str) -> str:
+    """The index and this step kind's role page, read from the task's base commit."""
+    wiki = wiki.rstrip("/")
+
+    def page(path: str) -> str:
+        result = subprocess.run(["git", "show", f"{base_sha}:{wiki}/{path}"], cwd=root,
+                                capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    index = page("index.md")
+    role_name = WIKI_ROLES.get(kind)
+    role = page(f"roles/{role_name}.md") if role_name else ""
+    if not index and not role:
+        return ""
+    sections = [f"# Repository wiki ({wiki}/, at the base commit)",
+                "The knowledge crew keeps this wiki. Read other pages with `read_file` when the task touches their "
+                "area. Where the wiki and the code disagree, the code wins."]
+    if index:
+        sections.append(index)
+    if role:
+        sections.append(f"## Guidance for the {role_name} ({wiki}/roles/{role_name}.md)\n\n{role}")
+    return "\n\n".join(sections)
+
+
 def project_rules(cfg: Config, tester: bool = False, root: Path | None = None, shell: bool = False) -> str:
     """What the gates will check beyond the contract, generated from .factory/config.yaml. The tester's
     version leaves the session log to the builder: it may write only under test_paths."""
@@ -259,6 +286,10 @@ def project_rules(cfg: Config, tester: bool = False, root: Path | None = None, s
                      f"`{cfg.e2e.dir}`. The e2e_written gate fails without one, and the e2e_tests gate runs it by name.")
     if cfg.unit_tests:
         rules.append("The unit_tests gate runs: " + "; ".join(f"`{c}`" for c in cfg.unit_tests) + ".")
+    if cfg.wiki:
+        rules.append(f"Never edit anything under `{cfg.wiki.rstrip('/')}/`: the knowledge crew keeps it, and the "
+                     "`wiki_untouched` gate fails the task otherwise. Name in your final report anything there "
+                     "this change makes untrue.")
     rules.append("The contract's verification commands must pass. A test command that selects zero tests fails.")
     return "# Project rules (enforced by the factory's gates)\n\n" + _bullets(rules)
 
@@ -710,6 +741,8 @@ class LangChainRoles:
                              "FIXTURE_CHECK: <command> after running it. " + FIXTURE_LINE + " If the tests create "
                              "or transform no fixtures, write FIXTURE_CHECK: none. If setup is unresolved, end "
                              "with RESULT: BLOCKED <reason>.", False))
+        if self.cfg.wiki and step.kind != "release":
+            parts.insert(1, (_repo_wiki(self.root, self.cfg.wiki, ctx.base_sha, step.kind), False))
         system = "\n\n".join(text for text, _ in parts if text)
         version = prompt_version(text for text, per_task in parts if text and not per_task)
         tools, default_message, log = self._kit(step, ctx)
