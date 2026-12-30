@@ -2131,6 +2131,11 @@ def cmd_wiki_check(a) -> int:
     return 1 if report.errors else 0
 
 
+def cmd_wiki_ingest(a) -> int:
+    from .wiki_ingest import ingest
+    return ingest(repo_root(), factory_home(), a.paths, base=a.base, model=a.model, no_pr=a.no_pr)
+
+
 def cmd_check_output(a) -> int:
     out = Path(a.log).read_text(errors="replace")
     outcome = classify(a.cmd, a.exit, out)
@@ -2379,6 +2384,12 @@ def main(argv: list[str] | None = None) -> int:
     s = wiki_sub.add_parser("check", help="report wiki structure errors and stale pages")
     s.add_argument("--ref", default="HEAD", help="commit sources and freshness are checked against (default: HEAD)")
     s.set_defaults(fn=cmd_wiki_check)
+    s = wiki_sub.add_parser("ingest", help="ingest code paths and docs into the standing wiki PR")
+    s.add_argument("--base", help="base branch or commit (default: the configured trunk or current branch)")
+    s.add_argument("--model", help="ingester model override")
+    s.add_argument("--no-pr", action="store_true", help="commit locally without pushing or opening a PR")
+    s.add_argument("paths", nargs="+", metavar="PATH")
+    s.set_defaults(fn=cmd_wiki_ingest)
 
     s = sub.add_parser("deploy", help="provision the configured Hetzner devbox")
     action = s.add_mutually_exclusive_group()

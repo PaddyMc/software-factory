@@ -55,6 +55,24 @@ CREATE TABLE IF NOT EXISTS runs (
     tokens_out INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id, id);
+CREATE TABLE IF NOT EXISTS wiki_runs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    op         TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at   TEXT,
+    outcome    TEXT,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    sha        TEXT,
+    branch     TEXT,
+    pr_url     TEXT,
+    report     TEXT,
+    steps      INTEGER NOT NULL DEFAULT 0,
+    tokens_in  INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    cost_usd   REAL
+);
+CREATE INDEX IF NOT EXISTS wiki_runs_started ON wiki_runs(started_at, id);
 CREATE TABLE IF NOT EXISTS release_reviews (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     trunk         TEXT NOT NULL,
@@ -195,6 +213,25 @@ class DB:
     def ready(self, task_id: str) -> bool:
         """Every dependency is merged or has an open PR to build on."""
         return not self.deps(self.contract(task_id))[1]
+
+    # ------------------------------------------------------------ wiki runs
+
+    def start_wiki_run(self, op: str, source: str, branch: str) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO wiki_runs (op, source, started_at, branch) VALUES (?, ?, ?, ?)",
+            (op, source, now(), branch))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def update_wiki_run(self, run_id: int, **fields) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{name}=?" for name in fields)
+        self.conn.execute(f"UPDATE wiki_runs SET {cols} WHERE id=?", (*fields.values(), run_id))
+        self.conn.commit()
+
+    def wiki_runs(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM wiki_runs ORDER BY id").fetchall()
 
     # ------------------------------------------------------------ release reviews
 
