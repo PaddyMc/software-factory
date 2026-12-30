@@ -197,7 +197,7 @@ class App:
             return ["stop", target], f"factory stop {target}", "stop", target
         raise ValueError(action)
 
-    def _post_run(self, form: dict[str, list[str]]):
+    def _post_run(self, form: dict[str, list[str]], request_path: str):
         target = self._field(form, "target")
         db = open_db(self.home, readonly=True)
         try:
@@ -211,13 +211,14 @@ class App:
                 row = db.task(target)
                 if row is None:
                     return self._error(409, "Run refused.",
-                                       f"{target} is neither a task on the board nor a plan")
+                                       f"{target} is neither a task on the board nor a plan",
+                                       request_path=request_path)
                 kind = "task"
                 name = target
                 back = self._task_back(target)
             items, reason = views.what_runs(db, self.config, kind, target)
             if not items:
-                return self._error(409, "Run refused.", reason, back=back)
+                return self._error(409, "Run refused.", reason, back=back, request_path=request_path)
 
             cap = self._field(form, "max_cost").strip()
             parallel = self._field(form, "parallel", "3").strip() or "3"
@@ -288,26 +289,31 @@ class App:
         separator = "&" if "?" in next_ else "?"
         return self._redirect(f"{next_}{separator}job={job_id}")
 
-    def _post_say(self, form: dict[str, list[str]]):
+    def _post_say(self, form: dict[str, list[str]], request_path: str):
         target = self._field(form, "target")
         back = self._task_back(target) if target else ("Back to the board", "/")
         if not target or "message" not in form:
-            return self._error(400, "Message not sent.", "the say form needs both a target and a message", back=back)
+            return self._error(400, "Message not sent.", "the say form needs both a target and a message",
+                               back=back, request_path=request_path)
         message = self._field(form, "message")
         db = open_db(self.home, readonly=True)
         try:
             row = db.task(target)
             if row is None:
-                return self._error(404, "Message not sent.", f"{target} isn't on this board")
+                return self._error(404, "Message not sent.", f"{target} isn't on this board",
+                                   request_path=request_path)
             if row["status"] not in ACTIVE or not pid_alive(row["pid"]):
                 return self._error(409, "Message not sent.",
-                                   f"{target} isn't running ({row['status']}); there's nothing to tell", back=back)
+                                   f"{target} isn't running ({row['status']}); there's nothing to tell",
+                                   back=back, request_path=request_path)
             text = message.strip()
             if not text:
-                return self._error(400, "Message not sent.", "the message is empty", back=back)
+                return self._error(400, "Message not sent.", "the message is empty",
+                                   back=back, request_path=request_path)
             if len(text) > 4_000:
                 return self._error(400, "Message not sent.",
-                                   f"the message is {len(text):,} characters; the limit is 4,000", back=back)
+                                   f"the message is {len(text):,} characters; the limit is 4,000",
+                                   back=back, request_path=request_path)
         finally:
             db.close()
 
@@ -316,26 +322,30 @@ class App:
         job_id = jobs.start(self.home, self.root, argv, command, "quick", target, self.launch)
         return self._quick_redirect(form, job_id)
 
-    def _post(self, action: str, headers: dict[str, str], body: bytes):
+    def _post(self, action: str, headers: dict[str, str], body: bytes, request_path: str):
         if not self._origin_allowed(headers):
-            return self._error(403, "Forbidden.", "This form came from another origin.")
+            return self._error(403, "Forbidden.", "This form came from another origin.", request_path=request_path)
         if "sec-fetch-site" in headers and headers["sec-fetch-site"] != "same-origin":
-            return self._error(403, "Forbidden.", "Cross-site forms are not accepted.")
+            return self._error(403, "Forbidden.", "Cross-site forms are not accepted.", request_path=request_path)
         media_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if media_type != "application/x-www-form-urlencoded":
-            return self._error(415, "Unsupported media type.", "POST a URL-encoded factory form.")
+            return self._error(415, "Unsupported media type.", "POST a URL-encoded factory form.",
+                               request_path=request_path)
         if len(body) > MAX_FORM_BODY:
-            return self._error(413, "Content too large.", "A factory form is at most 16 KB.")
+            return self._error(413, "Content too large.", "A factory form is at most 16 KB.",
+                               request_path=request_path)
         form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
         token = self._field(form, "token")
         if not token or not secrets.compare_digest(token, self.token):
-            return self._error(403, "Forbidden.", "This form was not served by this factory web server.")
+            return self._error(403, "Forbidden.", "This form was not served by this factory web server.",
+                               request_path=request_path)
         if action not in ACTIONS:
-            return self._error(404, "Page not found.", "That action isn't served by factory web.")
+            return self._error(404, "Page not found.", "That action isn't served by factory web.",
+                               request_path=request_path)
         if action == "run":
-            return self._post_run(form)
+            return self._post_run(form, request_path)
         if action == "say":
-            return self._post_say(form)
+            return self._post_say(form, request_path)
 
         target = self._field(form, "target")
         db = open_db(self.home, readonly=True)
@@ -344,7 +354,7 @@ class App:
         finally:
             db.close()
         if not applies:
-            return self._error(409, "Action doesn't apply.", why, back=back)
+            return self._error(409, "Action doesn't apply.", why, back=back, request_path=request_path)
 
         args, command, kind, job_target = self._command(action, target)
         argv = [sys.executable, "-m", "factory.cli", *args]
@@ -362,15 +372,17 @@ class App:
         action_request = route.startswith("/actions/")
         if method == "POST" and action_request:
             if not self._local_host(normalized.get("host", "")):
-                return self._error(403, "Forbidden.", "This server answers only requests for localhost.")
-            return self._post(route[len("/actions/"):], normalized, body)
+                return self._error(403, "Forbidden.", "This server answers only requests for localhost.",
+                                   request_path=request_path)
+            return self._post(route[len("/actions/"):], normalized, body, request_path)
         if method not in ("GET", "HEAD"):
             allow = "GET, HEAD, POST" if action_request else "GET, HEAD"
             message = ("Only GET, HEAD and POST actions are answered." if action_request
                        else "Only GET and HEAD are answered.")
-            return self._error(405, "Method not allowed.", message, [("Allow", allow)])
+            return self._error(405, "Method not allowed.", message, [("Allow", allow)], request_path=request_path)
         if not self._local_host(normalized.get("host", "")):
-            return self._error(403, "Forbidden.", "This server answers only requests for localhost.")
+            return self._error(403, "Forbidden.", "This server answers only requests for localhost.",
+                               request_path=request_path)
 
         path = route
         if path == "/":
@@ -419,7 +431,8 @@ class App:
             action = self._field(query, "action")
             target = self._field(query, "target")
             if action not in ("stop", "clean") or not target:
-                return self._error(404, "Page not found.", "That confirmation page isn't served by factory web.")
+                return self._error(404, "Page not found.", "That confirmation page isn't served by factory web.",
+                                   request_path=request_path)
             db = open_db(self.home, readonly=True)
             try:
                 applies, why, back = self._validate(db, action, target)
@@ -434,7 +447,8 @@ class App:
             task = self._field(query, "task")
             kind = "plan" if plan else "task" if task else ""
             if not kind:
-                return self._error(404, "Page not found.", "That page isn't served by factory web.")
+                return self._error(404, "Page not found.", "That page isn't served by factory web.",
+                                   request_path=request_path)
             target = plan if kind == "plan" else task
             db = open_db(self.home, readonly=True)
             try:
@@ -442,14 +456,16 @@ class App:
                     rows = [row for row in db.tasks()
                             if target in (row["plan"], observe.plan_name(row["plan"]))]
                     if not rows:
-                        return self._error(404, "Page not found.", f"{target} isn't a plan on this board")
+                        return self._error(404, "Page not found.", f"{target} isn't a plan on this board",
+                                           request_path=request_path)
                     name = observe.plan_name(rows[0]["plan"])
                     back = (f"Back to {name}", f"/#plan-{quote(name, safe='')}")
                     lede = f"Run the {name} plan."
                 else:
                     row = db.task(target)
                     if row is None:
-                        return self._error(404, "Page not found.", f"{target} isn't on this board")
+                        return self._error(404, "Page not found.", f"{target} isn't on this board",
+                                           request_path=request_path)
                     back = self._task_back(target)
                     lede = f"Run {target}."
                 items, reason = views.what_runs(db, self.config, kind, target)
@@ -468,7 +484,8 @@ class App:
             db = open_db(self.home, readonly=True)
             try:
                 if db.task(task_id) is None:
-                    return self._error(404, "Page not found.", f"{task_id} isn't on this board")
+                    return self._error(404, "Page not found.", f"{task_id} isn't on this board",
+                                       request_path=request_path)
                 query = self._query(request_path)
                 filters = {name: self._field(query, name) for name in ("role", "step", "attempt")}
                 page = views.thoughts(db, self.home, self.project, self.port, task_id,
@@ -482,12 +499,14 @@ class App:
             db = open_db(self.home, readonly=True)
             try:
                 if db.task(task_id) is None:
-                    return self._error(404, "Page not found.", f"{task_id} isn't on this board")
+                    return self._error(404, "Page not found.", f"{task_id} isn't on this board",
+                                       request_path=request_path)
                 run = views.run_of(db, task_id, run_id)
                 if run is None:
                     back = (f"Back to {task_id}", f"/tasks/{quote(task_id, safe='')}")
                     return self._error(404, "Page not found.",
-                                       f"Run {run_id} isn't one of {task_id}'s runs", back=back)
+                                       f"Run {run_id} isn't one of {task_id}'s runs", back=back,
+                                       request_path=request_path)
                 page = views.transcript(db, self.home, self.project, self.port, task_id, run,
                                         plan_links=self._plan_links()).encode()
             finally:
@@ -499,7 +518,8 @@ class App:
             db = open_db(self.home, readonly=True)
             try:
                 if db.task(task_id) is None:
-                    return self._error(404, "Page not found.", f"{task_id} isn't on this board")
+                    return self._error(404, "Page not found.", f"{task_id} isn't on this board",
+                                       request_path=request_path)
                 page = views.task(db, self.home, self.project, self.port, task_id, self.token,
                                   self._notice_job(request_path),
                                   plan_links=self._plan_links(), cfg=self.config).encode()
@@ -510,7 +530,8 @@ class App:
             name = path[len("/static/"):]
             if name in self.static:
                 return self._response(200, STATIC_TYPES[name], self.static[name])
-        return self._error(404, "Page not found.", "That page isn't served by factory web.")
+        return self._error(404, "Page not found.", "That page isn't served by factory web.",
+                           request_path=request_path)
 
 
 def make_server(app: App, port: int) -> ThreadingHTTPServer:

@@ -192,6 +192,24 @@
     }
   }
 
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-action]");
+    if (!button) return;
+    const form = document.createElement("form");
+    form.method = "post";
+    form.action = button.dataset.action;
+    form.hidden = true;
+    for (const name of ["token", "next"]) {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = button.dataset[name] || "";
+      form.append(input);
+    }
+    document.body.append(form);
+    form.submit();
+  });
+
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     document.querySelectorAll("details.menu[open]").forEach((menu) => {

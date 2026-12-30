@@ -1528,7 +1528,12 @@ def thoughts(db: DB, home: Path, project: str, port: int | None, task_id: str,
     return _page(f"{task_id}, Thoughts", project, home, port, content, refresh=refresh)
 
 
-def _menu_action(action: str, token: str, next_: str, label: str, command: str) -> str:
+def _menu_action(action: str, token: str, next_: str, label: str, command: str,
+                 use_form: bool = True) -> str:
+    if not use_form:
+        return (f'<button class="item" type="button" data-action="/actions/{action}" '
+                f'data-token="{esc(token)}" data-next="{esc(next_)}" title="{esc(command)}">'
+                f'{esc(label)}</button>')
     return (f'<form method="post" action="/actions/{action}">'
             f'<input type="hidden" name="token" value="{esc(token)}">'
             f'<input type="hidden" name="next" value="{esc(next_)}">'
@@ -1553,15 +1558,16 @@ def _light(light: board_model.Light) -> str:
     return f'<span title="{esc(light.detail or light.words)}"><i class="{css}"></i>{esc(light.words)}</span>'
 
 
-def _header(db: DB, cfg: Config, home: Path, token: str, request_path: str) -> str:
+def _header(db: DB, cfg: Config, home: Path, token: str, request_path: str,
+            menu_forms: bool = True) -> str:
     state = board_model.load(db, home, cfg.land is not None, dt.datetime.now(dt.timezone.utc))
     lights = [_light(state.worker)]
     if state.landing_light is not None:
         lights.append(_light(state.landing_light))
     budget = f" of ${state.budget:.2f}" if state.budget is not None else ""
     lights.append(f'<span title="Today\'s spend">${state.spent:.2f}{budget} today</span>')
-    sync = _menu_action("sync", token, request_path, "Load plans", "factory sync")
-    status = _menu_action("status", token, request_path, "Check GitHub", "factory status --refresh")
+    sync = _menu_action("sync", token, request_path, "Load plans", "factory sync", menu_forms)
+    status = _menu_action("status", token, request_path, "Check GitHub", "factory status --refresh", menu_forms)
     promotion = _promotion(db) if cfg.land is not None else ""
     return f"""<header class="top"><div class="wrap">
   <a class="brand" href="/">{esc(cfg.name)}</a>
@@ -1574,7 +1580,7 @@ def _header(db: DB, cfg: Config, home: Path, token: str, request_path: str) -> s
 
 
 def _frame(db: DB, cfg: Config, home: Path, token: str, request_path: str,
-           title: str, content: str, refresh: int | None = None) -> str:
+           title: str, content: str, refresh: int | None = None, menu_forms: bool = True) -> str:
     refresh_attr = f' data-refresh="{refresh}"' if refresh else ""
     return f"""<!doctype html>
 <html lang="en">
@@ -1587,12 +1593,12 @@ def _frame(db: DB, cfg: Config, home: Path, token: str, request_path: str,
 <script src="/static/app.js" defer></script>
 </head>
 <body>
-{_header(db, cfg, home, token, request_path)}
-<div class="banner" role="alert" hidden>Can’t reach factory web. This page stopped updating.</div>
 <main class="wrap"{refresh_attr}>
 {content}
 <footer class="foot">factory {esc(_version())}, board in {esc(home)}</footer>
 </main>
+{_header(db, cfg, home, token, request_path, menu_forms)}
+<div class="banner" role="alert" hidden>Can’t reach factory web. This page stopped updating.</div>
 </body>
 </html>
 """
@@ -1709,7 +1715,7 @@ def confirm(db: DB, cfg: Config, home: Path, token: str, request_path: str,
   {detail}
 </div>
 """
-    return _frame(db, cfg, home, token, request_path, title, content)
+    return _frame(db, cfg, home, token, request_path, title, content, menu_forms=applies)
 
 
 def error(db: DB, cfg: Config, home: Path, token: str, request_path: str,
