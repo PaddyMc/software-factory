@@ -210,6 +210,9 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
 
     try:
         base = base or cfg.trunk or git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+        pr_base = base
+        if not no_pr and re.fullmatch(r"[0-9a-fA-F]{40,64}", base):
+            pr_base = cfg.trunk or git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
         base_sha = _base_tip(root, base)
     except PipelineError as e:
         print(f"wiki ingest: {e}", file=sys.stderr)
@@ -293,10 +296,10 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                 title, body = _pr_body(wt, cfg, base_sha)
                 if open_pr:
                     pr_url = open_pr["url"]
-                    if not stack.edit_pr(wt, pr_url, title=title, body=body, base=base):
+                    if not stack.edit_pr(wt, pr_url, title=title, body=body, base=pr_base):
                         raise WikiIngestError(f"gh pr update failed for {pr_url}")
                 else:
-                    pr_url = _create_pr(wt, base, title, body)
+                    pr_url = _create_pr(wt, pr_base, title, body)
                 for run_id in run_ids:
                     db.update_wiki_run(run_id, pr_url=pr_url)
                 log("wiki", pr_url)

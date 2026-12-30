@@ -2385,9 +2385,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--ref", default="HEAD", help="commit sources and freshness are checked against (default: HEAD)")
     s.set_defaults(fn=cmd_wiki_check)
     s = wiki_sub.add_parser("ingest", help="ingest code paths and docs into the standing wiki PR")
-    s.add_argument("--base", help="base branch or commit (default: the configured trunk or current branch)")
+    s.add_argument("--base", help=("base branch or commit; a SHA targets the configured trunk for the PR "
+                                   "(default: the configured trunk or current branch)"))
     s.add_argument("--model", help="ingester model override")
-    s.add_argument("--no-pr", action="store_true", help="commit locally without pushing or opening a PR")
+    s.add_argument("--no-pr", action="store_true",
+                   help="commit locally from the base tip without pushing or opening a PR")
     s.add_argument("paths", nargs="+", metavar="PATH")
     s.set_defaults(fn=cmd_wiki_ingest)
 
