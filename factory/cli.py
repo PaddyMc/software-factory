@@ -2010,7 +2010,7 @@ def cmd_init(a) -> int:
     root = repo_root()
     try:
         done = scaffold.init(root, force=a.force, skills=not a.no_skills,
-                             session_log=None if a.no_session_log else a.session_log)
+                             session_log=None if a.no_session_log else a.session_log, wiki=a.wiki)
     except C.ConfigError as e:
         print(f"{C.CONFIG_PATH}: {e}", file=sys.stderr)
         return 1
@@ -2104,6 +2104,31 @@ def cmd_config(a) -> int:
     print(f"# {source}; state in {factory_home()}; GitHub: {github.describe(os.environ)}")
     print(yaml.safe_dump(plain(cfg), sort_keys=False).rstrip())
     return 0
+
+
+def cmd_wiki_check(a) -> int:
+    """Check wiki structure and report pages whose sources changed since verification."""
+    from . import wiki
+
+    root = repo_root()
+    try:
+        cfg = C.load(root)
+    except C.ConfigError as e:
+        print(f"{C.CONFIG_PATH}: {e}", file=sys.stderr)
+        return 1
+    if not cfg.wiki:
+        print(f"no wiki configured; set wiki: DIR in {C.CONFIG_PATH}")
+        return 2
+    report = wiki.check(root, cfg, a.ref)
+    for error in report.errors:
+        print(f"error: {error}")
+    for page, commits in report.stale.items():
+        print(f"stale: {page}")
+        for commit in commits:
+            print(f"  {commit}")
+    if not report.errors and not report.stale:
+        print("wiki check: ok")
+    return 1 if report.errors else 0
 
 
 def cmd_check_output(a) -> int:
@@ -2338,6 +2363,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--session-log", default="docs/sessions", metavar="DIR",
                    help="require a session log entry per task in DIR (default docs/sessions)")
     s.add_argument("--no-session-log", action="store_true", help="don't require session logs")
+    s.add_argument("--wiki", metavar="DIR", help="scaffold a repository wiki in DIR and configure it")
     s.set_defaults(fn=cmd_init)
 
     s = sub.add_parser("prompt", help="print a role's or flow step's prompt (the repository's override, else the shipped one)")
@@ -2347,6 +2373,12 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("config", help="print the effective project settings")
     s.set_defaults(fn=cmd_config)
+
+    s = sub.add_parser("wiki", help="check the repository wiki")
+    wiki_sub = s.add_subparsers(dest="wiki_cmd", required=True)
+    s = wiki_sub.add_parser("check", help="report wiki structure errors and stale pages")
+    s.add_argument("--ref", default="HEAD", help="commit sources and freshness are checked against (default: HEAD)")
+    s.set_defaults(fn=cmd_wiki_check)
 
     s = sub.add_parser("deploy", help="provision the configured Hetzner devbox")
     action = s.add_mutually_exclusive_group()

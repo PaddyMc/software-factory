@@ -24,6 +24,8 @@ guidance: ["AGENTS.md", "CLAUDE.md"]
 # Uncomment to require a session log entry (<dir>/<today>-<task id>.md) in every task.
 # session_log: docs/sessions
 
+# wiki: docs/wiki
+
 # Uncomment to require every task to add a new end-to-end test, and to run it.
 # e2e:
 #   dir: tests/e2e/            # new tests must be added directly under this directory
