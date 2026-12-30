@@ -51,8 +51,10 @@ GOOD = {"src/greet.txt": "hello\n", "crates/e2e/tests/greet.rs": E2E, "docs/sess
 
 def _demo_repo(repo, monkeypatch, wiki: bool) -> Path:
     """The demo repo with the four role overrides and the wiki's pages on disk at the base commit.
-    `wiki:` names the directory only when asked: a directory that is not configured stays unread."""
-    (repo / ".factory/config.yaml").write_text(DEMO_CONFIG + (f"\nwiki: {WIKI}\n" if wiki else "\n"))
+    `wiki:` names the directory only when asked: a directory that is not configured stays unread.
+    Dependency sources stay empty so directories installed on the runner cannot change the prompts."""
+    config = DEMO_CONFIG + "dependency_sources: []\n" + (f"\nwiki: {WIKI}\n" if wiki else "\n")
+    (repo / ".factory/config.yaml").write_text(config)
     overrides = repo / ".factory/agents"
     overrides.mkdir(parents=True)
     for role in ("planner", "builder", "reviewer", "verifier"):
