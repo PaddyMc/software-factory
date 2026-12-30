@@ -228,6 +228,9 @@ def test_the_wiki_reviewer_gets_the_diff_and_the_sources(crew, home, monkeypatch
                    "src/thing.py")[1] == 0, capsys.readouterr()          # a first ingest, committed
     first = len(_events(home))
     plays = _review_model(monkeypatch, {"src/other.py": [_ingest_script("src/other.py", crew.base)]})
+    # This second ingest builds on the first: its fixture must retain Thing's index and log entries.
+    plays["_scripts"] = [("src/other.py", [_ingest_script("src/other.py", crew.base,
+                                                           done=["src/thing.py"])])]
     assert main(["wiki", "ingest", "--model", "fake:ingester", "src/other.py"]) == 0
     crew.fetch()
 
@@ -271,6 +274,7 @@ def test_the_wiki_reviewer_prompt_ships_and_can_be_configured(repo, monkeypatch,
     assert main(["prompt", "wiki_review"]) == 0
     assert "You are the WIKI REVIEWER" in capsys.readouterr().out
     assert main(["prompt", "wiki-reviewer"]) == 0       # the prompt file's stem answers too
+    capsys.readouterr()                                 # the next capture is for the override alone
 
     override = repo / ".factory" / "agents" / "wiki-reviewer.md"
     override.parent.mkdir(parents=True, exist_ok=True)
