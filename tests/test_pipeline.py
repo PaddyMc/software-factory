@@ -2332,6 +2332,133 @@ def test_gates_first_flow_reviews_on_a_passing_build(factory_repo, home, fake_gh
     assert "Reviewer report (review)" in body and "VERDICT: APPROVE" in body
 
 
+def test_the_secure_flow_gates_reviews_and_security_reviews_before_a_pr(factory_repo, home, fake_gh,
+                                                                        monkeypatch, capsys):
+    """The `secure` flow the shipped template offers, copied into a config's `flows:` with
+    `security: {}` set and selected by `flow: secure`: the gates — secrets and guarded_paths among
+    them, since security is configured — run before the reviewers, the security step after the review
+    step, and the PR carries the Security section. Security is configured and the security step is
+    on its own model, so nothing is warned about."""
+    _flow_config(factory_repo, "flow: secure\nsecurity: {}\nflows:\n  secure:\n    - plan\n"
+                               "    - build\n    - gates\n    - review\n    - security\n    - verify\n")
+    calls = _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"], security_reports=[SECURITY_BELOW]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["attempts"] == 1
+    runs = [(r["flow"], r["role"], r["step"], r["attempt"], r["outcome"]) for r in db.runs("demo-t01")]
+    assert runs == [("secure", "plan", "plan", 0, "done"),
+                    ("secure", "build", "build", 1, "committed"),
+                    ("secure", "verify", "gates", 1, "pass"),          # the gates run before the reviewers
+                    ("secure", "review", "review", 1, "APPROVE"),
+                    ("secure", "security", "security", 1, "APPROVE (2 below threshold)"),
+                    ("secure", "verify", "verify", 1, "report"),
+                    ("secure", "pr", "pr", 1, "opened")]
+    assert calls.count(("REVIEWER", 0)) == 1 and calls.count(("SECURITY", 0)) == 1
+
+    # `security: {}` turns on the secrets and guarded_paths gates, and they pass.
+    gates = next(r for r in db.runs("demo-t01") if r["step"] == "gates")
+    assert "| secrets | PASS |" in gates["report"] and "| guarded_paths | PASS |" in gates["report"]
+    body = json.loads(fake_gh.read_text())["prs"]["factory/demo-t01"]["body"]
+    assert "| secrets | PASS |" in body and "| guarded_paths | PASS |" in body
+    section = _security_section(body)
+    assert ("- [high] [confidence: medium] src/greet.txt:1 — "
+            "the greeting is echoed into the shell unchecked") in section
+    checks = body.split("## Checks\n\n", 1)[1].split("\n\n", 1)[0]
+    assert "Reviewed by security: APPROVE (2 below threshold)." in checks
+
+    # Security is configured and the security step is on its own model: nothing to warn about.
+    err = capsys.readouterr().err
+    assert "security is not configured" not in err
+    assert not [line for line in err.splitlines() if "security" in line and "fake:" in line], err
+
+
+def test_a_missing_threat_model_is_refused_before_any_work(factory_repo, home, fake_gh, monkeypatch, capsys):
+    """A config whose `security.threat_model` names a path that is no file in the main checkout is
+    refused before any work — whatever flow runs, a task run or a plan run — naming the path it
+    cannot read. Once the file is in the main checkout the run goes ahead."""
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"], security_reports=[SECURITY_CLEAN]))
+    refused = "security.threat_model: docs/threats.md is not a file in the main checkout"
+
+    # The demo config's own flow has no security step: the config still names a missing file.
+    _flow_config(factory_repo, "security:\n  threat_model: docs/threats.md\n")
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 1
+    assert refused in capsys.readouterr().err
+    assert not (home / "worktrees/demo-t01").exists()
+    assert open_db(home).task("demo-t01") is None and open_db(home).runs("demo-t01") == []
+
+    # The secure flow the template offers is refused the same way, as a task run and as a plan run.
+    _flow_config(factory_repo, "flow: secure\nsecurity:\n  threat_model: docs/threats.md\nflows:\n"
+                              "  secure:\n    - plan\n    - build\n    - gates\n    - review\n"
+                              "    - security\n    - verify\n")
+    assert main(["run", "demo-t01", "--flow", "secure", *SANDBOX]) == 1
+    assert refused in capsys.readouterr().err
+    assert not (home / "worktrees/demo-t01").exists() and open_db(home).runs("demo-t01") == []
+    assert main(["run", "demo", "--flow", "secure", "--parallel", "1", *SANDBOX]) == 1
+    assert refused in capsys.readouterr().err
+    assert not (home / "worktrees/demo-t01").exists() and open_db(home).runs("demo-t01") == []
+
+    # With the file in the main checkout the secure flow runs on to an open PR.
+    (factory_repo / "docs/threats.md").write_text("# Threat model\n\nThe demo repo holds no secrets.\n")
+    git(factory_repo, "add", "-A")
+    git(factory_repo, "commit", "-q", "-m", "threat model")
+    git(factory_repo, "push", "-q", "origin", "main")
+    assert main(["run", "demo-t01", "--flow", "secure", "--skip-gates", SKIP, *SANDBOX]) == 0
+    assert open_db(home).task("demo-t01")["status"] == "pr_open"
+    assert "is not a file in the main checkout" not in capsys.readouterr().err
+
+
+def test_a_security_step_without_security_config_is_warned_about(factory_repo, home, fake_gh,
+                                                                 monkeypatch, capsys):
+    """A flow with a security step but no `security:` in the config is warned about, in the run log
+    and on stderr, because the secrets and guarded_paths gates won't run — and they really are not
+    in the gate table. The run goes ahead."""
+    _flow_config(factory_repo, "flow: watched\nflows:\n  watched:\n    - plan\n    - build\n"
+                               "    - review\n    - {kind: security}\n    - verify\n")
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"], security_reports=[SECURITY_CLEAN]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["attempts"] == 1
+    warning = ("flow watched has a security step but security is not configured: "
+               "the secrets and guarded_paths gates won't run")
+    assert warning in capsys.readouterr().err
+    assert warning in (home / "logs/demo-t01.log").read_text()
+
+    gates = next(r for r in db.runs("demo-t01") if r["step"] == "gates")
+    assert "secrets" not in gates["report"] and "guarded_paths" not in gates["report"]
+    body = json.loads(fake_gh.read_text())["prs"]["factory/demo-t01"]["body"]
+    assert _security_section(body) == "Nothing flagged."
+
+
+def test_a_security_step_on_the_builders_model_is_warned_about(factory_repo, home, fake_gh,
+                                                               monkeypatch, capsys):
+    """A security step that resolves to the same model as one of the flow's build steps is warned
+    about, in the run log and on stderr, naming the flow, both steps and the model: the security
+    review shares the builder's blind spots. The run goes ahead."""
+    _flow_config(factory_repo, "flow: watched\nsecurity: {}\nmodels:\n  security: fake:same\n"
+                              "  build: fake:same\nflows:\n  watched:\n    - plan\n    - build\n"
+                              "    - review\n    - {kind: security}\n    - verify\n")
+    _use_model(monkeypatch, scripts(review_verdicts=["APPROVE"], security_reports=[SECURITY_CLEAN]))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+
+    db = open_db(home)
+    row = db.task("demo-t01")
+    assert row["status"] == "pr_open" and row["attempts"] == 1
+    err = capsys.readouterr().err
+    lines = [line for line in err.splitlines() if "security" in line and "fake:same" in line]
+    assert len(lines) == 1, err                                  # one warning, nothing else on stderr
+    assert all(word in lines[0] for word in ("watched", "build")), lines[0]
+    assert lines[0] in (home / "logs/demo-t01.log").read_text()
+
+    runs = [(r["role"], r["step"], r["outcome"]) for r in db.runs("demo-t01")]
+    assert runs == [("plan", "plan", "done"), ("build", "build", "committed"),
+                    ("review", "review", "APPROVE"), ("security", "security", "APPROVE"),
+                    ("verify", "gates", "pass"), ("verify", "verify", "report"), ("pr", "pr", "opened")]
+
+
 def test_a_resuming_builder_gets_gate_feedback_in_the_same_conversation(factory_repo, home, fake_gh, monkeypatch):
     _flow_config(factory_repo, "flow: resuming\nflows:\n  resuming:\n    - plan\n"
                                "    - {kind: build, loop: [resume]}\n    - gates\n    - verify\n")
