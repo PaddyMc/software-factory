@@ -143,7 +143,7 @@ def _matches_prefix(url: str, parts, host: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(target, pattern) or fnmatch.fnmatchcase(target, pattern + "*")
 
 
-def _check_url(url: str, cfg: WebConfig, remote_rule) -> None:
+def _check_url(url: str, cfg: WebConfig, remote_rule) -> tuple[str, ...]:
     parts, _, host, _ = _split(url)
     if _on_remote(parts, host, remote_rule):
         raise _Refused("the repository's own remote is not allowed")
@@ -165,6 +165,45 @@ def _check_url(url: str, cfg: WebConfig, remote_rule) -> None:
             raise OSError(f"resolver returned an invalid address {found!r}") from e
         if not ip.is_global:
             raise _Refused(f"host {host} resolves to non-public address {found}")
+    return addresses
+
+
+def _dial_checked(addresses: tuple[str, ...], port: int, timeout, source_address):
+    """Dial only policy-checked numeric addresses, retaining the usual address fallback."""
+    last_error = None
+    for address in addresses:
+        try:
+            return socket.create_connection((address, port), timeout, source_address)
+        except OSError as e:
+            last_error = e
+    if last_error is not None:
+        raise last_error
+    raise OSError("no checked addresses to connect to")
+
+
+class _PinnedConnection:
+    """Prevent HTTPConnection from resolving the hostname a second time in connect()."""
+
+    def __init__(self, host, port, addresses, **kwargs):
+        super().__init__(host, port, **kwargs)
+        # A numeric URL host is already pinned: connecting to it cannot trigger another DNS lookup.
+        try:
+            ipaddress.ip_address(host.split("%", 1)[0])
+        except ValueError:
+            pass
+        else:
+            addresses = (host,)
+        # Keeping self.host unchanged preserves Host, SNI and certificate verification.
+        self._create_connection = lambda _target, timeout, source_address: _dial_checked(
+            addresses, self.port, timeout, source_address)
+
+
+class _PinnedHTTPConnection(_PinnedConnection, http.client.HTTPConnection):
+    pass
+
+
+class _PinnedHTTPSConnection(_PinnedConnection, http.client.HTTPSConnection):
+    pass
 
 
 class _HTMLText(HTMLParser):
@@ -258,14 +297,14 @@ def _fetch_text(url: str, cfg: WebConfig, remote_rule, event: dict) -> str:
     current = url
     redirects = 0
     while True:
-        _check_url(current, cfg, remote_rule)
+        addresses = _check_url(current, cfg, remote_rule)
         parts, scheme, host, port = _split(current)
         event["final_url"] = current
         if scheme == "http":
-            connection = http.client.HTTPConnection(host, port, timeout=TIMEOUT)
+            connection = _PinnedHTTPConnection(host, port, addresses, timeout=TIMEOUT)
         else:
-            connection = http.client.HTTPSConnection(host, port, timeout=TIMEOUT,
-                                                     context=ssl.create_default_context())
+            connection = _PinnedHTTPSConnection(host, port, addresses, timeout=TIMEOUT,
+                                                context=ssl.create_default_context())
         try:
             target = parts.path or "/"
             if parts.query:
