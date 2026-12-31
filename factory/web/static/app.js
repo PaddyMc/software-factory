@@ -168,6 +168,10 @@
       if (editing()) return;
       const state = snapshot();
       main.replaceChildren(...replacement.childNodes);
+      const lights = document.querySelector(".lights");
+      const nextLights = page.querySelector(".lights");
+      if (lights && nextLights) lights.replaceChildren(...nextLights.childNodes);
+      document.title = page.title;
       const nextSeconds = Number.parseFloat(replacement.dataset.refresh);
       if (Number.isFinite(nextSeconds) && nextSeconds > 0) {
         seconds = nextSeconds;
@@ -187,6 +191,36 @@
       schedule(seconds);
     }
   }
+
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-action]");
+    if (!button) return;
+    const form = document.createElement("form");
+    form.method = "post";
+    form.action = button.dataset.action;
+    form.hidden = true;
+    for (const name of ["token", "next"]) {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = button.dataset[name] || "";
+      form.append(input);
+    }
+    document.body.append(form);
+    form.submit();
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    document.querySelectorAll("details.menu[open]").forEach((menu) => {
+      menu.open = false;
+    });
+  });
+  document.addEventListener("click", (event) => {
+    document.querySelectorAll("details.menu[open]").forEach((menu) => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
+  });
 
   formatTimes();
   setupCopy();

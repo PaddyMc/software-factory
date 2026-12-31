@@ -37,8 +37,8 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 html { font-size: 16px; -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 400 0.9375rem/1.5 var(--sans);
-  font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
+body { display: flex; flex-direction: column; margin: 0; background: var(--bg); color: var(--text);
+  font: 400 0.9375rem/1.5 var(--sans); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
 h1, h2, h3, p, ul, ol, dl, dd, pre { margin: 0; }
 ul, ol { padding: 0; list-style: none; }
 a { color: var(--bright); text-decoration-color: var(--line-strong); text-underline-offset: 0.2em; }
@@ -54,7 +54,7 @@ summary::-webkit-details-marker { display: none; }
 
 /* ------------------------------------------------------------ top bar */
 
-.top { border-bottom: 1px solid var(--line); }
+.top { order: -2; border-bottom: 1px solid var(--line); }
 .top .wrap { display: flex; align-items: center; gap: 1.75rem; min-height: 3.25rem; }
 .brand { font-weight: 600; color: var(--bright); text-decoration: none; }
 .nav { display: flex; gap: 1.25rem; }
@@ -229,14 +229,14 @@ form { margin: 0; }
 
 /* ------------------------------------------------------------ notices: the result of the last thing you pressed */
 
-.notice { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 1rem; margin-top: 1.5rem; padding: 0.7rem 1rem; border-radius: 8px; background: var(--raised); }
+.notice, .notice-ok { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 1rem; margin-top: 1.5rem; padding: 0.7rem 1rem; border-radius: 8px; background: var(--raised); }
 .notice .mark { width: 8px; height: 8px; }
 .notice .mark + span { flex: 0 1 auto; max-width: calc(100% - 1.75rem); }
 .notice > :last-child:not(:first-child) { margin-left: auto; }
 .notice + .head { padding-top: 2.25rem; }
 .head + .notice { margin: 0 0 2.5rem; }
 /* shown by app.js while factory web can't be reached */
-.banner { position: sticky; top: 0; z-index: 4; padding: 0.6rem var(--gutter); background: var(--bad); color: var(--bg); text-align: center; font-weight: 500; }
+.banner { position: sticky; top: 0; order: -1; z-index: 4; padding: 0.6rem var(--gutter); background: var(--bad); color: var(--bg); text-align: center; font-weight: 500; }
 .banner[hidden], .copy[hidden] { display: none; }
 
 /* ------------------------------------------------------------ forms: starting a run, filtering thoughts */

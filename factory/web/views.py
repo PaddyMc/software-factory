@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
+from .. import board as board_model
 from .. import handoff, landstate, observe, scheduler
 from ..config import Config, ConfigError
 from ..db import ACTIVE, DB, pid_alive, seconds_since
@@ -1527,10 +1528,102 @@ def thoughts(db: DB, home: Path, project: str, port: int | None, task_id: str,
     return _page(f"{task_id}, Thoughts", project, home, port, content, refresh=refresh)
 
 
+def _menu_action(action: str, token: str, next_: str, label: str, command: str,
+                 use_form: bool = True) -> str:
+    if not use_form:
+        return (f'<button class="item" type="button" data-action="/actions/{action}" '
+                f'data-token="{esc(token)}" data-next="{esc(next_)}" title="{esc(command)}">'
+                f'{esc(label)}</button>')
+    return (f'<form method="post" action="/actions/{action}">'
+            f'<input type="hidden" name="token" value="{esc(token)}">'
+            f'<input type="hidden" name="next" value="{esc(next_)}">'
+            f'<button class="item" title="{esc(command)}">{esc(label)}</button></form>')
+
+
+def _promotion(db: DB) -> str:
+    snapshot, _ = landstate.cached(db)
+    instances = sorted(snapshot.instances.values(), key=lambda item: item.checked_at, reverse=True)
+    for instance in instances:
+        url = safe_url(instance.promotion_url)
+        if not url or not instance.promotion_tasks:
+            continue
+        number = _pr_number(url)
+        label = f"Open promotion #{number}" if number else "Open promotion"
+        return f'<a class="item" href="{esc(url)}">{esc(label)}</a>'
+    return ""
+
+
+def _light(light: board_model.Light) -> str:
+    css = {"on": "light", "off": "light off", "bad": "light bad"}.get(light.state, "light off")
+    return f'<span title="{esc(light.detail or light.words)}"><i class="{css}"></i>{esc(light.words)}</span>'
+
+
+def _header(db: DB, cfg: Config, home: Path, token: str, request_path: str,
+            menu_forms: bool = True) -> str:
+    state = board_model.load(db, home, cfg.land is not None, dt.datetime.now(dt.timezone.utc))
+    lights = [_light(state.worker)]
+    if state.landing_light is not None:
+        lights.append(_light(state.landing_light))
+    budget = f" of ${state.budget:.2f}" if state.budget is not None else ""
+    lights.append(f'<span title="Today\'s spend">${state.spent:.2f}{budget} today</span>')
+    sync = _menu_action("sync", token, request_path, "Load plans", "factory sync", menu_forms)
+    status = _menu_action("status", token, request_path, "Check GitHub", "factory status --refresh", menu_forms)
+    promotion = _promotion(db) if cfg.land is not None else ""
+    return f"""<header class="top"><div class="wrap">
+  <a class="brand" href="/">{esc(cfg.name)}</a>
+  <nav class="nav" aria-label="Pages"><a href="/">Board</a><a href="/plans">Plans</a></nav>
+  <div class="lights">{''.join(lights)}</div>
+  <details class="menu" id="menu"><summary aria-label="More">•••</summary><div>
+    {sync}{status}<a class="item" href="/activity">Commands you ran</a>{promotion}
+  </div></details>
+</div></header>"""
+
+
+def _frame(db: DB, cfg: Config, home: Path, token: str, request_path: str,
+           title: str, content: str, refresh: int | None = None, menu_forms: bool = True) -> str:
+    refresh_attr = f' data-refresh="{refresh}"' if refresh else ""
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)} · {esc(cfg.name)}</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<main class="wrap"{refresh_attr}>
+{content}
+<footer class="foot">factory {esc(_version())}, board in {esc(home)}</footer>
+</main>
+{_header(db, cfg, home, token, request_path, menu_forms)}
+<div class="banner" role="alert" hidden>Can’t reach factory web. This page stopped updating.</div>
+</body>
+</html>
+"""
+
+
+def _activity_notice(job: jobs.Job | None) -> str:
+    if job is None:
+        return ""
+    if job.notice:
+        # Run-start notices keep their original wording while the other pages move.
+        return (f'<div class="notice notice-ok" role="status"><i class="mark"></i>'
+                f'<span>{esc(job.notice)}</span><a href="/activity#job-{esc(job.id)}">View job</a></div>')
+    outcome = job.outcome
+    if outcome == "done":
+        wording, mark = f"Done: {job.command}", "mark"
+    elif outcome == "running":
+        wording, mark = f"Still running: {job.command}", "mark s-live"
+    else:
+        wording, mark = f"Failed: {job.command}", "mark s-failed"
+    return (f'<div class="notice" role="status"><i class="{mark}"></i><span>{esc(wording)}</span>'
+            f'<a href="/activity#job-{esc(job.id)}">Show the command</a></div>')
+
+
 def _job_item(job: jobs.Job) -> str:
     outcome = job.outcome
-    outcome_class = "o-live" if outcome == "running" else "o-good" if outcome == "done" else "o-bad"
-    live = " is-live" if outcome == "running" else ""
     try:
         started = dt.datetime.fromisoformat(job.started_at)
         if started.tzinfo is None:
@@ -1540,9 +1633,6 @@ def _job_item(job: jobs.Job) -> str:
     except (TypeError, ValueError):
         started = None
         relative = "unknown time"
-    time_html = (f'<time datetime="{esc(job.started_at)}" title="{esc(job.started_at)}">'
-                 if started is not None else "<span>")
-    close_time = "</time>" if started is not None else "</span>"
     ended = None
     if job.result and job.result.get("ended_at"):
         try:
@@ -1551,94 +1641,92 @@ def _job_item(job: jobs.Job) -> str:
                 ended = ended.replace(tzinfo=dt.timezone.utc)
         except (TypeError, ValueError):
             ended = None
-    if started is not None and ended is not None:
-        duration = observe.human_secs(max(0, (ended - started).total_seconds()))
-        timing = f"{time_html}{esc(relative)}{close_time} ago, took {esc(duration)}"
-    elif started is not None:
-        duration = observe.human_secs(elapsed)
-        suffix = f"running for {duration}" if outcome == "running" else f"{duration} since start"
-        timing = f"{time_html}started {esc(relative)}{close_time} ago, {esc(suffix)}"
+    duration = (observe.human_secs(max(0, (ended - started).total_seconds()))
+                if started is not None and ended is not None else None)
+    if outcome == "running":
+        dot, state_class, state = "dot live", "t-live", "Running"
+    elif outcome == "done":
+        dot, state_class = "dot ok", "soft"
+        state = f"Done in {duration}" if duration is not None else "Done"
+    elif outcome == "lost":
+        dot, state_class, state = "dot bad", "t-bad", "Stopped without a result"
     else:
-        timing = f"{time_html}{esc(relative)}{close_time} ago"
-    output = job.output(200)
-    report = f'<pre class="report">{esc(chr(10).join(output))}</pre>' if output else ""
+        dot, state_class = "dot bad", "t-bad"
+        code = outcome.removeprefix("exit ")
+        state = f"Failed, exit code {code}" if outcome.startswith("exit ") else "Failed"
     open_attr = " open" if outcome != "done" else ""
+    output = esc("\n".join(job.output(200)))
     stop = ""
     if outcome == "running" and job.kind == "run" and job.target:
-        stop = confirm_link("stop", job.target, "Stop this run", f"factory stop {job.target}")
-    return f"""<li class="run{live}">
-  <div class="run-head"><span class="run-name">{esc(job.command)}</span><span class="outcome {outcome_class}">{esc(outcome)}</span><span class="quiet">{timing}</span></div>
-  <details id="job-{esc(job.id)}"{open_attr}><summary>Output</summary>{report}</details>
-  {stop}
-</li>"""
+        href = f"/confirm?action=stop&target={quote(job.target, safe='')}"
+        stop = (f'<div class="links"><a href="{esc(href)}" title="factory stop {esc(job.target)}">'
+                'Stop this run</a></div>')
+    return (f'<details class="run job" id="job-{esc(job.id)}"{open_attr}>'
+            f'<summary><i class="{dot}"></i><code>{esc(job.command)}</code>'
+            f'<span class="{state_class}">{esc(state)}</span><span class="num">{esc(relative)} ago</span></summary>'
+            f'<pre class="output">{output}</pre>{stop}</details>')
 
 
-def _all_task_logs(home: Path) -> str:
-    logs = home / "logs"
-    task_ids = sorted(path.stem for path in logs.glob("*.log")) if logs.is_dir() else []
-    rendered = []
-    for time, task_id, line in observe.recent_lines(home, task_ids, 200):
-        rest = line[8:].lstrip()
-        rendered.append(f'<span class="t">{esc(time)}</span> <span class="tag">{esc(task_id)}</span> {esc(rest)}')
-    return "\n".join(rendered) if rendered else "No log yet."
-
-
-def activity(home: Path, project: str, port: int | None, job: jobs.Job | None = None) -> str:
+def activity(db: DB, cfg: Config, home: Path, token: str, request_path: str,
+             job: jobs.Job | None = None) -> str:
     all_jobs = jobs.load(home)
-    running = sum(item.outcome == "running" for item in all_jobs)
-    if running == 1:
-        sentence = "1 command is running."
-    elif running:
-        sentence = f"{running} commands are running."
-    else:
-        sentence = "Nothing is running from this page."
-    shown = all_jobs[:50]
-    items = "".join(_job_item(item) for item in shown)
-    content = f"""<div class="page-head">
-  <h1 class="lede">{esc(sentence)}</h1>
+    items = "".join(_job_item(item) for item in all_jobs)
+    content = f"""{_activity_notice(job)}
+<div class="head">
+  <h1>Commands you ran.</h1>
+  <p class="sub">Every button here runs a command. These are the last {len(all_jobs)}, newest first.</p>
 </div>
-{notice(job)}<section class="block" aria-labelledby="h-cmds">
-  <h2 id="h-cmds">Commands from this page <span class="count">{len(shown)}</span> <span class="aside">Newest first</span></h2>
-  <ol class="runs">{items}</ol>
-</section>
-<section class="block" aria-labelledby="h-events">
-  <h2 id="h-events">Latest from every task <span class="aside">Last 200 lines</span></h2>
-  <pre class="log" data-follow>{_all_task_logs(home)}</pre>
+<section class="block" aria-label="Commands">
+<div class="attempt">{items}</div>
 </section>
 """
-    return _page("Activity", project, home, port, content, refresh=2, current="activity")
+    return _frame(db, cfg, home, token, request_path, "Commands you ran", content, refresh=2)
 
 
-def confirm(project: str, home: Path, port: int | None, token: str, action: str, target: str,
-            applies: bool, why: str = "", back=("Back to the board", "/")) -> str:
+def confirm(db: DB, cfg: Config, home: Path, token: str, request_path: str,
+            action: str, target: str, applies: bool, why: str = "",
+            back=("Back to the board", "/")) -> str:
     stopping = action == "stop"
     title = f"Stop {target}?" if stopping else f"Remove {target}'s worktree?"
     command = f"factory {action} {target}"
     if stopping:
-        explanation = (f"{command} terminates the running task, or the plan run and every task it started. "
-                       "It waits briefly, then kills a process that does not exit.")
-        next_ = "/activity"
+        explanation = ("Its agent stops within a few seconds and the task is marked failed. "
+                       "The branch and the work so far are kept, and you can run it again.")
         label = "Stop"
-        return_to = ("Back to the board", "/")
+        cancel = "Keep it running"
     else:
-        explanation = (f"{command} removes this task's worktree. Its board entry, branches and pull request "
-                       "are left alone.")
-        next_ = f"/tasks/{quote(target, safe='')}"
+        explanation = "This removes the worktree. The task stays on the Board, ready to run again."
         label = "Remove worktree"
-        return_to = (f"Back to {target}", next_)
+        cancel = "Cancel"
     if applies:
-        detail = (f'<p class="fine">{esc(explanation)}</p>'
-                  + action_form(action, token, next_, label, command, target, "btn btn-danger")
-                  + f' <a class="btn" href="{esc(return_to[1])}">{esc(return_to[0])}</a>')
+        detail = f"""<p class="crumb"><a href="{esc(back[1])}">{esc(target)}</a></p>
+  <p class="sub">{esc(explanation)}</p>
+  <div class="acts"><form method="post" action="/actions/{action}">
+    <input type="hidden" name="token" value="{esc(token)}">
+    <input type="hidden" name="target" value="{esc(target)}">
+    <input type="hidden" name="next" value="{esc(back[1])}">
+    <button class="btn btn-stop" title="{esc(command)}">{label}</button></form>
+    <a class="btn btn-quiet" href="{esc(back[1])}">{cancel}</a></div>"""
     else:
-        detail = (f'<p class="fine">{esc(why)}</p>'
-                  f'<a class="btn" href="{esc(back[1])}">{esc(back[0])}</a>')
-    content = f"""<div class="page-head">
-  <h1 class="lede">{esc(title)}</h1>
+        detail = (f'<p class="sub">{esc(why)}</p><div class="acts">'
+                  f'<a class="btn btn-quiet" href="{esc(back[1])}">{esc(back[0])}</a></div>')
+    content = f"""<div class="head">
+  <h1>{esc(title)}</h1>
+  {detail}
 </div>
-{detail}
 """
-    return _page(title, project, home, port, content)
+    return _frame(db, cfg, home, token, request_path, title, content, menu_forms=applies)
+
+
+def error(db: DB, cfg: Config, home: Path, token: str, request_path: str,
+          title: str, message: str, back=("Back to the board", "/")) -> str:
+    content = f"""<div class="head">
+  <h1>{esc(title)}</h1>
+  <p class="sub">{esc(message)}</p>
+  <div class="acts"><a href="{esc(back[1])}">{esc(back[0])}</a></div>
+</div>
+"""
+    return _frame(db, cfg, home, token, request_path, title, content)
 
 
 def error_page(project: str, home: Path, port: int | None, title: str, message: str,
