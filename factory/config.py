@@ -66,6 +66,16 @@ class SecurityConfig:
 
 
 @dataclass(frozen=True)
+class WebConfig:
+    """Factory-run web tools, shared by the steps that opt into them."""
+    allow: tuple[str, ...] = ()
+    block: tuple[str, ...] = ()
+    max_fetches: int = 20
+    max_searches: int = 10
+    search: dict[str, str] | None = None       # search backends are configured by web-tools-t02
+
+
+@dataclass(frozen=True)
 class SandboxConfig:
     """What a sandbox exposes. `~` is the user's home, `{cache}` is $FACTORY_HOME/cache."""
     ro_binds: tuple[str, ...] = ("~/.rustup", "~/.local/bin", "~/.local/share/uv")
@@ -139,6 +149,7 @@ class Config:
     flow: str = "default"                                     # the flow `factory run` uses; a key of `flows`
     plan_flows: dict[str, str] = field(default_factory=dict)  # plan name -> flow; `flow` is the fallback
     flows: dict[str, Flow] = field(default_factory=_default_flows)   # configured name -> flow; else FALLBACK
+    web: WebConfig = field(default_factory=WebConfig)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     trunk: str | None = None                   # branch factory PRs build on and target; else the checkout's branch
     deploy: DeployConfig | None = None          # one Hetzner devbox; absent, deploy is not configured
@@ -307,6 +318,33 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
         kw["land"] = LandConfig(release=release, method=method, max_holds=max_holds,
                                 require_checks=require_checks, max_fixes=max_fixes,
                                 fix_max_cost=float(fix_max_cost), fix_parallel=fix_parallel)
+    if d.get("web") is not None:
+        web = d["web"]
+        if not isinstance(web, dict):
+            raise ConfigError("web must be a mapping")
+        _known(web, set(WebConfig.__dataclass_fields__), "web")
+        values = {}
+        for key in ("allow", "block"):
+            if key not in web:
+                continue
+            patterns = web[key]
+            if not isinstance(patterns, list) or not all(isinstance(p, str) and p for p in patterns):
+                raise ConfigError(f"web.{key} must be a list of host or URL globs")
+            values[key] = tuple(patterns)
+        for key in ("max_fetches", "max_searches"):
+            if key not in web:
+                continue
+            limit = web[key]
+            if type(limit) is not int or limit <= 0:
+                raise ConfigError(f"web.{key} must be a positive integer")
+            values[key] = limit
+        search = web.get("search")
+        if search is not None:
+            if not isinstance(search, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                       for k, v in search.items()):
+                raise ConfigError("web.search must be a mapping of string settings")
+            values["search"] = dict(search)
+        kw["web"] = WebConfig(**values)
     from . import flows as F                                  # lazy: flows.py imports ConfigError from this module
     kw["flows"] = F.parse_flows(d.get("flows") or {})
     if "flows" in d and not d.get("flow"):
