@@ -99,6 +99,9 @@ jobs:
           assert Path("docs/sessions/README.md").is_file()
           assert Path("AGENTS.md").is_file()
           PY
+      - name: Dry-run the tag gate from the wheel
+        working-directory: ${{ runner.temp }}/release-smoke-repo
+        run: '"$RUNNER_TEMP/release-smoke/bin/factory" tag-gate --dry-run --out "$RUNNER_TEMP/tag-gate-dry-run"'
       - name: Check the lander prompt ships in the wheel
         working-directory: ${{ runner.temp }}/release-smoke-repo
         run: |

@@ -1,0 +1,60 @@
+name: tag gate
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      max_cost:
+        description: Total tag gate budget in USD
+        required: false
+        default: "10"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tag-gate:
+    name: tag gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Set the tag gate run directory
+        run: echo "TAG_GATE_OUT=$RUNNER_TEMP/tag-gate" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - name: bubblewrap (sandbox tests)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap
+          # Ubuntu 24.04 runners restrict unprivileged user namespaces, which bwrap needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run the tag gate
+        env:
+          GIT_AUTHOR_NAME: Factory Tag Gate
+          GIT_AUTHOR_EMAIL: tag-gate@factory.invalid
+          GIT_COMMITTER_NAME: Factory Tag Gate
+          GIT_COMMITTER_EMAIL: tag-gate@factory.invalid
+          MAX_COST: ${{ inputs.max_cost || 10 }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: uv run --locked factory tag-gate --max-cost "$MAX_COST" --out "$TAG_GATE_OUT"
+      - name: Append the tag gate summary to the job summary
+        if: always()
+        run: |
+          summary="$TAG_GATE_OUT/summary.md"
+          if [[ -f "$summary" ]]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the tag gate run directory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tag-gate
+          path: ${{ env.TAG_GATE_OUT }}
