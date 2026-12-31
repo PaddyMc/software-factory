@@ -238,6 +238,16 @@ def test_carry_keeps_since_and_never_lowers_a_count():
         assert carried.since == moved.since, changed
         assert sorted(carried.counts.holds) == sorted(("a" * 40, HEAD)), changed
 
+    # among the `waits`, only the wait for a first check has its own clock: it starts and ends with that wait
+    running = _handoff(since=_at(3600), code="waits", reason="CI running (1 of 2 checks pending).")
+    pending = _handoff(since=_at(0), code="waits", reason="CI running (2 of 2 checks pending).")
+    missing = _handoff(since=_at(0), code="waits", reason=handoff.WAITING_FOR_CHECKS)
+    assert handoff.carry(running, pending).since == running.since
+    assert handoff.carry(running, missing).since == missing.since
+    assert handoff.carry(running, handoff.carry(running, missing)).since == missing.since   # carried twice: the same
+    earlier = _handoff(since=_at(300), code="waits", reason=handoff.WAITING_FOR_CHECKS)
+    assert handoff.carry(earlier, missing).since == earlier.since
+
     # whatever the new pass saw, an older land's count is never lowered
     behind = handoff.carry(_handoff(counts=_counts(fixes=3)), _handoff(counts=_counts(fixes=1)))
     assert behind.counts.fixes == 3

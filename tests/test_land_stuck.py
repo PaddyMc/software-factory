@@ -297,6 +297,95 @@ def test_missing_checks_need_you_after_ten_minutes(checked_land, home, fake_gh, 
     assert "trunk_no_checks" in cases and "main" in cases["trunk_no_checks"]
 
 
+def _age_checks_wait(root: Path, tid: str, reason: str = "waiting for checks.") -> str:
+    """Another pass's record from an hour ago: the PR was already waiting then, for `reason`."""
+    aged = _at(60 * 60)
+    record = replace(_record(root, tid), code="waits", state="waits", reason=reason, next_step=None, since=aged)
+    _push_record(root, record, f"refs/factory/land/tasks/{tid}")
+    return aged
+
+
+@pytest.mark.parametrize("status", ["building", "reviewing", "verifying"])
+def test_a_pr_its_own_run_is_working_on_is_not_missing_checks(checked_land, home, fake_gh, monkeypatch,
+                                                              capsys, status):
+    """A run puts a `[skip ci]` claim commit on the PR's head, so the head has no checks however long the
+    run takes. That is no reason to call for a person; once the run ends, missing checks count again."""
+    head, _ = _live_pr(checked_land, home, fake_gh, "demo-t01")
+    state = _github(fake_gh)
+    state["prs"]["factory/demo-t01"].update({
+        "statusCheckRollup": [], "isDraft": True, "headRefOid": "c" * 40, "commits": [{"oid": "c" * 40}]})
+    fake_gh.write_text(json.dumps(state))
+    db = open_db(home)
+    db.update("demo-t01", status=status, pid=os.getpid())        # the run is alive
+    assert _pass(monkeypatch, home, capsys)[0] == 0
+    _age_checks_wait(checked_land, "demo-t01")
+
+    code, out = _pass(monkeypatch, home, capsys)
+    assert code == 0
+    record = _record(checked_land, "demo-t01")
+    assert (record.code, record.state, record.next_step) == ("waits", "waits", None)
+    assert record.reason == f"a factory run is working on it ({status})."
+    assert "No CI checks" not in out
+    assert not _github(fake_gh)["prs"]["factory/demo-t01"].get("issue_comments")   # nobody was called
+
+    # The run pushed its candidate and ended. CI has ten minutes from now, not from an hour ago.
+    state = _github(fake_gh)
+    state["prs"]["factory/demo-t01"].update({
+        "isDraft": False, "headRefOid": head, "commits": [{"oid": head}]})
+    fake_gh.write_text(json.dumps(state))
+    db.update("demo-t01", status="pr_open", pid=None)
+    for _ in range(2):
+        assert _pass(monkeypatch, home, capsys)[0] == 0
+        record = _record(checked_land, "demo-t01")
+        assert (record.code, record.reason) == ("waits", "waiting for checks.")
+    _age_checks_wait(checked_land, "demo-t01")                   # and when CI really never runs, it says so
+    assert _pass(monkeypatch, home, capsys)[0] == 0
+    assert _record(checked_land, "demo-t01").code == "no_checks"
+
+
+def test_a_pr_another_board_is_working_on_is_not_missing_checks(checked_land, home, fake_gh, monkeypatch, capsys):
+    """Another board's live claim is the same: its run's claim commit has no checks. A claim whose heartbeat
+    stopped long ago excuses nothing."""
+    _live_pr(checked_land, home, fake_gh, "demo-t01")
+
+    def claimed(heartbeat: str) -> None:
+        block = {"board": "another-board", "host": "devbox", "kind": "human_review", "since": heartbeat,
+                 "heartbeat": heartbeat}
+        state = _github(fake_gh)
+        state["prs"]["factory/demo-t01"].update({
+            "statusCheckRollup": [], "isDraft": True, "body": f"<!-- factory-claim {json.dumps(block)} -->\n\nBody"})
+        fake_gh.write_text(json.dumps(state))
+
+    claimed(_at(60))
+    assert _pass(monkeypatch, home, capsys)[0] == 0
+    _age_checks_wait(checked_land, "demo-t01")
+    assert _pass(monkeypatch, home, capsys)[0] == 0
+    record = _record(checked_land, "demo-t01")
+    assert (record.code, record.state) == ("waits", "waits")
+    assert record.reason == "a factory run on devbox is working on it."
+
+    claimed(_at(claims.TTL + 60))
+    _age_checks_wait(checked_land, "demo-t01")
+    assert _pass(monkeypatch, home, capsys)[0] == 0
+    assert _record(checked_land, "demo-t01").code == "no_checks"
+
+
+def test_the_ten_minutes_without_checks_start_when_the_checks_go_missing(checked_land, home, fake_gh,
+                                                                         monkeypatch, capsys):
+    """An hour of waiting for something else at the same head is not an hour without checks."""
+    _live_pr(checked_land, home, fake_gh, "demo-t01")
+    assert _pass(monkeypatch, home, capsys)[0] == 0
+    state = _github(fake_gh)
+    state["prs"]["factory/demo-t01"]["statusCheckRollup"] = []   # the checks it waited an hour for are gone
+    fake_gh.write_text(json.dumps(state))
+    aged = _age_checks_wait(checked_land, "demo-t01", "CI running (1 of 1 checks pending).")
+    for _ in range(2):                                           # the second pass must not find the old time
+        assert _pass(monkeypatch, home, capsys)[0] == 0
+        record = _record(checked_land, "demo-t01")
+        assert (record.code, record.reason) == ("waits", "waiting for checks.")
+        assert _when(record.since) > _when(aged)
+
+
 def test_a_failed_or_gone_pr_task_needs_you(live_land, home, fake_gh, monkeypatch, capsys):
     """A PR task whose run failed, or whose run vanished mid-flight, is needs you, and starts no
     fix. The board's `failed` note names what happened; an active status with a dead pid means a

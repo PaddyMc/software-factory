@@ -466,7 +466,7 @@ Each land judgement has a stable `code`, a fixed reason and, when a person must 
 | `review` | A reviewer with write access requested changes. | Run `factory run TASK` to address the review, or answer it on the PR. |
 | `no_verdict` | The lander gave no verdict twice at the same head. | Read `factory show TASK --role land --step review`, then merge the PR yourself or use `factory run TASK --force` for a new head. |
 | `refused` | GitHub refused to merge the same head twice. | Check the PR and the trunk's branch protection, then merge it yourself once GitHub allows it. Land keeps retrying in the meantime. |
-| `no_checks` | No PR checks appeared for ten minutes while `land.require_checks` is on. | Make CI run on pull requests into the trunk, or re-run CI on the PR. |
+| `no_checks` | No PR checks appeared for ten minutes while `land.require_checks` is on. The ten minutes start when the checks go missing, and never while a factory run is working on the PR: its claim commit skips CI. | Make CI run on pull requests into the trunk, or re-run CI on the PR. |
 | `failed` | The task's last factory run failed. | Read `factory show TASK`, then run `factory run TASK`. |
 | `gone` | The process for an active PR task is gone. | Run `factory status --refresh`, then `factory run TASK`. |
 

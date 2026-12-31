@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from . import ci, config as C, contracts, gates as G, handoff, lander, landstate, prbody, sandbox as S, stack
+from . import ci, config as C, contracts, gates as G, handoff, lander, landstate, prbody, sandbox as S, scheduler, stack
 from .db import ACTIVE, DB, pid_alive
 from .pipeline import PipelineError, Stopped, git, remove_worktree
 from .stack import PR_NUMBER, comment
@@ -421,6 +421,15 @@ def _fix_running(row, cfg: C.Config, fixes: Fixes | None) -> bool:
                 (row["pid"] and pid_alive(row["pid"])))
 
 
+def _run_underway(row) -> str | None:
+    """The live factory run working on this PR, on this board or another, as a reason to wait; None without one.
+    Until the run ends, the PR's head is its `[skip ci]` claim commit, which never has checks."""
+    if row["status"] in ACTIVE and row["pid"] and pid_alive(row["pid"]):
+        return f"a factory run is working on it ({row['status']})"
+    claim = scheduler.live_claim(row)
+    return f"a factory run on {claim.get('host') or 'another board'} is working on it" if claim else None
+
+
 def _board_counts(db: DB, row, head: str, *, exclude_hold: int | None = None) -> handoff.Counts:
     """Seed a missing shared record from the board and its current hold history."""
     count = row["land_holds"] or 0
@@ -526,6 +535,8 @@ def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
             code = "failed"
             reason, next_step = handoff.describe(
                 code, task_id=task.id, note=note.splitlines()[0] if note else "no note")
+        elif (underway := _run_underway(row)) is not None:
+            reason = _sentence(underway)
         elif refused is not None:
             if int(refused["passes"]) >= 2:
                 code = "refused"
@@ -541,7 +552,7 @@ def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
                 code, task_id=task.id, head=head, count=missing, pr_url=link)
         elif cfg.land is not None and cfg.land.require_checks and not pr.get("statusCheckRollup"):
             waiting = old is not None and old.head == head and (
-                old.code == "no_checks" or (old.code == "waits" and old.reason.lower() == "waiting for checks."))
+                old.code == "no_checks" or handoff.waits_for_checks(old))
             if waiting:
                 since = old.since
             try:
@@ -557,7 +568,7 @@ def handoff_records(db: DB, cfg: C.Config, entries: list[tuple],
                 reason, next_step = handoff.describe(
                     code, task_id=task.id, head=head, minutes=minutes, trunk=cfg.trunk, pr_url=link)
             else:
-                reason = _sentence("waiting for checks")
+                reason = handoff.WAITING_FOR_CHECKS
         elif verdict == "human":
             human_code = _human_code(task, why or "")
             reviewed = any(review["outcome"].upper() == "MERGE"
