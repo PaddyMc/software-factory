@@ -314,7 +314,9 @@ def test_a_verified_cell_is_solved_when_every_listed_test_passes(
     assert cell["swe_rebench"] == {"fail_to_pass": len(FAIL_TO_PASS), "pass_to_pass": len(PASS_TO_PASS)}
     fields = {"variant", "case", "repeat", "outcome", "attempts", "cost_usd", "seconds", "model_calls",
               "tokens_in", "tokens_out", "review_changes", "step_limit_stops", "failed_gates", "dir",
-              "tampered", "diff_lines", "reference_lines", "extra_files", "failure", "transcripts"}
+              "tampered", "diff_lines", "reference_lines", "extra_files", "failure", "transcripts",
+              # web-tools-t04: every cell counts what its agents did with the web tools.
+              "web_searches", "web_fetches", "web_refused"}
     assert set(cell) == fields | {"swe_rebench"}
 
     directory = bench_run_dir(home) / cell["dir"]

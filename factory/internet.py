@@ -160,11 +160,11 @@ def _matches_prefix(url: str, parts, host: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(target, pattern) or fnmatch.fnmatchcase(target, pattern + "*")
 
 
-def _check_url(url: str, cfg: WebConfig, remote_rule) -> tuple[str, ...]:
+def _check_url(url: str, cfg: WebConfig, remote_rules) -> tuple[str, ...]:
     parts, scheme, host, port = _split(url)
     if port != DEFAULT_PORTS[scheme]:
         raise _Refused(f"only the default {scheme} port ({DEFAULT_PORTS[scheme]}) is allowed")
-    if _on_remote(parts, host, remote_rule):
+    if _on_remote(parts, host, remote_rules):
         raise _Refused("the repository's own remote is not allowed")
     if cfg.allow and not any(fnmatch.fnmatchcase(host, pattern.lower()) for pattern in cfg.allow):
         raise _Refused(f"host {host} does not match the web allow list")
@@ -312,17 +312,17 @@ def _decode(data: bytes, response) -> str:
     return text
 
 
-def _fetch_text(url: str, cfg: WebConfig, remote_rule, event: dict) -> str:
+def _fetch_text(url: str, cfg: WebConfig, remote_rules, event: dict) -> str:
     current = url
     redirects = 0
     while True:
-        addresses = _check_url(current, cfg, remote_rule)
+        addresses = _check_url(current, cfg, remote_rules)
         parts, scheme, host, port = _split(current)
         event["final_url"] = current
         if scheme == "http":
-            connection = _PinnedHTTPConnection(host, port, addresses, timeout=TIMEOUT)
+            connection = _PinnedHTTPConnection(host, port, addresses=addresses, timeout=TIMEOUT)
         else:
-            connection = _PinnedHTTPSConnection(host, port, addresses, timeout=TIMEOUT,
+            connection = _PinnedHTTPSConnection(host, port, addresses=addresses, timeout=TIMEOUT,
                                                 context=ssl.create_default_context())
         try:
             target = parts.path or "/"
@@ -463,7 +463,7 @@ def _one_line(value) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
-def _drop_result(url: str, cfg: WebConfig, remote_rule) -> bool:
+def _drop_result(url: str, cfg: WebConfig, remote_rules) -> bool:
     """Search policy is URL-only: unlike a fetch, it neither resolves nor contacts the result."""
     try:
         parts = urlsplit(url)
@@ -472,18 +472,18 @@ def _drop_result(url: str, cfg: WebConfig, remote_rule) -> bool:
         return True
     if not host:
         return True
-    return (_on_remote(parts, host, remote_rule)
+    return (_on_remote(parts, host, remote_rules)
             or any(_matches_prefix(url, parts, host, pattern) for pattern in cfg.block))
 
 
-def _search_page(engine: str, results, snippet: str, limit: int, cfg: WebConfig, remote_rule, event: dict) -> str:
+def _search_page(engine: str, results, snippet: str, limit: int, cfg: WebConfig, remote_rules, event: dict) -> str:
     kept, dropped = [], 0
     for result in results:
         if not isinstance(result, dict):
             raise ValueError(f"{engine} returned a result that is not an object")
         title = _one_line(result.get("title"))
         url = _one_line(result.get("url"))
-        if _drop_result(url, cfg, remote_rule):
+        if _drop_result(url, cfg, remote_rules):
             dropped += 1
             continue
         kept.append(f"{len(kept) + 1}. {title} — {url}\n   {_one_line(result.get(snippet))}")
@@ -493,10 +493,12 @@ def _search_page(engine: str, results, snippet: str, limit: int, cfg: WebConfig,
     return f"[untrusted web content from {engine} search]\n{body}\n[end of web content]"
 
 
-def web_tool(cfg: WebConfig, *, remote: str | None = None, record=None, log=None, tag: str = "web") -> list:
+def web_tool(cfg: WebConfig, *, remote: str | tuple[str, ...] | None = None,
+             record=None, log=None, tag: str = "web") -> list:
     """One agent run's web tools; their counters and remote policy are run-scoped."""
     fetches = 0
-    remote_rule = _remote_rules(remote)         # every URL of the remote
+    remotes = (remote,) if isinstance(remote, str) else remote or ()
+    remote_rules = tuple(rule for urls in remotes for rule in _remote_rules(urls))
     record = record or (lambda event: None)
     log = log or (lambda tag, message: None)
 
@@ -522,7 +524,7 @@ def web_tool(cfg: WebConfig, *, remote: str | None = None, record=None, log=None
         try:
             if type(start) is not int or start < 0:
                 raise _Refused("start must be a non-negative integer")
-            text = _fetch_text(url, cfg, remote_rule, event)
+            text = _fetch_text(url, cfg, remote_rules, event)
         except _Refused as e:
             return finish(f"refused: {e}", str(e))
         except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as e:
@@ -567,7 +569,7 @@ def web_tool(cfg: WebConfig, *, remote: str | None = None, record=None, log=None
             limit = min(max_results, MAX_SEARCH_RESULTS)
             try:
                 results, snippet = _engine_search(engine, settings, query, limit, event)
-                answer = _search_page(engine, results, snippet, limit, cfg, remote_rule, event)
+                answer = _search_page(engine, results, snippet, limit, cfg, remote_rules, event)
             except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as e:
                 message = f"error: {type(e).__name__}: {e}"
                 event["error"] = message

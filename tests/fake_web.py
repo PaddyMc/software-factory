@@ -142,6 +142,8 @@ class LocalWeb:
         _Rerouted.seen = []
         monkeypatch.setattr(http.client, "HTTPConnection", _Rerouted)
         monkeypatch.setattr(http.client, "HTTPSConnection", _ReroutedSecure)
+        monkeypatch.setattr(internet, "_PinnedHTTPConnection", _Rerouted)
+        monkeypatch.setattr(internet, "_PinnedHTTPSConnection", _ReroutedSecure)
         return _Rerouted.seen
 
     def close(self) -> None:
