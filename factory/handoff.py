@@ -28,6 +28,7 @@ CASES = {
     "waits": "waits",
     "ready": "ready",
 }
+WAITING_FOR_CHECKS = "waiting for checks."      # the `waits` reason whose `since` starts the no_checks clock
 BOARD_CASES = ["trunk_red", "trunk_no_checks", "land_stopped", "land_not_running"]
 
 
@@ -226,11 +227,18 @@ def _carried_counts(old: Counts, new: Counts) -> Counts:
                   no_verdict=no_verdict, refused=refused)
 
 
+def waits_for_checks(record: Handoff) -> bool:
+    """Whether the record waits for a head's first check, rather than for anything else."""
+    return record.code == "waits" and record.reason.lower() == WAITING_FOR_CHECKS
+
+
 def carry(old: Handoff | None, new: Handoff) -> Handoff:
-    """Carry a case's start time and all high-water counts into a new pass."""
+    """Carry a case's start time and all high-water counts into a new pass. Waiting for checks is a case of its
+    own among the `waits`: its start time decides when missing checks need a person."""
     if old is None:
         return new
-    same_case = (old.task_id, old.head, old.code) == (new.task_id, new.head, new.code)
+    same_case = (old.task_id, old.head, old.code, waits_for_checks(old)) == \
+        (new.task_id, new.head, new.code, waits_for_checks(new))
     counts = _carried_counts(old.counts, new.counts)
     if old.head != new.head and counts.refused is not None and counts.refused["head"] != new.head:
         counts = dataclasses.replace(counts, refused=None)
