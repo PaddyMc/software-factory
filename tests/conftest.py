@@ -323,6 +323,13 @@ def _render_locked_fake_gh() -> str:
 
 
 FAKE_GH = _render_locked_fake_gh()
+# Two racing runs each invoke gh as a separate process. Lock before reading so one request cannot
+# truncate the state file under another, or overwrite its update with a stale copy; the lock is
+# released when this request's process exits. The git claim push still decides which run wins.
+FAKE_GH = FAKE_GH.replace(
+    'import json, os, sys\nstate = os.path.join(os.path.dirname(__file__), "gh-state.json")\ns = ',
+    'import fcntl, json, os, sys\nstate = os.path.join(os.path.dirname(__file__), "gh-state.json")\n'
+    'lock = open(state + ".lock", "w")\nfcntl.flock(lock, fcntl.LOCK_EX)\ns = ')
 # Like the real CLI, infer the current repository when a compact state file omits `origin`.
 FAKE_GH = FAKE_GH.replace(
     'origin = s.get("origin")',

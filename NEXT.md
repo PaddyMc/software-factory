@@ -20,7 +20,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | You can't tell which factory version is running. Done: [Commands](docs/reference.md#commands) | — | — |
 | ✓ | A review without a verdict costs a rebuild, a task gets one build per attempt, and nothing picks the default flow from data. Done: [Build candidates](docs/architecture.md#build-candidates) | — | — |
 | 15 | Specify the shipped factory for implementers. Planned in [factory-spec](docs/plans/factory-spec.md) | medium | shipped factory |
-| 16 | Nothing reviews a change for security, and a builder can rewrite its reviewer's guidance. Planned: [security-review](docs/plans/security-review.md) | medium | 9, 14 |
+| ✓ | Nothing reviews a change for security, and a builder can rewrite its reviewer's guidance. Done: [Security review](docs/architecture.md#security-review) | — | — |
 | ✓ | Plans can't be read on the web page, and a task doesn't link to the plan that explains it. Done: [The web page](docs/architecture.md#the-web-page) | — | — |
 | ✓ | The backlog moves only while someone is at the terminal. Done: [the worker](docs/architecture.md#the-worker) | — | — |
 | ✓ | The bench can't rank flows: every variant solves every shipped case, and comparisons have no error bars. Done: [evaluating flows](docs/architecture.md#evaluating-flows-factory-bench) and [the goal-loop protocol](docs/goal-loop.md) | — | — |
@@ -232,11 +232,11 @@ The [factory-spec plan](docs/plans/factory-spec.md) covers the behavior shipped 
 - No gate catches an added credential, or an edit to CI, `.factory/`, skills, guidance or lockfiles. After merge, those run with the repository's secrets or steer later agents.
 - `_repo_guidance` (`factory/agents.py:153`) reads AGENTS.md from the task worktree, so a builder can rewrite its own reviewer's system prompt. That breaks the Policy's "settings come from the main checkout".
 
-**Plan.** [docs/plans/security-review.md](docs/plans/security-review.md) (planned 2026-11-17, tasks `security-review-t01`…`t07`, after [strict-flow](docs/plans/strict-flow.md) and [flow-tuning](docs/plans/flow-tuning.md), before [wiki](docs/plans/wiki.md)):
+**Done.** [Security review](docs/architecture.md#security-review), from [docs/plans/security-review.md](docs/plans/security-review.md) (tasks `security-review-t01`…`t07`):
 - Guidance comes from the main checkout, as the config and prompt overrides do.
 - `security:` in `.factory/config.yaml` turns on two gates. `secrets` fails on credential-shaped strings in added lines. `guarded_paths` fails on changes to CI, `.factory/`, skills, guidance, lockfiles and configured globs that the contract doesn't name.
-- A `security` step kind ships with its own prompt, the repository's threat model, and a verdict the factory computes from its findings. Only critical or high findings with high confidence and an exploit block, and the builder gets only those. The rest go to a visible Security section in the PR.
-- A built-in flow, `secure`, is gates-first plus a security step. A command that reviews any ref or PR, and a crew that audits the existing codebase, are out of scope.
+- A `security` step kind ships with its own prompt, the repository's threat model, and a verdict the factory computes from its findings. The verdict blocks only on critical or high findings with high confidence and a stated exploit; the builder gets only those findings. The rest go to a visible Security section in the PR.
+- The config template offers `secure`, a configured gates-first flow plus a security step. A command that reviews any ref or PR, and a crew that audits the existing codebase, remain out of scope.
 
 ## 17. Read plans in the web page
 

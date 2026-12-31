@@ -40,6 +40,12 @@ guidance: ["AGENTS.md", "CLAUDE.md"]
 # models: {review: "openrouter:z-ai/glm-5.3"}
 # max_steps: {build: 150}
 
+# Opt in to credential scanning and sensitive-path gates by defining security:
+# security:
+#   guarded_paths: ["deploy/**"]  # Add sensitive path globs; defaults still cover CI, factory files, skills, guidance and lockfiles.
+#   allow_secrets: ["tests/fixtures/keys/**"]  # Count credential matches here without failing; use only intentional non-secret fixtures.
+#   threat_model: docs/security.md  # Load this repository-relative threat model from the main checkout into security reviews.
+
 # Agent flows: named step lists, chosen with `flow:` or per run with `factory run --flow NAME`.
 # Without `flows:`, the factory runs the fallback: build, review and the gates.
 # Once `flows:` is set, `flow:` is required. Steps follow [plan]? [test]? build+ (review | gates)* [verify]?; a
@@ -47,6 +53,7 @@ guidance: ["AGENTS.md", "CLAUDE.md"]
 # beside three examples. `default` and `strict` are ordinary names.
 # A build step with candidates (2 to 5) builds and gates them one after another on the first attempt; later attempts build one.
 # flow: default
+# flow: secure             # Select the gates-first flow with a security reviewer.
 # flows:
 #   default:
 #     - plan
