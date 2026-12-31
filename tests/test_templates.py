@@ -2154,3 +2154,209 @@ def test_the_docs_describe_the_security_review():
         "the factory-ops skill doesn't cover reading a security review's outcome"
     assert "guarded_paths" in (repo / ".claude/skills/factory-ops/SKILL.md").read_text(), \
         ".claude/skills/factory-ops/SKILL.md is not the updated factory-ops template"
+
+
+# The tag gate (tag-gate-t05): the docs describe what t01…t04 shipped — the README's `Run the tag
+# gate` walk-through (a local run, a GitHub run and the order a release is tagged in), the
+# reference's `factory tag-gate` row, the architecture's `## The tag gate` section, the factory-ops
+# skill's answers in its template and installed copy, and NEXT.md's item 31.
+
+
+# The steps `factory tag-gate` puts the notes project through, in the order the gate runs them.
+TAG_GATE_STEPS = ("sync", "run", "land", "promote")
+
+
+def test_docs_describe_the_tag_gate():
+    """The tag gate is documented where its operator looks for it: the README's `Run the tag gate`
+    section says what the gate does — the notes project and its three tasks taken through
+    `factory sync`, `factory run`, `factory land` and `factory promote`, the promotion merge and the
+    hidden checks — what a run needs — the configured models' key (OPENROUTER_API_KEY here), bwrap
+    and node — the $10 default cap with `--max-cost` and `--dry-run`, and where the summary and the
+    logs are written; the same section covers GitHub: every push to main runs the gate, `gh workflow
+    run tag-gate.yml --ref dev`, optionally with `-f max_cost=…`, starts it by hand, the job summary
+    and the `tag-gate` artifact show the result, a release merges the promotion PR first, waits for
+    `tag gate` on main's head, then tags that commit and pushes the tag, and re-runs the release
+    workflow when the tag was pushed before the gate passed, with one sentence on how the live smoke
+    differs; the reference's Commands table lists `factory tag-gate` with its flags; the
+    architecture's `## The tag gate` section describes the run directory, the stand-in, the steps,
+    the budget and timeout, the pass rule and the release check; the factory-ops skill, shipped as a
+    template and copied into this repository, where it stays identical, answers how to run the gate
+    and what to do about a failed gate or a release that waits for one; and NEXT.md marks item 31
+    done."""
+    repo = PACKAGE.parent
+
+    # ------------------------------------------------------------------------- README.md
+    run_gate = _section((repo / "README.md").read_text(), "## Run the tag gate")
+
+    # What the gate does: the notes project, its three tasks, the factory steps, the promotion
+    # merge and the hidden checks.
+    assert re.search(r"\bnotes\b", run_gate), "`Run the tag gate` doesn't name the notes project"
+    assert re.search(r"three[^\n]{0,20}(?:tasks?|contracts?)|3 tasks", run_gate, re.I), \
+        "`Run the tag gate` doesn't say the notes project has three tasks"
+    for step in TAG_GATE_STEPS:
+        assert re.search(rf"factory {step}\b|`{step}`", run_gate), \
+            f"`Run the tag gate` doesn't list the gate's `{step}` step"
+    assert re.search(r"promotion", run_gate, re.I) and re.search(r"merg", run_gate, re.I), \
+        "`Run the tag gate` doesn't say the gate merges the promotion PR"
+    assert re.search(r"hidden (checks?|commands?)", run_gate, re.I), \
+        "`Run the tag gate` doesn't say the gate runs hidden checks"
+
+    # What a run needs: the configured models' key, OPENROUTER_API_KEY on this repository, bwrap
+    # and node.
+    assert re.search(r"configured models.{0,120}keys?|keys?.{0,120}configured models", run_gate, re.I), \
+        "`Run the tag gate` doesn't say the gate needs the configured models' key"
+    assert "OPENROUTER_API_KEY" in run_gate, \
+        "`Run the tag gate` doesn't name OPENROUTER_API_KEY as this repository's key"
+    assert re.search(r"bwrap|bubblewrap", run_gate, re.I), \
+        "`Run the tag gate` doesn't say the gate needs bwrap"
+    assert re.search(r"\bnode\b", run_gate), "`Run the tag gate` doesn't say the gate needs node"
+
+    # The command, the cost and where the summary and logs are written.
+    assert "factory tag-gate" in run_gate, "`Run the tag gate` doesn't give the command to run"
+    assert re.search(r"\$10", run_gate), "`Run the tag gate` doesn't give the $10 default cap"
+    assert "--max-cost" in run_gate and "--dry-run" in run_gate, \
+        "`Run the tag gate` doesn't cover --max-cost and --dry-run"
+    assert re.search(r"summary\.(md|json)|summary[^\n]{0,40}\blogs\b", run_gate, re.I), \
+        "`Run the tag gate` doesn't say where the summary is written"
+    assert re.search(r"\blogs\b", run_gate, re.I), \
+        "`Run the tag gate` doesn't say where the logs are written"
+    assert re.search(r"run directory|--out|FACTORY_HOME", run_gate, re.I), \
+        "`Run the tag gate` doesn't say the gate writes into a run directory"
+
+    # On GitHub: every push to main runs the gate, and a hand run starts it on any branch.
+    assert re.search(r"every push.{0,80}main", run_gate), \
+        "`Run the tag gate` doesn't say the gate runs on every push to main"
+    assert re.search(r"gh workflow run tag-gate\.yml --ref dev", run_gate), \
+        "`Run the tag gate` doesn't give `gh workflow run tag-gate.yml --ref dev`"
+    assert re.search(r"-f max_cost=", run_gate), \
+        "`Run the tag gate` doesn't cover the workflow's max_cost input"
+    assert re.search(r"job summary", run_gate, re.I), \
+        "`Run the tag gate` doesn't say the job summary shows the result"
+    assert re.search(r"tag-gate.{0,40}artifact|artifact.{0,40}tag-gate", run_gate, re.I), \
+        "`Run the tag gate` doesn't say the `tag-gate` artifact shows the result"
+
+    # A release: the promotion merge first, then `tag gate` on main's head, then the tag, and a
+    # re-run when the tag was pushed before the gate passed.
+    assert re.search(r"promotion PR", run_gate), \
+        "`Run the tag gate` doesn't say to merge the promotion PR first"
+    assert re.search(r"`tag gate`", run_gate), \
+        "`Run the tag gate` doesn't name the `tag gate` check a release waits for"
+    assert re.search(r"main.s head|head of `?main|that commit", run_gate), \
+        "`Run the tag gate` doesn't say `tag gate` must pass on main's head"
+    assert re.search(r"git tag|tag (that|the) commit", run_gate, re.I), \
+        "`Run the tag gate` doesn't say to tag the commit the gate passed on"
+    assert re.search(r"git push|push (the|its|that) tag", run_gate, re.I), \
+        "`Run the tag gate` doesn't say to push the tag"
+    assert re.search(r"re-?run.{0,60}release|release.{0,60}re-?run", run_gate, re.I), \
+        "`Run the tag gate` doesn't say to re-run the release workflow when the tag came first"
+
+    # One sentence on how the live smoke differs: it is started by hand, runs bench cases that build
+    # one small thing, and never lands or promotes.
+    smoke = [line for line in run_gate.splitlines() if re.search(r"live[ -]smoke", line, re.I)]
+    assert smoke, "`Run the tag gate` doesn't mention the live smoke"
+    assert any(re.search(r"differ|unlike|rather than|instead of|manual|by hand|workflow_dispatch|bench"
+                         r"|one (?:function|case|small)|never lands|doesn.t land|hand-?built"
+                         r"|only when someone", line, re.I)
+               for line in smoke), \
+        "`Run the tag gate` doesn't say how the live smoke differs from the tag gate"
+
+    # ------------------------------------------------------------------ docs/reference.md
+    ref = _doc("reference.md")
+    commands = _table(_section(ref, "## Commands"))
+    row = next((r for r in commands if r.startswith("| `factory tag-gate")), None)
+    assert row, "the Commands table has no `factory tag-gate` row"
+    for flag in ("--max-cost", "--out", "--model", "--timeout", "--dry-run", "--no-sandbox"):
+        assert flag in row, f"`factory tag-gate` is documented without its {flag} flag"
+    assert "notes" in row, "`factory tag-gate` is documented without saying what it builds"
+
+    # -------------------------------------------------------------- docs/architecture.md
+    arch_gate = _section(_doc("architecture.md"), "## The tag gate")
+
+    # What it builds: the notes project and its three tasks, with the configured models really
+    # called, and the run directory it all happens in.
+    assert re.search(r"\bnotes\b", arch_gate) \
+        and re.search(r"three[^\n]{0,20}(?:tasks?|contracts?)|3 tasks", arch_gate, re.I), \
+        "`The tag gate` doesn't describe the notes project and its three tasks"
+    assert re.search(r"real models|configured models|real lander", arch_gate, re.I), \
+        "`The tag gate` doesn't say the gate runs the configured models"
+    assert re.search(r"run directory", arch_gate, re.I), \
+        "`The tag gate` doesn't describe the run directory"
+    assert re.search(r"FACTORY_HOME|tag-gate/", arch_gate) and "--out" in arch_gate, \
+        "`The tag gate` doesn't give the run directory's default or the flag that overrides it"
+
+    # The stand-in: a local `gh` that answers the factory's GitHub calls.
+    assert re.search(r"stand-?in", arch_gate, re.I), \
+        "`The tag gate` doesn't describe the stand-in"
+    assert re.search(r"\bgh\b|GitHub", arch_gate), \
+        "`The tag gate` doesn't tie the stand-in to the gh calls it answers"
+
+    # The steps: sync, run, land, promote, the promotion merge and the hidden checks.
+    for step in TAG_GATE_STEPS:
+        assert re.search(rf"factory {step}\b|`{step}`", arch_gate), \
+            f"`The tag gate` doesn't list the gate's `{step}` step"
+    assert re.search(r"promotion", arch_gate, re.I) and re.search(r"merg", arch_gate, re.I), \
+        "`The tag gate` doesn't say the gate merges the promotion PR"
+    assert re.search(r"hidden (checks?|commands?)", arch_gate, re.I), \
+        "`The tag gate` doesn't say the gate runs hidden checks"
+
+    # The budget and the timeout, and what a run that hits one ends with.
+    assert re.search(r"\$10", arch_gate) and "--max-cost" in arch_gate, \
+        "`The tag gate` doesn't give the $10 default cap and --max-cost"
+    assert "--timeout" in arch_gate, "`The tag gate` doesn't give --timeout"
+    assert re.search(r"--timeout.{0,80}90|90.{0,20}min", arch_gate), \
+        "`The tag gate` doesn't give the timeout's default"
+    assert re.search(r"over_?budget", arch_gate), \
+        "`The tag gate` doesn't say a run past the cap ends over_budget"
+    assert re.search(r"timed_?out", arch_gate), \
+        "`The tag gate` doesn't say a run past the timeout ends timed_out"
+
+    # The pass rule, and what a failure leaves to read.
+    assert re.search(r"only (?:passes?|when)|pass(?:es)? only|passes when", arch_gate, re.I), \
+        "`The tag gate` doesn't give its pass rule"
+    assert re.search(r"summary", arch_gate, re.I), \
+        "`The tag gate` doesn't point at the summary a failure leaves"
+    assert re.search(r"failed step|failing step|the step that failed", arch_gate, re.I), \
+        "`The tag gate` doesn't say a failure names its failed step"
+
+    # The release check: a tag publishes only when its commit has a passing `tag gate` run.
+    assert re.search(r"`tag gate`", arch_gate), \
+        "`The tag gate` doesn't name the `tag gate` check"
+    assert re.search(r"(?:publish|releas)[\w'`-]{0,10}[\s\S]{0,200}`tag gate`"
+                     r"|`tag gate`[\s\S]{0,200}(?:publish|releas)[\w'`-]{0,10}", arch_gate, re.I), \
+        "`The tag gate` doesn't say a tag publishes only after `tag gate` passed on its commit"
+
+    # ------------------------------------- the factory-ops skill, shipped and installed here
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+    requests = _table(_section(skill, "## Requests and answers"))
+    gate_rows = [r for r in requests if re.search(r"tag.gate", r, re.I)]
+    assert gate_rows, "the factory-ops skill has no request row for the tag gate"
+    assert any(re.search(r"factory tag-gate|gh workflow run tag-gate", r) for r in gate_rows), \
+        "no request row answers with the command that runs the tag gate"
+    problems = [r for r in gate_rows
+                if re.search(r"fail(?:ed|ing|s)?|\bred\b|hasn.t passed|not (?:yet )?passed"
+                              r"|\bwait", r, re.I)]
+    assert problems, \
+        "no request row for a failed tag gate or a release that waits for one"
+    assert any(re.search(r"summary|logs?|rerun|re-run|again", r, re.I) for r in problems), \
+        "the tag gate problem row doesn't say how to read the failure or what to do next"
+
+    # -------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    item_rows = [line for line in nxt.splitlines()
+                 if line.startswith("|") and ("checks a release end to end" in line
+                                               or re.match(r"\| (?:✓ \| )?31[. |]", line))]
+    assert item_rows, "NEXT.md's table has no item 31 row (nothing checks a release end to end)"
+    assert item_rows[0].startswith("| ✓ |"), "NEXT.md's item 31 isn't marked done in its table"
+    assert "architecture.md#the-tag-gate" in item_rows[0], \
+        "the done item doesn't link docs/architecture.md#the-tag-gate"
+    item = _section(nxt, "## 31. Nothing checks a release end to end with real models")
+    assert "**Done.**" in item or "Done:" in item, \
+        "NEXT.md's item 31 section doesn't say it is done"
+    assert "architecture.md#the-tag-gate" in item, \
+        "NEXT.md's item 31 section doesn't link docs/architecture.md#the-tag-gate"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-tag-gate-t05.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-tag-gate-t05.md)"

@@ -35,7 +35,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
 | 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
 | ✓ | 30 | Find active work and search plans in [compact-status](docs/plans/compact-status.md). Done: [the web page](docs/architecture.md#the-web-page) starts every plan closed with progress and actions visible and links to searchable Plans; [factory status](docs/reference.md#commands) is compact by default, with `-v` or a named plan for the full listing. | small | 10, 17, 18 (shipped) |
-| 31 | Nothing checks a release end to end with real models before it is tagged: CI's end-to-end test is scripted, and the live smoke builds one function by hand and never lands or promotes. Planned: [tag-gate](docs/plans/tag-gate.md) | medium | 23 (shipped) |
+| ✓ | 31. [Nothing checks a release end to end with real models](docs/architecture.md#the-tag-gate) | Done: [The tag gate](docs/architecture.md#the-tag-gate) — real models build, land and promote the three-task notes project, then hidden checks run on the promoted head | — | — |
 | ✓ | 32 | Land doesn't say what it needs from you. Done: [Shared land state](docs/architecture.md#shared-land-state) records each handoff and its next step for the terminal, web page and every machine running land ([plan](docs/plans/land-handoffs.md)) | — | — |
 | 33 | `factory status` and `factory web` are hard to read, repeat themselves, and disagree about what needs you. Planned: [polish](docs/plans/polish.md) | medium | 20 (`thought-timeline-t03`), 32 (shipped) |
 
@@ -390,12 +390,11 @@ The [compact-status plan](docs/plans/compact-status.md) builds on the shipped we
 
 ## 31. Nothing checks a release end to end with real models
 
-**Gap.** CI's end-to-end test (`tests/test_dev_lifecycle.py`) takes a plan through sync, run, land and promote with scripted models, so it proves the plumbing but not the prompts or models. The live smoke uses real models, but only when someone starts it, on one bench case that builds a single Python function. It never runs the lander or a promotion. `release.yml` publishes any `v*` tag once CI passes.
+**Done.** [The tag gate](docs/architecture.md#the-tag-gate) drives the shipped three-task notes project through sync, run, land and promote with the configured models, merges the promotion against a local GitHub stand-in and runs hidden checks on the promoted `main` head. [Run the tag gate](README.md#run-the-tag-gate) documents local and GitHub runs, the $10 default spend cap, summaries and logs, and the release order; `factory tag-gate --max-cost`, `--out`, `--model`, `--timeout`, `--dry-run` and `--no-sandbox` are in the [commands reference](docs/reference.md#commands).
 
-**Plan.** [docs/plans/tag-gate.md](docs/plans/tag-gate.md) (planned 2026-12-14, tasks `tag-gate-t01`…`t06`; t01 and t02 are ready now):
-- The factory ships a small notes project: a three-task plan for a REST backend (Python standard library) and a plain-JavaScript frontend, with hidden checks the agents never see.
-- `factory tag-gate` takes it through `factory sync`, `run`, `land` (the real lander) and `promote` with the project's configured models, against a local origin and a shipped GitHub stand-in. It merges the promotion, runs the hidden checks on `main`, and stops at a spend cap ($10 by default).
-- A `tag gate` workflow runs it on every push to `main` and by hand on any branch. `release.yml` publishes a tag only when its commit has a passing `tag gate` run.
+- The `tag gate` workflow runs on every push to `main`, or by hand with `gh workflow run tag-gate.yml --ref dev`; its job summary and `tag-gate` artifact carry the result.
+- `release.yml` publishes a tag only after `tag gate` has passed on that commit, so a tag pushed early requires a release-workflow re-run after the pass.
+- Plan: [tag-gate](docs/plans/tag-gate.md).
 
 ## 32. Land doesn't say what it needs from you
 
