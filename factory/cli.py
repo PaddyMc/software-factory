@@ -884,6 +884,7 @@ class _LandHandoffs:
         self.snapshot = landstate.Snapshot()
         self.previous: dict[str, handoff.Handoff] = {}
         self.last_reminder: dt.datetime | None = None
+        self.unsynced: set[str] | None = None     # PRs whose comment or label may be out of date
         self.failed = False
 
     def _head(self) -> str:
@@ -997,6 +998,8 @@ class _LandHandoffs:
         except Exception as e:
             self._failure(e)
             judged = {}
+        if self.unsynced is None:               # an earlier land may have failed to update these
+            self.unsynced = {task_id for task_id, record in fetched.tasks.items() if record.state == "you"}
         for task_id, record in judged.items():
             old = fetched.tasks.get(task_id)
             try:
@@ -1009,9 +1012,12 @@ class _LandHandoffs:
             changed = old is None or (old.state, old.code, old.reason) != \
                 (written.state, written.code, written.reason)
             if changed and (written.state == "you" or (old is not None and old.state == "you")):
+                self.unsynced.add(task_id)
+            if task_id in self.unsynced:
                 try:
                     landstate.sync_comment(self.root, written.link, written)
-                except Exception as e:
+                    self.unsynced.discard(task_id)
+                except Exception as e:          # the next pass tries again
                     self._failure(e)
         for task_id in sorted(closed):
             if task_id not in records:

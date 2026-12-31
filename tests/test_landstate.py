@@ -515,6 +515,30 @@ def test_the_label_marks_exactly_the_prs_that_need_you(repo, fake_gh):
     assert _pr_labels(state, one) == []                # only the PRs that need you are labelled
 
 
+def test_a_comment_is_edited_only_when_its_text_changes(repo, fake_gh):
+    """Checking a PR again, with nothing new to say, leaves its comment alone."""
+    url = _seed_pr(fake_gh)
+    you = _handoff(state="you", code="review")
+    landstate.sync_comment(repo, url, you)
+    before = _comments(repo, url)
+    landstate.sync_comment(repo, url, dataclasses.replace(you, checked_at=_at(30)))
+    assert _comments(repo, url) == before
+    landstate.sync_comment(repo, url, dataclasses.replace(you, reason="Something else.", checked_at=_at(30)))
+    after = _comments(repo, url)
+    assert len(after) == 1 and "Something else." in after[0]["body"]
+
+
+def test_a_label_github_refuses_is_an_error(repo, fake_gh):
+    """Taking the label off a PR that lacks it is fine; any other refusal is reported."""
+    waits = _handoff(state="waits", code="waits", reason="CI is running.")
+    landstate.sync_comment(repo, _seed_pr(fake_gh), waits)      # never labelled: nothing to take off
+
+    with pytest.raises(landstate.LandStateError, match="PR #404"):
+        landstate._sync_label(repo, "404", needed=False)
+    with pytest.raises(landstate.LandStateError, match="PR #404"):
+        landstate._sync_label(repo, "404", needed=True)
+
+
 def test_the_cache_reads_back_through_a_read_only_board(repo, home):
     """The board's cache: fetch once, cache, read back through a read-only connection.
 

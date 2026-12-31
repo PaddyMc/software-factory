@@ -610,6 +610,8 @@ class StandIn:
                 key, separator, field_value = value.partition("=")
                 if separator:
                     fields[key] = field_value
+        if StandIn._option(args, "--input") == "-":
+            fields.update(json.loads(sys.stdin.read()))
         return fields
 
     @staticmethod

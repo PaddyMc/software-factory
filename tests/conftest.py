@@ -375,7 +375,8 @@ def factory_spec_chapters():
 # comment, so its listing carries each comment's id and one comment is edited in place by that
 # id (the `gh api -X PATCH repos/{owner}/{repo}/issues/comments/ID` the land sync makes); labels
 # are a PR's to read, add to and take off, and a label is created in the repository, with
-# GitHub's already_exists answer for a name it already has. Each handler below matches only the
+# GitHub's already_exists answer for a name it already has. gh's own label commands are refused, as
+# the gh 2.4 of Ubuntu 22.04 refuses them. Each handler below matches only the
 # calls named here and falls through to the older answers for everything else, and every answer
 # keeps its state in the same state file. The chunks are plain strings spliced in front of two
 # existing handlers (themselves never edited), so no brace of the locked fixture is re-escaped.
@@ -386,12 +387,15 @@ def _api_path(args):
     return next((x for x in args[1:] if x.startswith("repos/")), "")
 
 def _api_fields(args):
-    # the -f/--field pairs the call carries, as the api handler below reads them
+    # the -f/--field pairs the call carries, as the api handler below reads them, or the JSON
+    # object `--input -` sends
     out = {}
     for i, x in enumerate(args):
         if x in ("-f", "--field", "-F", "--raw-field") and i + 1 < len(args) and "=" in args[i + 1]:
             key, value = args[i + 1].split("=", 1)
             out[key] = value
+    if "--input" in args and args[args.index("--input") + 1] == "-":
+        out.update(json.loads(sys.stdin.read()))
     return out
 
 def _api_verb(args, fields):
@@ -399,6 +403,11 @@ def _api_verb(args, fields):
     verb = next((args[i + 1].upper() for i, x in enumerate(args)
                  if x in ("-X", "--method") and i + 1 < len(args)), None)
     return verb or ("POST" if fields else "GET")
+
+def _comment_id(state):
+    number = state.get("next_comment_id", 1)
+    state["next_comment_id"] = number + 1
+    return number
 
 def _pr_by_number(state, num):
     return next((p for p in state["prs"].values() if p["url"].endswith("/" + num)), None)
@@ -410,52 +419,24 @@ def _label_objects(state, names):
              "description": known.get(n, {}).get("description")} for n in names]
 
 if a[:2] == ["pr", "edit"] and ("--add-label" in a or "--remove-label" in a):
-    # gh's own label flags on one PR; a `pr edit` carrying no label flag falls through unchanged
-    pr = next((p for p in s["prs"].values() if p.get("url") == a[2]), None)
-    if pr is not None:
-        names = [l["name"] for l in pr.get("labels", [])]
-        for i, x in enumerate(a):
-            if x == "--add-label" and i + 1 < len(a) and a[i + 1] not in names:
-                names.append(a[i + 1])
-            if x == "--remove-label" and i + 1 < len(a):
-                names = [n for n in names if n != a[i + 1]]
-        pr["labels"] = _label_objects(s, names)
-    save(); sys.exit(0)
+    # what gh 2.4 (Ubuntu 22.04's) answers since GitHub retired classic projects: nothing is edited
+    save()
+    print("GraphQL: Projects (classic) is being deprecated (repository.pullRequest.projectCards)",
+          file=sys.stderr)
+    sys.exit(1)
 '''
 
 _FAKE_GH_LAND_ANSWERS = '''\
-if a[:2] == ["label", "list"]:
-    # the repository's labels, as gh's --json asks for them
-    labels = s.setdefault("labels", [])
-    if "--json" in a:
-        wanted = a[a.index("--json") + 1].split(",")
-        save(); print(json.dumps([{k: l.get(k) for k in wanted} for l in labels])); sys.exit(0)
-    save(); print("\\n".join(l["name"] for l in labels)); sys.exit(0)
-if a[:2] == ["label", "create"]:
-    # a label made in the repository, or GitHub's already_exists answer for a name it already has
-    name = a[2] if len(a) > 2 else ""
-    if name and not any(l["name"] == name for l in s.get("labels", [])):
-        s.setdefault("labels", []).append({"name": name, "color": "ededed", "description": ""})
-        save(); sys.exit(0)
-    save(); print(f"label {name} already_exists", file=sys.stderr); sys.exit(1)
-if a[:2] == ["issue", "edit"] and ("--add-label" in a or "--remove-label" in a):
-    # gh's own label flags on one issue (a PR is an issue); other calls fall through
-    num = next((x for x in a[2:] if x.isdigit()), None)
-    pr = _pr_by_number(s, num) if num is not None else None
-    if pr is not None:
-        names = [l["name"] for l in pr.get("labels", [])]
-        for i, x in enumerate(a):
-            if x == "--add-label" and i + 1 < len(a) and a[i + 1] not in names:
-                names.append(a[i + 1])
-            if x == "--remove-label" and i + 1 < len(a):
-                names = [n for n in names if n != a[i + 1]]
-        pr["labels"] = _label_objects(s, names)
-    save(); sys.exit(0)
+if a[:1] == ["label"]:
+    # gh got its label command in 2.7; Ubuntu 22.04 ships 2.4
+    save(); print('unknown command "label" for "gh"', file=sys.stderr); sys.exit(1)
 if a[:1] == ["api"]:
     path = _api_path(a)
     parts = path.split("?", 1)[0].strip("/").split("/")
     fields = _api_fields(a)
     verb = _api_verb(a, fields)
+    if "labels" in parts and s.get("refuse_labels"):
+        save(); print("gh: Server Error (HTTP 502)", file=sys.stderr); sys.exit(1)
     if (len(parts) == 6 and parts[3] == "issues" and parts[5] == "comments"
             and "body" not in fields and verb == "GET"):
         # a PR's conversation, each comment with its id: land finds its own land comment by that
@@ -466,8 +447,7 @@ if a[:1] == ["api"]:
             save(); sys.exit(1)
         for c in pr.get("issue_comments", []):
             if "id" not in c:
-                c["id"] = s.get("next_comment_id", 1)
-                s["next_comment_id"] = c["id"] + 1
+                c["id"] = _comment_id(s)
         save(); print(json.dumps(pr.get("issue_comments", []))); sys.exit(0)
     if len(parts) == 6 and parts[3] == "issues" and parts[4] == "comments" and parts[5].isdigit():
         # GitHub's comment edit: the one comment with that id, on whichever PR holds it
@@ -492,7 +472,10 @@ if a[:1] == ["api"]:
             save(); print(json.dumps(pr["labels"])); sys.exit(0)
         if verb == "GET":
             save(); print(json.dumps(_label_objects(s, names))); sys.exit(0)
-        wanted = [v for k, v in fields.items() if k in ("labels[]", "labels", "label", "name")]
+        # only GitHub's own field: gh 2.4 sends `-f labels[]=NAME` as a field called "labels[]"
+        wanted = fields.get("labels")
+        if not isinstance(wanted, list):
+            save(); print(json.dumps({"message": "Invalid request."})); sys.exit(1)
         if any(n not in [l["name"] for l in s.get("labels", [])] for n in wanted):
             save()
             print(json.dumps({"message": "Validation Failed",
@@ -510,6 +493,9 @@ if a[:1] == ["api"]:
             save(); sys.exit(1)
         import urllib.parse
         gone = urllib.parse.unquote(parts[6])
+        if gone not in [l["name"] for l in pr.get("labels", [])]:
+            save(); print(json.dumps({"message": "Label does not exist"}))
+            print("gh: Label does not exist (HTTP 404)", file=sys.stderr); sys.exit(1)
         pr["labels"] = _label_objects(s, [n for n in (l["name"] for l in pr.get("labels", []))
                                           if n != gone])
         save(); print(json.dumps(pr["labels"])); sys.exit(0)
@@ -562,7 +548,11 @@ FAKE_GH = FAKE_GH.replace('if a[:2] == ["pr", "edit"]:',
                           _FAKE_GH_LAND_HELPERS + 'if a[:2] == ["pr", "edit"]:', 1)
 FAKE_GH = FAKE_GH.replace('if a[:1] == ["api"]:',
                           _FAKE_GH_LAND_ANSWERS + 'if a[:1] == ["api"]:', 1)
-assert FAKE_GH.count('if a[:2] == ["label", "list"]:') == 1  # the land answers the status answers precede
-FAKE_GH = FAKE_GH.replace('if a[:2] == ["label", "list"]:',
-                          _FAKE_GH_STATUS_ANSWERS + 'if a[:2] == ["label", "list"]:', 1)
+# GitHub numbers a comment as it is posted, so reading it back changes nothing
+_POSTED = '{"body": fields["body"], "user": {"login": pr.get("author", "you")}}'
+assert FAKE_GH.count(_POSTED) == 1
+FAKE_GH = FAKE_GH.replace(_POSTED, _POSTED[:-1] + ', "id": _comment_id(s)}')
+assert FAKE_GH.count('if a[:1] == ["label"]:') == 1  # the land answers the status answers precede
+FAKE_GH = FAKE_GH.replace('if a[:1] == ["label"]:',
+                          _FAKE_GH_STATUS_ANSWERS + 'if a[:1] == ["label"]:', 1)
 
