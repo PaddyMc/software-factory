@@ -17,6 +17,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote
 
 from . import github, handoff
 from .db import ACTIVE, DB
@@ -188,6 +189,11 @@ def _comments(root: Path, number: str) -> list[dict]:
     return comments
 
 
+def _said(body: str | None) -> str:
+    """What a land comment tells a reader: all but the hidden record, whose check time always moves."""
+    return (body or "").replace("\r\n", "\n").partition("\n")[2].strip()
+
+
 def _write_comment(root: Path, number: str, comment: dict | None, body: str) -> None:
     if comment is None:
         args = [f"repos/{{owner}}/{{repo}}/issues/{number}/comments"]
@@ -202,18 +208,28 @@ def _write_comment(root: Path, number: str, comment: dict | None, body: str) -> 
         raise LandStateError(f"can't write PR #{number}'s land comment: {_error(result)}")
 
 
-def _sync_label(root: Path, pr_url: str, needed: bool) -> None:
+def _label_api(root: Path, *args: str, payload: dict | None = None) -> subprocess.CompletedProcess:
+    """One label call through `gh api`, which every gh has: `gh label` came in 2.7, and `gh pr edit`
+    fails in older ones. The JSON goes on stdin because gh 2.4 doesn't build lists from -f."""
+    body = ["--input", "-"] if payload is not None else []
+    return subprocess.run(["gh", "api", *args, *body], cwd=root, capture_output=True, text=True,
+                          input=json.dumps(payload) if payload is not None else None)
+
+
+def _sync_label(root: Path, number: str, needed: bool) -> None:
+    labels = f"repos/{{owner}}/{{repo}}/issues/{number}/labels"
     if needed:
-        created = subprocess.run(["gh", "label", "create", LABEL, "--color", "ededed"], cwd=root,
-                                 capture_output=True, text=True)
-        answer = f"{created.stdout}\n{created.stderr}"
-        if created.returncode and "already_exists" not in answer:
+        created = _label_api(root, "-X", "POST", "repos/{owner}/{repo}/labels",
+                             payload={"name": LABEL, "color": "ededed"})
+        if created.returncode and "already_exists" not in f"{created.stdout}\n{created.stderr}":
             raise LandStateError(f"can't create the {LABEL!r} label: {_error(created)}")
-    flag = "--add-label" if needed else "--remove-label"
-    edited = subprocess.run(["gh", "pr", "edit", pr_url, flag, LABEL], cwd=root,
-                            capture_output=True, text=True)
+        edited = _label_api(root, "-X", "POST", labels, payload={"labels": [LABEL]})
+    else:
+        edited = _label_api(root, "-X", "DELETE", f"{labels}/{quote(LABEL, safe='')}")
+        if "Label does not exist" in f"{edited.stdout}\n{edited.stderr}":
+            return                                  # the PR doesn't carry it
     if edited.returncode:
-        raise LandStateError(f"can't update the {LABEL!r} label on {pr_url}: {_error(edited)}")
+        raise LandStateError(f"can't update the {LABEL!r} label on PR #{number}: {_error(edited)}")
 
 
 def sync_comment(root: Path, pr_url: str, record: handoff.Handoff) -> None:
@@ -225,11 +241,11 @@ def sync_comment(root: Path, pr_url: str, record: handoff.Handoff) -> None:
     existing = next((comment for comment in _comments(root, number)
                      if str(comment.get("body") or "").startswith(COMMENT_PREFIX)), None)
     body = handoff.comment_body(record, pr_url)
-    if existing is not None and existing.get("body") != body:
+    if existing is not None and _said(existing.get("body")) != _said(body):
         _write_comment(root, number, existing, body)
     elif existing is None and record.state == "you":
         _write_comment(root, number, None, body)
-    _sync_label(root, pr_url, record.state == "you")
+    _sync_label(root, number, record.state == "you")
 
 
 def cache(db: DB, snapshot: Snapshot, fetched_at: str) -> None:

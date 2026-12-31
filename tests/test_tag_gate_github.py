@@ -126,9 +126,9 @@ class Gh:
     def __init__(self, gh_path: Path, cwd: Path):
         self.path, self.cwd, self.count = gh_path, cwd, 0
 
-    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    def run(self, *args: str, check: bool = True, input: str | None = None) -> subprocess.CompletedProcess:
         self.count += 1
-        return subprocess.run([str(self.path), *args], cwd=self.cwd, text=True,
+        return subprocess.run([str(self.path), *args], cwd=self.cwd, text=True, input=input,
                                capture_output=True, env={**os.environ, **GIT_ENV}, check=check)
 
     def text(self, *args: str) -> str:
@@ -323,6 +323,16 @@ def test_a_pr_follows_its_branch_in_the_origin(tmp_path: Path) -> None:
     labels = [label["name"] for label in gh.json("label", "list", "--json", "name")]
     assert "factory:land" in labels
     gh.run("pr", "edit", url, "--add-label", "factory:land")
+
+    # and the calls land makes for its own label, which send their JSON on stdin
+    gh.run("api", "-X", "POST", f"{API}/labels", "--input", "-",
+           input=json.dumps({"name": "factory: needs you", "color": "ededed"}))
+    gh.run("api", "-X", "POST", f"{API}/issues/{number}/labels", "--input", "-",
+           input=json.dumps({"labels": ["factory: needs you"]}))
+    on_pr = [label["name"] for label in gh.json("api", f"{API}/issues/{number}/labels")]
+    assert on_pr == ["factory:land", "factory: needs you"]
+    gh.run("api", "-X", "DELETE", f"{API}/issues/{number}/labels/factory%3A%20needs%20you")
+    assert [label["name"] for label in gh.json("api", f"{API}/issues/{number}/labels")] == ["factory:land"]
 
     # every call is recorded in the state
     recorded = _argvs(_read_state(state_path), "calls")

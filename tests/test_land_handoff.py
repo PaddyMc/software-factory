@@ -339,6 +339,49 @@ def test_a_pr_that_needs_you_gets_one_comment_and_the_label(handoff_land, home, 
     assert pr["labels"] == []
 
 
+def test_a_label_that_failed_is_tried_again(handoff_land, home, fake_gh, monkeypatch, capsys):
+    """A label GitHub refused is put on, or taken off, by a later pass, though the record is unchanged.
+
+    The first land leaves the PR unlabelled. A watch started later labels it on its first pass. When
+    the PR stops needing a person and taking the label off fails, the watch's next pass takes it off.
+    """
+    repo = handoff_land
+    head, _ = _live_pr(repo, home, fake_gh, "demo-t01")
+    _sync_head(fake_gh, "demo-t01", PUSHED)
+
+    def refuse(on: bool) -> None:
+        state = _github(fake_gh)
+        state["refuse_labels"] = on
+        fake_gh.write_text(json.dumps(state))
+
+    def labels() -> list[str]:
+        return [label["name"] for label in _github(fake_gh)["prs"]["factory/demo-t01"].get("labels", [])]
+
+    refuse(True)
+    assert main(["land", "--no-sandbox"]) == 0
+    out = capsys.readouterr()
+    assert "land handoff: LandStateError: can't create the 'factory: needs you' label" in out.out + out.err
+    assert landstate.fetch(repo).tasks["demo-t01"].state == "you" and labels() == []
+
+    refuse(False)
+    seen = []
+
+    def between_passes(seconds):
+        seen.append(labels())
+        if len(seen) == 1:                        # it no longer needs you, and GitHub refuses again
+            _sync_head(fake_gh, "demo-t01", head, rollup=_running_ci())
+            refuse(True)
+        elif len(seen) == 2:
+            refuse(False)
+        else:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(sleep=between_passes))
+    assert main(["land", "--no-sandbox", "--watch", "--poll", "1"]) == 0
+    assert seen == [[LABEL], [LABEL], []]
+    assert landstate.fetch(repo).tasks["demo-t01"].state == "waits"
+
+
 # ------------------------------------------------------------------ what a watch prints, and when
 
 
