@@ -588,6 +588,20 @@ The scripted **end-to-end test** in `tests/test_dev_lifecycle.py` drives sync, a
 
 Before a promotion is merged, the maintainer also runs the **live smoke** by hand on the promotion head. `.github/workflows/live-smoke.yml` uses the repository's pinned models and `factory bench run --require-solved`, so every selected case must solve all its tasks rather than merely reach the comparison threshold. Its `live smoke` check is required on the release branch. The end-to-end test gives deterministic coverage of the landing flow; the live smoke checks the real model path before release.
 
+## The tag gate
+
+`factory tag-gate` is the release-scale complement to the scripted end-to-end test and the live smoke. It materializes the shipped **notes** project — a standard-library REST backend and plain-JavaScript frontend with **three tasks** — and takes it through the real pipeline with the project's **configured models**. Everything happens in a **run directory**: `$FACTORY_HOME/tag-gate/TIMESTAMP/` by default, or the directory given to `--out DIR`. It holds a fresh `notes/` checkout, a local bare `origin.git`, the board under `home/`, and `logs/`.
+
+A shipped **GitHub stand-in** is a local `gh` executable placed first on the gate's `PATH`. It answers the factory's GitHub CLI and API calls — PR creation and listing, checks, merges and so on — against state in the run directory, so the lifecycle needs no GitHub tokens and touches no real repository.
+
+The gate drives the same commands a maintainer would: `factory sync`; `factory run notes`; repeated `factory land --plan notes` passes, whose real lander must merge the tasks' PRs; then `factory promote`, including the release review. It merges the resulting dev → main promotion PR through the stand-in, clones main's promoted head and runs the **hidden checks** there. The hidden Python and Node commands are shipped outside the notes repository and are never shown to the agents.
+
+**Budget and timeout.** Total board spend is capped at **$10** by default (`--max-cost USD` changes it); builds, land fixes, lander and releaser calls all draw on it. `--timeout MINUTES` caps the whole gate, default **90 minutes**. The gate stops its child tasks and commands at either limit: running past the spend cap ends with failed step **`over_budget`**, and running past the timeout ends **`timed_out`**.
+
+**The pass rule is exact:** the gate passes only when every factory step and the promotion merge completed, every task landed, and all hidden checks passed on the promoted main head. A failure leaves `summary.md` and `summary.json` in the run directory, naming the **failed step** and giving per-task status, lander verdicts, spend and hidden-check output; `logs/` holds the corresponding step output. `--dry-run` materializes and validates the project and lists the steps and models without calling a model.
+
+The release check is deliberately narrow: `release.yml` publishes a tag only when the newest completed **`tag gate`** check run on the tagged commit succeeded. A tag pushed too early fails its release; pass the gate on that commit, then re-run the release. [Run the tag gate](../README.md#run-the-tag-gate) gives the local and GitHub commands and the tagging order.
+
 ## The web page
 
 `factory web [--port N] [--no-open]` binds 127.0.0.1 only, on port 8765 by default. If 8765 is busy and no port was given it picks a free one; a busy explicit `--port` exits 1. It reuses `observe`, `db.readiness` and `scheduler.startable`, so the page and `factory top` never disagree, and every page works without JavaScript. It serves nine pages:
