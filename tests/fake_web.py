@@ -10,6 +10,9 @@ from __future__ import annotations
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+from factory import internet
 
 TEXT = "text/plain; charset=utf-8"
 HTML = "text/html; charset=utf-8"
@@ -71,6 +74,9 @@ class LocalWeb:
         self.server.requests = self.requests
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+        # Only default ports are fetched, so while this server is open its port is http's default.
+        self.ports = mock.patch.dict(internet.DEFAULT_PORTS, {"http": self.server.server_address[1]})
+        self.ports.start()
 
     @property
     def url(self) -> str:
@@ -85,6 +91,7 @@ class LocalWeb:
         return [path for _, path in self.requests]
 
     def close(self) -> None:
+        self.ports.stop()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5)

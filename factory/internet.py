@@ -22,6 +22,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 from langchain_core.tools import tool
 
 from .config import WebConfig
+from .log import clip
 
 MAX_BYTES = 2_000_000
 PAGE_CHARS = 20_000
@@ -41,9 +42,10 @@ def resolve(host: str) -> tuple[str, ...]:
 
 
 def remote_url(root: Path) -> str:
-    """The checkout's origin URL, or "" when it has none (or is not a checkout)."""
+    """The checkout's origin URLs, one a line as git prints them, or "" when it has none (or is not a
+    checkout). A remote may have several, such as a mirror it is also pushed to."""
     try:
-        result = subprocess.run(["git", "remote", "get-url", "origin"], cwd=root,
+        result = subprocess.run(["git", "remote", "get-url", "--all", "origin"], cwd=root,
                                 capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -57,7 +59,11 @@ def _normal_path(path: str) -> str:
     return normalized if normalized.startswith("/") else "/" + normalized
 
 
+DEFAULT_PORTS = {"http": 80, "https": 443}      # the only ports fetched; tests put their local server's here
+
+
 def _split(url: str):
+    """(parts, scheme, host, port) of an http(s) URL. Which hosts and ports may be fetched is `_check_url`'s."""
     try:
         parts = urlsplit(url)
         scheme = parts.scheme.lower()
@@ -73,12 +79,7 @@ def _split(url: str):
         if isinstance(e, _Refused):
             raise
         raise _Refused(f"invalid URL or port: {e}") from None
-    default = 80 if scheme == "http" else 443
-    if port is not None and port != default and host not in ("127.0.0.1", "::1", "localhost"):
-        raise _Refused(f"only the default {scheme} port ({default}) is allowed")
-    # An ephemeral loopback server is useful to callers testing their integration. The address
-    # policy below still refuses it in a real run; a non-default public port is never allowed.
-    return parts, scheme, host, port or default
+    return parts, scheme, host, DEFAULT_PORTS[scheme] if port is None else port
 
 
 def _remote_rule(remote: str | None):
@@ -104,25 +105,30 @@ def _remote_rule(remote: str | None):
     return host, path.lower(), host == "github.com"
 
 
+def _remote_rules(remote: str | None) -> tuple:
+    """A rule for each of the remote's URLs, which `remote_url` returns one a line."""
+    return tuple(rule for url in (remote or "").splitlines() if (rule := _remote_rule(url)) is not None)
+
+
 def _within(path: str, base: str) -> bool:
     return not base or path == base or path.startswith(base.rstrip("/") + "/")
 
 
-def _on_remote(parts, host: str, rule) -> bool:
-    if rule is None:
-        return False
-    remote_host, base, github = rule
+def _on_remote(parts, host: str, rules) -> bool:
     path = _normal_path(parts.path).lower()
-    if github:
-        repository = base.lstrip("/")
-        targets = {
-            "github.com": "/" + repository,
-            "api.github.com": "/repos/" + repository,
-            "raw.githubusercontent.com": "/" + repository,
-            "codeload.github.com": "/" + repository,
-        }
-        return host in targets and _within(path, targets[host])
-    return host == remote_host and _within(path, base)
+    for remote_host, base, github in rules:
+        targets = {remote_host: base}
+        if github:
+            repository = base.lstrip("/")
+            targets = {
+                "github.com": "/" + repository,
+                "api.github.com": "/repos/" + repository,
+                "raw.githubusercontent.com": "/" + repository,
+                "codeload.github.com": "/" + repository,
+            }
+        if host in targets and _within(path, targets[host]):
+            return True
+    return False
 
 
 def _matches_prefix(url: str, parts, host: str, pattern: str) -> bool:
@@ -144,7 +150,9 @@ def _matches_prefix(url: str, parts, host: str, pattern: str) -> bool:
 
 
 def _check_url(url: str, cfg: WebConfig, remote_rule) -> tuple[str, ...]:
-    parts, _, host, _ = _split(url)
+    parts, scheme, host, port = _split(url)
+    if port != DEFAULT_PORTS[scheme]:
+        raise _Refused(f"only the default {scheme} port ({DEFAULT_PORTS[scheme]}) is allowed")
     if _on_remote(parts, host, remote_rule):
         raise _Refused("the repository's own remote is not allowed")
     if cfg.allow and not any(fnmatch.fnmatchcase(host, pattern.lower()) for pattern in cfg.allow):
@@ -225,7 +233,7 @@ class _HTMLText(HTMLParser):
         self.buffer = []
         if self.pre:
             lines = textwrap.dedent(text).strip("\n").splitlines()
-            self.lines.extend(line.rstrip() for line in lines if line.strip())
+            self.lines.extend(line.rstrip() for line in lines)      # blank ones inside the code included
         else:
             text = re.sub(r"\s+", " ", text).strip()
             if text:
@@ -346,7 +354,7 @@ def _page(text: str, url: str, start: int) -> str:
 def web_tool(cfg: WebConfig, *, remote: str | None = None, record=None, log=None, tag: str = "web") -> list:
     """One agent run's web_fetch tool; its fetch counter and remote policy are run-scoped."""
     fetches = 0
-    remote_rule = _remote_rule(remote)
+    remote_rule = _remote_rules(remote)         # every URL of the remote
     record = record or (lambda event: None)
     log = log or (lambda tag, message: None)
 
@@ -361,8 +369,8 @@ def web_tool(cfg: WebConfig, *, remote: str | None = None, record=None, log=None
         def finish(output: str, refused: str = "") -> str:
             event["refused"] = refused
             record(dict(event))
-            outcome = f"refused: {refused}" if refused else f"HTTP {event['status'] or 'error'}"
-            log(tag, f"web_fetch {url} → {outcome}; final {event['final_url']}; {event['bytes']} bytes")
+            outcome = f"refused: {clip(refused)}" if refused else f"HTTP {event['status'] or 'error'}"
+            log(tag, f"web_fetch {clip(url)} → {outcome}; final {clip(event['final_url'])}; {event['bytes']} bytes")
             return output
 
         if fetches >= cfg.max_fetches:
