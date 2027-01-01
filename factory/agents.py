@@ -65,9 +65,10 @@ class Ctx:
     resolution: str = ""                    # resolve only: the conflict brief (see pipeline.replay_worktree)
     review_brief: str = ""                  # review only: the review-rework brief, whose requests are in scope
     earlier: tuple[str, ...] = ()           # build steps after the first: the earlier build steps' final messages
-    test_files: tuple[str, ...] = ()         # build only: acceptance-test files locked at the test commit
+    test_files: tuple[str, ...] = ()         # build, or test with `correction`: files locked at the test commit
     red_commands: tuple[str, ...] = ()       # build only: commands red before the change, green at the candidate
     passing_before: tuple[str, ...] = ()     # test only: the test commands, when every one already passes at base
+    correction: str = ""                     # test only: the report of a builder that can't pass a locked test
     log: Callable[[str, str], None] = field(default_factory=NullLog)          # (tag, message)
     # (steps, max_steps, tokens_in, tokens_out, cost_usd | None, refused_tool_calls)
     progress: Callable[..., None] = lambda *a: None
@@ -481,6 +482,28 @@ TEST_WRAPUP = (f"You have used every model call this step allows, and you get at
                "write new tests or read more files. If you have not run your fixture check yet, run it now. Then "
                "write your final report in the format your instructions give, with each FIXTURE_CHECK line, or "
                "FIXTURE_CHECK: none. If your tests are not ready, end with RESULT: BLOCKED <reason>.")
+# The tester's task when a builder can't pass one of its locked tests. Testers and builders disagree about the
+# contract too, so the tester judges the report; the factory then checks the tests still fail without the change.
+CORRECTION = """Check the locked acceptance tests of task {task}, and correct them if they are wrong.
+
+The test step wrote these files and the factory locked them, so only you may change them:
+{files}
+
+A builder has since built the change, which is committed in this worktree, and reports that a locked test can't pass.
+
+# The builder's report
+
+{report}
+
+# What to do
+
+- Judge the report against the contract, never against what the build happens to do. Run the failing test yourself.
+- If the test contradicts the contract, contradicts another test, or can't pass because of its own setup, correct it with the smallest edit that keeps what the contract requires. Never drop or loosen an assertion the contract needs.
+- A test stops at its first failure. Run it again after each correction, and check the rest of it, and the other locked tests, for the same mistake.
+- If the tests are right, change nothing and say why, naming the contract clause: the builder gets your answer.
+- Change only test files. Delete none of the locked ones, and leave the build as it is: it is not yours to fix.
+
+The factory runs your corrected tests without the change, where at least one command must still fail, and locks them again. Report each correction and its reason, with the FIXTURE_CHECK lines your instructions ask for."""
 # How the factory reads a FIXTURE_CHECK line. The board's testers put notes after the command, wrote heredocs
 # whose body went on later lines, and wrote `none (for …)`: each finished try was then discarded.
 FIXTURE_LINE = ("The factory runs everything after `FIXTURE_CHECK: ` with bash, exactly as written, as one line: "
@@ -821,7 +844,8 @@ class LangChainRoles:
         if "nudge" in step.loop:
             carried_calls = sum(isinstance(m, AIMessage) and not str(m.content).startswith(CALL_LIMIT_MARKER)
                                 for m in carried)
-            middleware.append(NudgeMiddleware(tag, ctx, steps, carried_calls, write_nudge=step.kind == "test"))
+            middleware.append(NudgeMiddleware(tag, ctx, steps, carried_calls,      # a correction may keep the tests
+                                              write_nudge=step.kind == "test" and not ctx.correction))
         model = (self.model_factory or build_model)(spec)
         agent = create_agent(model, tools, system_prompt=system, middleware=middleware)
         ctx.log(tag, f"start ({spec}, max {steps} steps)")
@@ -994,9 +1018,15 @@ class LangChainRoles:
                      + write_tools(ctx.worktree, guard, log, allowed=self.cfg.test_paths)
                      + run_tool(ctx.sandbox, log, self.cfg.denied_commands, outputs=files))
             commands = [c for c in ctx.task.verification if verification.is_test_command(c)]
-            msg = (f"Write the acceptance tests for task {ctx.task.id}.\n\n# Test paths\n\n"
-                   + _bullets(f"`{p}`" for p in self.cfg.test_paths) + "\n\n# Test commands\n\n"
-                   + _bullets(f"`{c}`" for c in commands))
+            where = ("\n\n# Test paths\n\n" + _bullets(f"`{p}`" for p in self.cfg.test_paths)
+                     + "\n\n# Test commands\n\n" + _bullets(f"`{c}`" for c in commands))
+            if ctx.correction:
+                msg = (CORRECTION.format(task=ctx.task.id, files=_bullets(f"`{p}`" for p in ctx.test_files),
+                                         report=ctx.correction) + where)
+                if ctx.feedback:
+                    msg += f"\n\n# What fails now\n\n{ctx.feedback}"
+                return tools, msg, log
+            msg = f"Write the acceptance tests for task {ctx.task.id}." + where
             if ctx.passing_before:
                 msg += ("\n\n# These commands already pass\n\nEvery test command above selects existing tests and "
                         "passes before the change. If the task changes only documentation or specs and needs no new "

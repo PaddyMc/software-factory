@@ -274,6 +274,8 @@ def outcome(run) -> str:
             "fixture-check-failed": "A fixture check failed",
             "out-of-scope": "Wrote outside the tests",
             "unfinished": "Ran out of steps",
+            "corrected": "Corrected the tests",
+            "kept": "Kept the tests",
             "stopped": "Stopped",
             "APPROVE": "Approved",
             "CHANGES": "Asked for changes",

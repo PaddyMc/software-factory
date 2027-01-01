@@ -203,6 +203,11 @@ class State(TypedDict, total=False):
     failure_sig: str        # identical gate failures on consecutive attempts => stop (no progress)
     stuck: bool
     answer: str             # a rework the builder changed nothing on: the builder's message, answered on the PR
+    blocked: str            # this attempt's builder report when it says a locked test can't pass, else ""
+    still_red: bool         # ... and a test command does fail at that build: the tester looks before the gates
+    corrections: int        # times the tester was asked to correct its locked tests, at most TEST_CORRECTIONS
+    after_correction: str   # where the last correction leads: "checks" | "attempt" | "correct"
+    corrected_note: str     # what the next builder must know about tests corrected since the last build
 
 
 def git(cwd: Path, *args: str, check: bool = True) -> str:
@@ -273,12 +278,14 @@ DIFF_LIMIT = 20000
 GATE_TABLE_WIDTH = 160
 SHRUNK_LIMIT = 2000
 TEST_TRIES = 2
+TEST_CORRECTIONS = 2    # times a run sends its locked tests back to the tester when a builder is blocked on them
 # A test try that wrote nothing when every test command already passed before the change: a documentation
 # or spec task whose commands name existing tests. The step passes and the build starts without a lock.
 NO_TESTS_NEEDED = "no tests needed"
 FIXTURE_CHECK = "FIXTURE_CHECK:"
 _NO_FIXTURE = re.compile(r"none\b", re.I)      # `FIXTURE_CHECK: none`, alone or with a note after it
-_BLOCKED = re.compile(r"^RESULT: BLOCKED\b(.*)\Z", re.M)     # a tester's last line: setup is unresolved
+# A report's last line: a tester's setup is unresolved, or a builder can't pass a locked test.
+_BLOCKED = re.compile(r"^RESULT: BLOCKED\b(.*)\Z", re.M)
 
 
 def fixture_checks(report: str, denied: tuple[str, ...] = ()) -> tuple[list[str], str]:
@@ -365,6 +372,7 @@ class Pipeline:
         # flow with a test step gets a second no-change baseline once its acceptance tests are committed.
         self.start_sha = opts.rework.old_candidate if opts.rework else base_sha
         self.test_sha: str | None = None
+        self.unbuilt_sha: str | None = None    # the test commit no build has changed anything on top of
         self.passing_before: tuple[str, ...] = ()   # test commands that already pass at the base, if all do
         # The flow's shape: [plan]? [test]? build+ (review | security | gates)* [verify]? (flows.py validates it).
         steps = opts.flow.steps
@@ -466,63 +474,77 @@ class Pipeline:
                         lambda: (o := self.roles.step(step, self.ctx(s)), "done", o.text, None), step=step.name)
         return {"plan": out.text, "attempt": 0, "feedback": ""}
 
-    def _acceptance_commands(self, sha: str) -> list[str]:
-        """The contract's test commands plus one run_new command per e2e test added at this try's commit."""
+    def _acceptance_commands(self, sha: str, files: tuple[str, ...] | None = None) -> list[str]:
+        """The contract's test commands plus one run_new command per e2e test added at this try's commit.
+        `files` keeps only the e2e tests in those files: a build's own e2e tests are not the tester's."""
         commands = [c for c in self.task.verification if verification.is_test_command(c)]
         e2e = self.opts.config.e2e
         if e2e and e2e.run_new:
             patch = git(self.wt, "diff", f"{self.base_sha}..{sha}", "--", e2e.dir)
             commands += [e2e.run_new.format(target=t.target, name=t.name, path=t.path)
-                         for t in G.new_e2e_tests(patch, e2e)]
+                         for t in G.new_e2e_tests(patch, e2e) if files is None or t.path in files]
         return commands
+
+    def _unfinished(self, out) -> str:
+        """Why a tester's run can't be used at all, or ""."""
+        if out.stopped and not out.wrapped_up:     # a cut-off tester's finished report goes on to the checks
+            return f"The tester stopped at its {out.stopped} before finishing its acceptance checks."
+        blocked = _BLOCKED.search(out.text.rstrip())
+        if blocked:
+            return ("The tester reported an unresolved acceptance check. " + blocked.group(1).strip()).rstrip()
+        return ""
+
+    def _stage_tests(self, start: str) -> tuple[list[str], str]:
+        """Stage what the tester changed since `start`: its paths, and why they are out of scope ("" if not)."""
+        git(self.wt, "add", "-A")
+        paths = git(self.wt, "diff", "--cached", "--name-only", start).splitlines()
+        logs = self._session_log_paths(paths)
+        if logs:
+            # The builder writes the session log, so a tester's entry is dropped and the try goes on without it.
+            git(self.wt, "restore", f"--source={start}", "--staged", "--worktree", "--",
+                *(f":(literal){p}" for p in logs))
+            self._event(self.test_step.name, f"dropped the tester's session log changes ({', '.join(logs)}): "
+                                             "the builder writes the session log")
+            paths = [p for p in paths if p not in logs]
+        outside = [p for p in paths if not globs.matches_any(p, self.opts.config.test_paths)]
+        allowed = ", ".join(self.opts.config.test_paths)
+        return paths, (f"The try changed paths outside test_paths ({allowed}): {', '.join(outside)}" if outside else "")
+
+    def _red_check(self, commands: list[str]) -> tuple[list[str], list[str], str]:
+        """Run the acceptance commands on the worktree without the change: the red ones, the passing ones,
+        and why they prove nothing ("" when at least one is red)."""
+        red, passing = [], []
+        for command in commands:
+            result = self.sandbox.run(command)
+            if verification.tests_run(result.output) == 0:
+                return [], [], f"{command} selects no tests: write the tests it names"
+            if verification.classify(command, result.code, result.output) == verification.FAIL:
+                red.append(command)
+            else:
+                passing.append(command)
+        return red, passing, "" if red else "the tests pass before the change"
 
     def _test_try(self, ctx: Ctx):
         """Run the tester once, then prove at least one acceptance command is red at its commit."""
         out = self.roles.step(self.test_step, ctx, check=self._report_problem)
         empty = ((), (), ())
-        if out.stopped and not out.wrapped_up:     # a cut-off tester's finished report goes on to the checks
-            reason = f"The tester stopped at its {out.stopped} before finishing its acceptance checks."
+        if reason := self._unfinished(out):
             return out, "unfinished", reason, None, *empty
-        blocked = _BLOCKED.search(out.text.rstrip())
-        if blocked:
-            reason = "The tester reported an unresolved acceptance check. " + blocked.group(1).strip()
-            return out, "unfinished", reason.rstrip(), None, *empty
-        git(self.wt, "add", "-A")
-        paths = git(self.wt, "diff", "--cached", "--name-only", self.base_sha).splitlines()
-        logs = self._session_log_paths(paths)
-        if logs:
-            # The builder writes the session log, so a tester's entry is dropped and the try goes on without it.
-            git(self.wt, "restore", f"--source={self.base_sha}", "--staged", "--worktree", "--",
-                *(f":(literal){p}" for p in logs))
-            self._event(self.test_step.name, f"dropped the tester's session log changes ({', '.join(logs)}): "
-                                             "the builder writes the session log")
-            paths = [p for p in paths if p not in logs]
+        paths, outside = self._stage_tests(self.base_sha)
         if not paths:
             if self.passing_before:
                 return out, NO_TESTS_NEEDED, "", None, *empty
             return out, "no-changes", "The try wrote no tests.", None, *empty
-        outside = [p for p in paths if not globs.matches_any(p, self.opts.config.test_paths)]
         if outside:
-            allowed = ", ".join(self.opts.config.test_paths)
-            reason = f"The try changed paths outside test_paths ({allowed}): {', '.join(outside)}"
-            return out, "out-of-scope", reason, None, *empty
+            return out, "out-of-scope", outside, None, *empty
         git(self.wt, "commit", "-q", "-m", f"factory({self.task.id}): acceptance tests")
         sha = git(self.wt, "rev-parse", "HEAD")
         problem = self._fixture_check_failure(out, sha)
         if problem:
             return out, "fixture-check-failed", problem, None, *empty
-        red, passing = [], []
-        for command in self._acceptance_commands(sha):
-            result = self.sandbox.run(command)
-            n = verification.tests_run(result.output)
-            if n == 0:
-                return out, "not-red", f"{command} selects no tests: write the tests it names", None, *empty
-            if verification.classify(command, result.code, result.output) == verification.FAIL:
-                red.append(command)
-            else:
-                passing.append(command)
-        if not red:
-            return out, "not-red", "the tests pass before the change", None, *empty
+        red, passing, problem = self._red_check(self._acceptance_commands(sha))
+        if problem:
+            return out, "not-red", problem, None, *empty
         return out, "committed", "", sha, tuple(paths), tuple(red), tuple(passing)
 
     def _session_log_paths(self, paths: list[str]) -> list[str]:
@@ -631,7 +653,7 @@ class Pipeline:
 
             self.role("test", "building", number, run, step=step.name)
             if result["outcome"] == "committed":
-                self.test_sha = result["sha"]
+                self.test_sha = self.unbuilt_sha = result["sha"]
                 return {"test_sha": result["sha"], "test_step": step.name, "test_report": result["report"],
                         "test_files": list(result["files"]), "red_commands": list(result["red"]), "feedback": ""}
             if result["outcome"] == NO_TESTS_NEEDED:
@@ -650,6 +672,111 @@ class Pipeline:
                 self._event(step.name, f"try {number} ran out of model calls: its test files carry into the "
                                        f"next try ({', '.join(sorted(kept))})")
         return {"feedback": feedback, "test_failed": True}
+
+    def _still_failing(self, sha: str, commands: list[str]) -> str:
+        """The acceptance commands that fail at `sha`, each with the end of its output, or ""."""
+        failing = []
+        for command in commands:
+            result = self.sandbox.run(command)
+            if (verification.classify(command, result.code, result.output) != verification.PASS
+                    or verification.tests_run(result.output) == 0):
+                failing.append(f"### `{command}`\n\n```text\n{result.output[-3000:].strip()}\n```")
+        self._restore_test_tree(sha)
+        return "\n\n".join(failing)
+
+    def _blocked_on_tests(self, s: State, sha: str, report: str) -> State:
+        """Whether this attempt's builder says a locked test can't pass. Its word alone moves nothing: the
+        tester looks at once when a test command does fail at the build, else only if the gates fail."""
+        if (self.test_sha is None or s.get("corrections", 0) >= TEST_CORRECTIONS
+                or not _BLOCKED.search(report.rstrip())):
+            return {"blocked": "", "still_red": False}
+        failing = self._still_failing(sha, self._acceptance_commands(self.test_sha))
+        return {"blocked": report, "still_red": bool(failing), **({"feedback": failing} if failing else {})}
+
+    def _correction_try(self, ctx: Ctx, built: str, files: tuple[str, ...]):
+        """Run the tester on the build that is blocked on its locked tests. It may correct them or keep them;
+        a correction must pass the first try's checks, and its tests must still fail without the change."""
+        out = self.roles.step(self.test_step, ctx, check=lambda report: self._report_problem(report)
+                              if git(self.wt, "status", "--porcelain") else "")
+        empty = ((), (), ())
+        if reason := self._unfinished(out):
+            return out, "unfinished", reason, None, *empty
+        paths, outside = self._stage_tests(built)
+        if not paths:
+            return out, "kept", "", None, *empty
+        if outside:
+            return out, "out-of-scope", outside, None, *empty
+        deleted = git(self.wt, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=D", built,
+                      "--", *(f":(literal){f}" for f in files)).splitlines()
+        if deleted:
+            return out, "deleted-tests", f"The correction deleted locked tests: {', '.join(deleted)}", None, *empty
+        git(self.wt, "commit", "-q", "-m", f"factory({self.task.id}): corrected acceptance tests")
+        sha = git(self.wt, "rev-parse", "HEAD")
+        if problem := self._fixture_check_failure(out, sha):
+            return out, "fixture-check-failed", problem, None, *empty
+        locked = tuple(git(self.wt, "ls-tree", "-r", "--name-only", sha, "--", *sorted({*files, *paths})).splitlines())
+        self._restore_test_tree(self.base_sha)             # the base with only the corrected tests on it
+        git(self.wt, "checkout", "-q", sha, "--", *(f":(literal){f}" for f in locked))
+        red, passing, problem = self._red_check(self._acceptance_commands(sha, locked))
+        self._restore_test_tree(sha)
+        if problem:
+            return out, "not-red", problem, None, *empty
+        return out, "corrected", "", sha, locked, tuple(red), tuple(passing)
+
+    def correct(self, s: State) -> State:
+        """A builder can't pass a locked test and may not edit it: ask the tester, who wrote it. The tests are
+        locked again as the tester leaves them, on top of the build, which is kept."""
+        step, built, files = self.test_step, s["sha"], tuple(s.get("test_files") or ())
+        number = s.get("corrections", 0) + 1
+        self._event(step.name, f"the builder can't pass a locked test: asking the tester "
+                               f"(correction {number} of {TEST_CORRECTIONS})")
+        attempt = TEST_TRIES + number            # numbered after the tries that wrote the tests
+        ctx = self.ctx({**s, "attempt": attempt}, correction=s["blocked"], test_files=files)
+        result = {}
+        bullets = lambda commands: "\n".join(f"- `{c}`" for c in commands) or "- (none)"
+
+        def run():
+            out, outcome, reason, sha, locked, red, passing = self._correction_try(ctx, built, files)
+            report = out.text
+            if outcome == "corrected":
+                report += ("\n\n# Red check\n\nRed commands without the change:\n" + bullets(red)
+                           + "\n\nAlready passing:\n" + bullets(passing))
+            elif reason:
+                report += f"\n\n{reason}"
+            result.update(outcome=outcome, reason=reason, sha=sha, locked=locked, red=red, report=report, text=out.text)
+            return out, outcome, report, sha
+
+        self.role("test", "building", attempt, run, step=step.name)
+        out: State = {"corrections": number, "blocked": "", "failure_sig": "", "stuck": False}
+        if result["outcome"] == "kept":
+            self._restore_test_tree(built)
+            return {**out, "after_correction": "attempt",
+                    "feedback": "The tester checked the locked tests against the contract and kept them, so the "
+                                f"change must pass them as they are. Its answer:\n\n{result['text']}"}
+        if result["outcome"] != "corrected":
+            self._restore_test_tree(built)
+            if number < TEST_CORRECTIONS:
+                return {**out, "blocked": s["blocked"], "after_correction": "correct", "feedback":
+                        f"The previous correction was discarded: {result['reason']}\n\n{s.get('feedback', '')}"}
+            return {**out, "after_correction": "attempt", "feedback":
+                    f"The locked tests stay as they are: the tester's correction was discarded. {result['reason']}"}
+
+        sha, locked = result["sha"], result["locked"]
+        if self._no_build_changes(built):
+            self.unbuilt_sha = sha
+        else:
+            self.db.update(self.task.id, candidate_sha=sha)
+        self.test_sha = sha
+        failing = self._still_failing(sha, self._acceptance_commands(sha, locked))
+        out.update(sha=sha, test_sha=sha, test_files=list(locked), red_commands=list(result["red"]),
+                   test_report=f"{s.get('test_report', '')}\n\n# Correction {number}\n\n{result['report']}",
+                   corrected_note="The tester corrected the locked acceptance tests. Read them again; they are locked "
+                                  "as they are now: " + ", ".join(f"`{f}`" for f in locked)
+                                  + f"\n\n# The tester's report\n\n{result['text']}")
+        if not failing:
+            self._event(step.name, "the build passes the corrected tests: on to the checks without another build")
+            return {**out, "after_correction": "checks", "feedback": ""}
+        return {**out, "after_correction": "attempt", "feedback": f"The corrected tests still fail:\n\n{failing}"}
 
     def _commit(self, out, message: str, wt: Path | None = None):
         """Commit whatever the agent left in the worktree; returns (out, outcome, report, sha) for `role`."""
@@ -691,7 +818,7 @@ class Pipeline:
         return {"plan": self.db.last_report(self.task.id, "plan", "done"), "attempt": 0, "feedback": r.brief}
 
     def _no_build_changes(self, sha: str) -> bool:
-        return sha == self.start_sha or (self.test_sha is not None and sha == self.test_sha)
+        return sha == self.start_sha or (self.unbuilt_sha is not None and sha == self.unbuilt_sha)
 
     def _candidates_run(self, attempt: int) -> bool:
         return (self.build_steps[0].candidates > 1 and attempt == 1
@@ -702,6 +829,8 @@ class Pipeline:
         attempt = s.get("attempt", 0) + 1
         self.db.update(self.task.id, attempts=attempt)
         feedback, r = s.get("feedback", ""), self.opts.rework
+        if s.get("corrected_note"):
+            feedback = f"{s['corrected_note']}\n\n# Then\n\n{feedback}"
         if r and r.brief not in feedback:          # the brief stays in view on every attempt
             feedback = f"{feedback}\n\n{r.brief}".strip()
         plan = s.get("plan", "")
@@ -722,16 +851,19 @@ class Pipeline:
                             step=step.name)
             earlier.append(out.text)
         sha = git(self.wt, "rev-parse", "HEAD")
+        blocked = self._blocked_on_tests(s, sha, out.text)
         if self._no_build_changes(sha):
             if r and r.kind == "human_review" and attempt == 1:
                 # The builder answered a review that needs no code change: it goes to the PR, not to a retry.
                 return {"attempt": attempt, "sha": sha, "answer": out.text, "gates_ran": False}
             return {"attempt": attempt, "sha": sha, "verdict": "CHANGES", "gates_ran": False,
                     "feedback": KINDS[r.kind].no_change
-                    if r else "The previous attempt produced no changes. Implement the task."}
+                    if r else "The previous attempt produced no changes. Implement the task.",
+                    "corrected_note": "", **blocked}
         self.db.update(self.task.id, candidate_sha=sha)
         return {"attempt": attempt, "sha": sha, "reviews": {}, "review_outcomes": {},
-                "security_reports": {}, "security_outcomes": {}, "gates_ran": False}
+                "security_reports": {}, "security_outcomes": {}, "gates_ran": False,
+                "corrected_note": "", **blocked}
 
     def _candidate_worktree(self, number: int, start: str) -> tuple[Path, object]:
         wt = self.opts.config.home_dir() / "worktrees" / f"{self.task.id}.c{number}"
@@ -1307,6 +1439,11 @@ class Pipeline:
                           else "plan" if self.plan_step else "test" if self.test_step else "attempt")
         g.add_edge("rework", "attempt")
         more = lambda s: s["attempt"] < self.opts.max_attempts and not s.get("stuck")
+        if self.test_step:
+            g.add_node("correct", self.correct)
+            g.add_conditional_edges("correct", lambda s: {
+                "checks": post[0], "correct": "correct",
+                "attempt": "attempt" if more(s) else "fail"}[s["after_correction"]])
         # A flow may put the gates step before some review steps; on pass the gates node routes on
         # to the next post step (or verify/pr when it is last), never past the remaining reviewers.
         next_after_gates = post[gate_at + 1] if gate_at + 1 < len(post) else (
@@ -1315,6 +1452,8 @@ class Pipeline:
         def attempt_next(s):
             if s.get("answer") is not None:
                 return "answer"
+            if s.get("blocked") and s.get("still_red"):
+                return "correct"
             if s.get("gates_ran"):
                 return next_after_gates if s["gates_ok"] else ("attempt" if more(s) else "fail")
             return (("attempt" if more(s) else "fail") if self._no_build_changes(s["sha"]) else post[0])
@@ -1322,8 +1461,10 @@ class Pipeline:
         g.add_conditional_edges("attempt", attempt_next)
         g.add_conditional_edges("resolve", lambda s: clean_replay if s["verdict"] == "APPROVE"
                                 else post[0] if not s["verdict"] else ("attempt" if more(s) else "fail"))
+        # A build can pass the contract's test commands and still fail the gates on a locked test.
+        can_correct = lambda s: s.get("blocked") and s.get("corrections", 0) < TEST_CORRECTIONS
         g.add_conditional_edges("gates", lambda s, nxt=next_after_gates: nxt if s["gates_ok"]
-                                else ("attempt" if more(s) else "fail"))
+                                else "correct" if can_correct(s) else ("attempt" if more(s) else "fail"))
         for i, step in enumerate(self.post_steps):
             if step.kind not in ("review", "security"):
                 continue

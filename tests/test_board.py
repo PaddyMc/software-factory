@@ -564,6 +564,8 @@ def test_activity_names_another_tool_by_its_name():
     ("test", None, "not-red", "", None, "The tests already passed"),
     ("test", None, "fixture-check-failed", "", None, "A fixture check failed"),
     ("test", None, "out-of-scope", "", None, "Wrote outside the tests"),
+    ("test", None, "corrected", "", None, "Corrected the tests"),
+    ("test", None, "kept", "", None, "Kept the tests"),
     ("build", None, "unfinished", "", None, "Ran out of steps"),
     ("build", None, "stopped", "", None, "Stopped"),
     ("review", None, "APPROVE", "", None, "Approved"),

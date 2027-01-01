@@ -83,7 +83,7 @@ Dotted lines are observability data, not control flow.
 | Scheduling | `scheduler.py` | Run one plan's tasks as child `factory run` processes, up to `--parallel`. A task starts once each dependency is merged or has an open PR |
 | Stacking | `stack.py` | After a merge, rebase the PRs stacked on it onto the trunk and retarget them; edit PRs through the GitHub REST API |
 | CI | `ci.py` | Read an open PR's checks at its head; the failing jobs' logs become the builder's feedback |
-| Outer loop | `pipeline.py` | LangGraph state machine: optional plan and test steps → build attempts → reviews and gates in flow order → optional verify → PR / fail; resolve and ci/review rework enter on the PR's head without plan, test or the acceptance lock. Commits the tester's and builder's work. Stops early when there is no progress |
+| Outer loop | `pipeline.py` | LangGraph state machine: optional plan and test steps → build attempts → reviews and gates in flow order → optional verify → PR / fail; resolve and ci/review rework enter on the PR's head without plan, test or the acceptance lock. Commits the tester's and builder's work. Sends a locked test a builder can't pass back to the tester. Stops early when there is no progress |
 | Inner loop | `agents.py` | One LangChain `create_agent` per role: loads the role prompt (the repository's override, else the shipped one), builds the system prompt (role + contract + project rules + repository guidance), streams steps, counts tokens and cost, records the transcript |
 | Tools | `tools.py` | `read_file`, `list_dir`, `grep` (the worktree, plus `dependency_sources` read-only), `git_diff`, `write_file`/`edit_file` (builders anywhere in the worktree except `.git`, testers under `test_paths`), `run` (sandboxed; denied commands refused) |
 | Checks | `gates.py`, `verification.py` | Conflict markers, plan untouched, the test commit's `acceptance_untouched` lock, and the configured session-log, e2e, unit and verification checks. Zero tests selected counts as failed |
@@ -158,6 +158,7 @@ What moves between agents is only what the pipeline hands over:
 |---|---|---|
 | Planner | Builder | The plan text |
 | Test step | Builder | The `# Acceptance tests (locked)` block lists the test files and red commands. The builder may add lines. Every line already in those files at the test commit is locked |
+| Builder (`RESULT: BLOCKED` on a locked test) | Test step | The builder's report, the locked files and what fails now, with the build in the worktree. The tester corrects the tests or keeps them and says why |
 | Reviewer (`VERDICT: CHANGES`) | Builder | The review, as feedback to address first; a proving review includes its `## Proof` section |
 | Gates (fail) | Builder | The failing gates' output, as feedback |
 | Gates (pass) | Verifier | The gate table, plus each review step's report from this attempt (cleaned and capped), for the PR summary |
@@ -730,6 +731,9 @@ flowchart TD
   subgraph attempt["attempt N"]
     builds["every build step in order<br/>each commits what it leaves"] --> checks{"review/security steps and the gates step<br/>in flow order"}
   end
+  builds -->|"BLOCKED on a locked test, at most twice"| correct["TEST<br/>correct or keep the tests, lock them again"]
+  correct -->|"the build now passes them"| checks
+  correct -->|"otherwise"| feedback
   checks -->|"first CHANGES or gate failure"| feedback["next attempt with the feedback"] --> builds
   checks -->|"all passed"| verify{"verify step in the flow?"}
   verify -->|"yes"| report["VERIFY<br/>write the PR summary"] --> push["push + PR"]
@@ -883,6 +887,13 @@ A flow with a test step requires non-empty `test_paths`. On a fresh build, the t
 A tester interrupted by its step or recursion limit, or reporting `RESULT: BLOCKED <reason>`, uses the same retry path. One that reaches its step limit after writing tests is first asked for its final report in the same conversation, with at most `REASK_STEPS` (3) more model calls, in which it may still run its fixture check. If that reply finishes the report, the try goes on to the checks below, and its outcome ends `(step limit)`. A try cut off by its limit, whether or not it got that far, leaves its files under `test_paths` in the worktree, uncommitted, for the next try, whose feedback names them; other files go with the reset. For tests that generate or transform fixtures, the tester runs a separate command to check that the setup works before implementation. It records each command on a `FIXTURE_CHECK: <command>` line. For new tests without fixture setup it reports `FIXTURE_CHECK: none`, which may carry a note and may sit beside other tests' commands. The factory replays each declared command on the final test files, refusing one the `run` tool would refuse. The tester need not have run it in that exact form: two checks run as one pytest command, or behind a `cd`, still count. Bash runs each line exactly as written, so a command must be one complete line of shell that `bash -n` parses, with nothing after it and no heredoc. A finished report with no `FIXTURE_CHECK` line, or with one that can't be replayed or that the `run` tool refuses, gets one turn to fix it. The fix happens in the same conversation, with at most `REASK_STEPS` (3) more model calls, and the checks then read the new report. Declarations still missing or unusable after that turn, and failed checks, send the try back to the tester. A tester's changes under `session_log` are dropped before the checks, and the try goes on without them: the builder writes the session log. Feature tests must still go red on the base.
 
 The builder receives the test files and red commands in its `# Acceptance tests (locked)` handover. It may add lines and other tests. The [`acceptance_untouched`](#gates) gate protects every line in each file the tester edited, including lines present before the task. The tester checks for existing assertions that conflict with a behaviour change before handing those files to the builder. Conflict resolutions, CI fixes and human-review reworks skip the test step and the lock.
+
+**When a locked test can't pass.** A builder that finds a locked test contradicting the contract ends its report with `RESULT: BLOCKED <reason>`. Its word alone changes nothing: the factory runs the test commands on the build, and goes on to the checks when they pass. When one fails, or when the gates fail later in that attempt, the tester gets the builder's report, the failing output and the built code, and judges the report against the contract. It can do one of two things:
+
+- **Correct the tests.** It may change only files under `test_paths`, and may not delete a locked one. The factory replays the fixture checks, puts the corrected tests on the base without the change, and discards a correction that leaves no command red there. Otherwise it commits them on top of the build and locks them again. A build that passes them goes straight to the checks; if not, the next attempt is told what changed and what still fails.
+- **Keep them.** The next attempt gets the tester's answer.
+
+A run asks at most `TEST_CORRECTIONS` (2) times, and a discarded correction counts. The runs are recorded as `test` attempts after the first `TEST_TRIES`, so the first is `test #3`, with outcome `corrected` or `kept`. The PR's Acceptance tests block includes each correction's report. The first attempt of a flow with `candidates` doesn't ask; its later attempts do.
 
 Under `prove: true`, a blocker or major behavioural finding carries a `REPRO:` command that fails on the candidate, while a scope finding is tagged `[scope]` and cites `path:line`. The factory reruns at most `PROVE_MAX` (5) distinct commands, each for at most `PROVE_TIMEOUT` (300) seconds, and appends their output in `## Proof`. CHANGES stands with a reproduced failure or a `[scope]` blocker or major. Otherwise it becomes APPROVE with run outcome `APPROVE (unproven)`; the findings stay in the report and PR for the human. The worktree is restored to the candidate after the proof commands.
 
