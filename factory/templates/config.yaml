@@ -26,6 +26,18 @@ guidance: ["AGENTS.md", "CLAUDE.md"]
 
 # wiki: docs/wiki
 
+# Web tools (optional, off unless a plan/test/build step sets web: true). The factory,
+# not the sandbox, fetches public pages, so the sandbox stays offline. Fetched and
+# searched text is untrusted data, and every request is recorded in the transcript.
+# web:
+#   allow: []                  # host globs to permit; empty allows any public host
+#   block: []                  # host or URL-prefix globs to refuse, checked on every redirect
+#   max_fetches: 20            # maximum web_fetch calls per agent run
+#   max_searches: 10           # maximum web_search calls per agent run
+#   search:                    # omit search to offer web_fetch only
+#     engine: searxng          # searxng (keyless), brave, exa or tavily (API key in the factory's environment)
+#     url: http://127.0.0.1:8888  # SearXNG only; its settings must enable the JSON format
+
 # Uncomment to require every task to add a new end-to-end test, and to run it.
 # e2e:
 #   dir: tests/e2e/            # new tests must be added directly under this directory

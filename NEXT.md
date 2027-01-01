@@ -26,7 +26,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | The bench can't rank flows: every variant solves every shipped case, and comparisons have no error bars. Done: [evaluating flows](docs/architecture.md#evaluating-flows-factory-bench) and [the goal-loop protocol](docs/goal-loop.md) | — | — |
 | 20 | Follow a task’s agent thoughts across runs and retries in the terminal and web UI. [Thought timeline](docs/plans/thought-timeline.md) | small | 10, 12 (shipped) |
 | ✓ | 21. Nothing measures the factory against an outside benchmark. Done: [SWE-rebench runbook](docs/swe-rebench.md) prepares, runs, reports, exports and independently re-grades one month on the Docker sandbox | — | 19 |
-| 22 | Agents can't look anything up: no web search or page reading, no planner shell, installed Python packages unreadable. Planned: [web-tools](docs/plans/web-tools.md) | medium | 16, 19 |
+| ✓ | 22. Agents can't look anything up. Done: [web access](docs/architecture.md#web-access) ships factory-run search and fetch with refusals, a planner read-only shell and `{root}` dependency-source globs; the `web-tools-t06` bench trial in [web-tools](docs/plans/web-tools.md) remains planned | — | 16, 19 |
 | ✓ | 23. [Land factory PRs on a dev branch](docs/architecture.md#landing-on-the-trunk). Done: `factory land` lands ready PRs while the trunk is green; a stack no longer waits for one merge and one refresh at a time, and a human merges the promotion PR into `main` | — | — |
 | ✓ | 24. Building a box for the worker is done: `factory deploy` provisions and bootstraps Hetzner. See [Deploying a devbox](docs/architecture.md#deploying-a-devbox) | — | — |
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
@@ -305,6 +305,16 @@ Today an operator opens a separate transcript for each agent run. The [thought t
 - By hand: strict on the newest month, once.
 
 ## 22. Agents can't look anything up
+
+**Done.** [Web access](docs/architecture.md#web-access) describes the shipped tools and their safety
+rules: a plan, test or build step opts into `web: true`, the factory makes the requests while the
+sandbox stays offline, and every fetch checks the address, the repository remote, the allow and
+block lists, the content type and the size. [Configure a project](docs/reference.md#configure-a-project)
+documents `web`, `shell: readonly`, and `dependency_sources` with `{root}` and globs;
+[SearXNG setup](docs/reference.md#searxng-setup) covers the keyless search backend, and the
+[factory-ops skill](factory/templates/skills/factory-ops/SKILL.md) covers turning web on and reading
+a task's requests. The remaining work is the `web-tools-t06` bench trial in
+[docs/plans/web-tools.md](docs/plans/web-tools.md).
 
 **Gap.** Agents can't consult documentation:
 - No web tools. The sandbox is offline unless `--network` opens it, and then every step and gate of the task can reach any host. There is no search, no safe page reading, and no way to give one step access without the others.
