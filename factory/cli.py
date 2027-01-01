@@ -18,8 +18,8 @@ from pathlib import Path
 
 from . import config as C
 from . import flows as F
-from . import claims, contracts, deploy, factory_home, github, handoff, land, landstate, promote, repo_root
-from . import scheduler, version
+from . import board, claims, contracts, deploy, factory_home, github, handoff, land, landstate, promote, repo_root
+from . import scheduler, terminal, version
 from . import gates as G
 from . import prbody
 from . import sandbox as S
@@ -1358,13 +1358,17 @@ def _detail(db, r, record=None) -> str:
     return observe.detail(db, r, record)
 
 
-def _land_configured() -> bool:
+def _local_config() -> C.Config:
     """Read the checkout's config without making a read-only board command call git."""
     directory = Path.cwd().resolve()
     for root in (directory, *directory.parents):
         if (root / C.CONFIG_PATH).is_file():
-            return C.load(root).land is not None
-    return False
+            return C.load(root)
+    return C.load(directory)
+
+
+def _land_configured() -> bool:
+    return _local_config().land is not None
 
 
 def _land_seconds(value: str | None, now: dt.datetime) -> float | None:
@@ -1433,7 +1437,8 @@ def cmd_status(a) -> int:
     if a.refresh:
         _refresh(db)
     rows = observe.in_plan(db.tasks(), a.plan)
-    land_configured = _land_configured()
+    cfg = _local_config()
+    land_configured = cfg.land is not None
     snapshot, fetched_at, records = landstate.Snapshot(), None, {}
     if land_configured:
         snapshot, fetched_at = landstate.cached(db)
@@ -1446,6 +1451,12 @@ def cmd_status(a) -> int:
                 item["land"] = dataclasses.asdict(records[row["id"]])
             result.append(item)
         print(json.dumps(result, indent=2))
+        return 0
+    if not a.plan and not a.verbose:
+        now = dt.datetime.now(dt.timezone.utc)
+        b = board.load(db, factory_home(), land_configured, now)
+        style = terminal.Style.detect(sys.stdout, no_color=a.no_color)
+        print(terminal.status_view(b, style, name=cfg.name, now=now, empty=not rows))
         return 0
     groups = observe.plan_groups(db, rows)
     if worker := observe.worker_line(db, factory_home()):
@@ -2575,6 +2586,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="pick up merged/closed PRs and PRs opened elsewhere from GitHub, move stacked PRs "
                         "whose dependencies merged, and mark PRs that conflict or fail CI")
     s.add_argument("-v", "--verbose", action="store_true", help="list every plan and task, including finished ones")
+    s.add_argument("--no-color", action="store_true", help="disable colours and hyperlinks")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_status)
 

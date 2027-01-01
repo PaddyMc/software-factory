@@ -8,6 +8,7 @@ plans; `factory status --json` prints one row per task.
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -178,6 +179,7 @@ def test_plain_status_lists_only_tasks_that_need_attention(home, tmp_path, monke
     # what needs you, one entry per task, each with the command to run
     at = lines.index("Needs you  6")
     needs = " ".join(l.strip() for l in lines[at:lines.index("Running  2")])
+    needs = " ".join(needs.split())  # column padding is not part of the content assertions
     assert ("◆ beta-t01 Every gate passed. Merging is your approval. "
             "Review and merge pull request #1.") in needs
     assert "≠ beta-t02 Conflicts with its base run factory run beta-t02" in needs

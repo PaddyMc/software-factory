@@ -68,6 +68,8 @@ def _task_line(out, task_id):
 
 def _land_lines(out):
     """The status output's land-instance lines, in print order."""
+    if isinstance(out, list):
+        return [line for line in out if line.startswith("land on ")]
     return [l for l in out.splitlines() if l.startswith("land on ")]
 
 
@@ -268,6 +270,7 @@ def test_pr_task_lines_show_their_record(home, land_repo, capsys):
     assert main(["status"]) == 0
     out = capsys.readouterr().out
     flat = " ".join(l.strip() for l in out.splitlines())
+    flat = " ".join(flat.split())  # column padding is not part of the content assertions
     # a `you` record: one Needs you entry, with its reason and its next step
     assert "◆ demo-t01 It changes .github/workflows/ci.yml" in flat
     assert "Review #1 and merge it on GitHub, or close it." in flat
