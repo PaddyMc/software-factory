@@ -102,16 +102,17 @@ def test_flows_without_flow_are_refused():
 
 
 def test_this_repository_writes_out_todays_default_and_strict():
-    """This repository keeps `flow: strict` and writes the `default` and `strict` the code used to
-    build in under `flows:`, step for step, beside its gates-first and lean flows, so its runs, its
-    bench baselines and `--flow default` / `--flow strict` don't change."""
+    """This repository runs `flow: gates-first` and writes the `default` and `strict` the code used to
+    build in under `flows:`, step for step, beside its gates-first and lean flows, so its bench
+    baselines and `--flow default` / `--flow strict` don't change."""
     cfg = C.parse(yaml.safe_load((REPO / ".factory/config.yaml").read_text()))
-    assert cfg.flow == "strict"
+    assert cfg.flow == "gates-first"
     assert set(cfg.flows) == {"default", "strict", "gates-first", "lean"}   # only what it configures
     assert cfg.flows["default"] == WRITTEN_DEFAULT
     assert cfg.flows["strict"] == WRITTEN_STRICT
     assert [s.kind for s in cfg.flows["gates-first"].steps] == \
         ["plan", "build", "gates", "review", "verify"]
+    assert not any(s.prove for s in cfg.flows["gates-first"].steps)   # its builder writes the tests: a weak one counts
     assert [s.kind for s in cfg.flows["lean"].steps] == ["build", "review", "gates"]
 
 

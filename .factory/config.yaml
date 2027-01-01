@@ -89,7 +89,10 @@ max_steps:
 #     - gates
 #     - review
 #     - verify
-flow: strict
+# gates-first is the default since 2027-01-01. On this board strict took about three times as long per task,
+# mostly writing tests first, and a locked test that was wrong stopped the build. Use strict for a plan that needs
+# independent tests: `plan_flows: {PLAN: strict}`, or --flow strict.
+flow: gates-first
 flows:
   default:                  # plan → build → review → gates → verify
     - plan
@@ -103,11 +106,11 @@ flows:
     - gates
     - {kind: review, prove: true, loop: [trim]}
     - verify
-  gates-first:              # the board's best before strict (81% first-attempt pass). Use it for docs-only
-    - plan                  # tasks, whose test commands have nothing to turn red: --flow gates-first
-    - build
+  gates-first:              # plan → build → gates → review → verify
+    - plan                  # names the tests, on another model than the builder that writes them
+    - {kind: build, loop: [trim, nudge, resume]}    # a retry continues from the last build
     - gates
-    - review
+    - {kind: review, loop: [trim]}    # no `prove`: a weak test has no failing command to show, and must still count
     - verify
   lean:                     # small, low-risk tasks: no planner and no verifier report; the gates still decide
     - build
