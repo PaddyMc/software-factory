@@ -1,15 +1,12 @@
-"""The board and task pages once `land:` is configured: they read land's shared records
-(docs/plans/land-handoffs.md#design).
+"""factory land's records on factory web, whose Board now renders board.load (polish-t07).
 
-With `land:` in .factory/config.yaml the page stops telling you to merge every open pull request
-yourself. Needs you keeps what only a person can move — the board-level cases over the cached
-instances first, then one row per task whose record in `landstate.current` is `you`, each with its
-reason, next step, how long it has needed you, Blocks and the PR link — and the rows of tasks that
-are failed or gone without an open PR stay as they are today. Every other open pull request moves
-under a new Landing section, and a banner under the heading shows each land instance, the trunk,
-the promotion PR and how fresh the cache is. Without `land:` the page is exactly as it is today,
-even when the board's cache already holds records. The boards are built like tests/test_web.py's
-boards, with their snapshots cached through `landstate.cache`.
+docs/plans/polish.md#the-board-page: the records that need you sit in Needs you, one row each —
+its reason as the row's why, its age from its since, its pull request linked as Open #N, and Run
+again only when the record's next step names factory run. The board's own case, a red trunk, comes
+first and links its failed checks. Pull requests land is holding sit under Running in a Landing
+section with their reason, and the land banner is gone: the landing light carries the land, the
+promotion pull request is a link in the ••• menu. Without land there is no Landing section, no
+land light and no record text at all. A PR task's page still takes its next step from its record.
 """
 
 import datetime as dt
@@ -19,11 +16,12 @@ import re
 
 import pytest
 
+from factory import board as board_model
 from factory import handoff, landstate
 from factory.db import open_db
 from factory.web.server import App
 
-from test_web import _board, _contract, _dead_pid, _get
+from test_web import _board, _contract, _dead_pid, _get, _ids, _you
 
 TRUNK = "dev"
 RELEASE = "main"
@@ -102,33 +100,32 @@ def _step_section(body):
     return match.group(1)
 
 
-def _ids(section):
-    return re.findall(r'<a class="id" href="/tasks/[^"]+">([^<]+)</a>', section)
+def _row(section, task_id):
+    """One row of a section: from the task's link to the end of its list item."""
+    start = section.index(f'href="/tasks/{task_id}"')
+    return section[start:section.index("</li>", start)]
 
 
-def _pr_link(url, text="Open pull request"):
-    return re.compile(rf'<a[^>]*href="{re.escape(url)}"[^>]*>{re.escape(text)}</a>')
+def _landing(body):
+    """The section of pull requests land is holding, below Running."""
+    match = re.search(r'<section class="block" aria-labelledby="h-landing">(.*?)</section>',
+                      body, re.S)
+    assert match, "the page has no Landing section"
+    return match.group(1)
 
 
-def _banner(body):
-    """What the page puts between its heading and the Needs you section."""
-    return body[:body.index('id="h-you"')]
-
-
-def _line(banner, label):
-    """The banner's chunk from `label` to the next line's label."""
-    at = banner.index(label)
-    nxt = banner.find("land on ", at + 1)
-    return banner[at:] if nxt < 0 else banner[at:nxt]
+def _pr_link(url, text="Open #"):
+    """A link to the pull request: Open #N, the action the plan gives a pull request."""
+    return re.compile(rf'<a[^>]*href="{re.escape(url)}"[^>]*>{re.escape(text)}')
 
 
 # ----------------------------------------------------------------- Needs you, with land:
 
-def test_needs_you_lists_the_prs_that_need_you_with_next_step_and_blocks(home, land_repo):
-    """One row per task whose record is `you`: its next step and reason, how long it has needed
-    you, Blocks with the blocked task ids and the PR link — with today's buttons for its status
-    plus Run again when the next step names factory run. Tasks that are failed or gone without an
-    open PR keep today's rows."""
+def _records_board(home):
+    """A board holding one record of every kind a land pass leaves behind, with a live land on
+    devbox: the records that need you, a failed task with a multi-line note, a task whose process
+    is gone, and the tasks land has finished with or never judged. Returns what board.load makes
+    of it, plus the records that need you."""
     pr1, pr2, pr5, pr6, pr7, pr10 = ("https://github.test/pr/42", "https://github.test/pr/43",
                                      "https://github.test/pr/46", "https://github.test/pr/47",
                                      "https://github.test/pr/48", "https://github.test/pr/50")
@@ -171,44 +168,53 @@ def test_needs_you_lists_the_prs_that_need_you_with_next_step_and_blocks(home, l
                       ("stale-t07", _record("stale-t07", "e" * 40, "you", "risk_high",
                                             pr_url="https://github.test/pr/54"))],
           instances=[("devbox", _instance("devbox", "devbox"))])
+    records = {"you-t01": you1, "run-t02": you2, "fail-t05": you5, "conflict-t06": you6,
+               "ci-t10": you10, "fix-t11": you11}
+    state = board_model.load(db, home, True, dt.datetime.now(dt.timezone.utc))
     db.close()
+    return state, records
+
+
+def test_needs_you_lists_each_pr_that_needs_you_with_its_reason_and_age(home, land_repo):
+    """One row per record that needs you: its reason as the row's why, its age from the record's
+    since, its pull request linked as Open #N — with Run again only when the next step names
+    factory run. The failed and gone tasks keep their own actions, and every recorded value is
+    escaped."""
+    state, records = _records_board(home)
 
     _, _, body = _get(App(home, land_repo))
-    section = _section(body, "h-you")
-    assert _ids(section) == sorted(["you-t01", "run-t02", "fail-t05", "conflict-t06", "ci-t10",
-                                    "fix-t11", "failed-t03", "gone-t04"])
-    for record in (you1, you2, you5, you6, you10, you11):
-        assert _esc(record.reason) in section          # every record value is escaped
-        assert record.next_step in section
-    assert you2.reason not in section                  # ...never the raw value
+    section = _you(body)
+    # the page holds what board.load holds, in its order: the records that need you, then the
+    # failed and gone tasks
+    assert _ids(section) == [need.key for need in state.needs]
+    assert "<h1>8 things need you.</h1>" in body and "<title>8 need you · demo</title>" in body
+    flat = html.unescape(section)
+    for key in records:
+        need = next(need for need in state.needs if need.key == key)
+        row = _row(section, key)
+        assert _esc(need.reason) in section              # the record's reason, escaped
+        assert need.reason in flat and need.next_step in flat
+        assert _pr_link(need.url).search(row)            # its pull request, as Open #N
+    assert you2.reason not in section                    # ...never the raw value
     assert "<b>unit tests</b>" not in section
-    assert section.count("needs you for") == 6
-    assert re.search(r"needs you for 2h", section)     # you-t01 has needed you for two hours
-    assert re.search(r"needs you for 1h", section)     # run-t02 for ninety minutes
-    at = section.index("Blocks")
-    blocks = section[at:at + 300]
-    assert "block-t02" in blocks and "block-t03" in blocks
-    assert section.count("Blocks") == 1
-    for url in (pr1, pr2, pr5, pr6, pr7, pr10):
-        assert _pr_link(url).search(section)
-    assert section.count("Open pull request") == 6
-    for task in ("run-t02", "fail-t05", "conflict-t06", "ci-t10", "fix-t11", "failed-t03"):
-        assert f'href="/run?task={task}"' in section
-    assert 'href="/run?task=you-t01"' not in section   # no button its next step doesn't ask for
-    assert section.count("Run again") == 6
-    assert section.count("Put on hold") == 2           # the failed rows keep their own buttons
-    assert section.count("<button") == 3              # two Put on hold, one Check GitHub: no new ones
-    assert "Read why it failed, then run it again." in section   # a failed task without a PR
-    assert "unit tests failed" in section
-    assert "Its process is gone. Check GitHub to mark it failed." in section  # a gone one
-    assert '<h1 class="lede">8 tasks need you. 1 is running.</h1>' in body
-    assert "<dt>need you</dt><dd>8</dd>" in body
-    assert 'Needs you <span class="count">8</span>' in body
+    assert re.search(r"2 hours ago", section)           # you-t01 has needed you for two hours
+    assert "needs you for" not in section                # today's age wording is gone
+    # Run again only when the next step names factory run
+    for key in ("run-t02", "fix-t11"):
+        need = next(need for need in state.needs if need.key == key)
+        assert need.command in _row(section, key) and "Run again" in _row(section, key)
+    assert "Run again" not in _row(section, "you-t01")   # no button its next step doesn't ask for
+    # the failed and gone tasks keep their own actions
+    failed = _row(section, "failed-t03")
+    assert '<a class="btn" href="/run?task=failed-t03" title="factory run failed-t03">Run again</a>' in failed
+    assert "Put on hold" in failed and '<summary>Show the error</summary>' in failed
+    gone = _row(section, "gone-t04")
+    assert "factory status --refresh" in gone and "Check GitHub" in gone
 
 
 def test_board_level_cases_come_first_in_needs_you(home, land_repo):
-    """The board's own cases — a red trunk, a land that stopped — come ahead of the task rows,
-    each with its reason and next step, and a red trunk links each of its failed checks."""
+    """The board's own case — a red trunk — comes ahead of the task rows, with its reason, what to
+    do next and a link to its failed checks; a pull request land is handling is not a need."""
     pr1, pr2 = "https://github.test/pr/42", "https://github.test/pr/43"
     fmt_url, tests_url = "https://github.test/checks/11", "https://github.test/checks/12"
     commit = "HEAD is #166 (demo-t01), landed by factory land"
@@ -222,38 +228,33 @@ def test_board_level_cases_come_first_in_needs_you(home, land_repo):
                     failed=(("fmt", fmt_url), ("tests", tests_url),
                             ("evil", "javascript:alert(1)")),
                     commit=commit)
-    laptop = _instance("laptop", "laptop", checked=-3 * 3600 + 30, stopped_at=_now(-3 * 3600),
-                       stop_reason="PipelineError: git worktree add failed")
     db = open_db(home)
-    _cache(db, tasks=[("you-t01", you1), ("waits-t02", waits2)],
-           instances=[("devbox", red), ("laptop", laptop)])
+    _cache(db, tasks=[("you-t01", you1), ("waits-t02", waits2)], instances=[("devbox", red)])
+    state = board_model.load(db, home, True, dt.datetime.now(dt.timezone.utc))
     db.close()
 
     _, _, body = _get(App(home, land_repo))
-    section = _section(body, "h-you")
+    section = _you(body)
+    assert [need.key for need in state.needs] == ["trunk", "you-t01"]
     assert _ids(section) == ["you-t01"]
-    assert f"{TRUNK} is red at" in section and commit in section
-    assert "Fix dev, or re-run the failed checks if they are flaky. Land merges nothing until dev is green." in section
-    assert re.search(r"factory land on laptop stopped at.*?PipelineError: git worktree add failed",
-                     section, re.S)
-    assert "Start it again with `factory land --watch` on laptop." in section
-    assert _pr_link(fmt_url, "fmt").search(section)
-    assert _pr_link(tests_url, "tests").search(section)
-    assert 'href="javascript' not in body            # only web links become links
+    trunk = state.needs[0]
+    flat = html.unescape(section)
+    assert trunk.title in flat and trunk.reason in flat and trunk.next_step in flat
+    # its action links the failed checks, and only web links become links
+    assert re.search(rf'<a[^>]*href="{re.escape(trunk.url)}"', section)
+    assert 'href="javascript' not in body
+    assert section.index(trunk.title) < section.index('href="/tasks/you-t01"')
     assert 'href="/tasks/waits-t02"' not in section   # a PR land is handling is not a need-you row
-    order = ("Fix dev, or re-run the failed checks if they are flaky. Land merges nothing until dev is green.",
-             "Start it again with `factory land --watch` on laptop.", you1.next_step)
-    positions = [section.index(text) for text in order]
-    assert positions == sorted(positions)            # the board's cases come first
-    assert '<h1 class="lede">3 tasks need you.</h1>' in body
-    assert "<dt>need you</dt><dd>3</dd>" in body
-    assert 'Needs you <span class="count">3</span>' in body
+    assert "<h1>2 things need you.</h1>" in body
+    assert '<i class="light"></i>Landing on' in body  # the banner is gone; the light carries the land
+    assert "land-banner" not in body and "land on" not in body and "no land has shared" not in body
 
 
 def test_prs_land_is_handling_are_listed_under_landing(home, land_repo):
-    """Open PRs whose record isn't `you` move below Running under a Landing section, each with
-    its record's reason and its PR link; a blocked one reads Blocked by, linked to that task; and
-    a PR land hasn't judged — with no record, or with one for another head — says so."""
+    """Open pull requests whose record isn't `you` sit below Running under Landing, each with its
+    record's reason and its pull request as Open #N; a blocked one says what it is stacked on.
+    Pull requests land hasn't judged are not in the section, and a PR that needs you is a
+    need-you row instead."""
     pr1, pr2, pr3, pr4, pr5 = ("https://github.test/pr/51", "https://github.test/pr/52",
                                "https://github.test/pr/53", "https://github.test/pr/54",
                                "https://github.test/pr/56")
@@ -279,67 +280,56 @@ def test_prs_land_is_handling_are_listed_under_landing(home, land_repo):
     _cache(db, tasks=[("you-t01", you1), ("stack-t02", stack2), ("waits-t03", waits3),
                       ("stale-t05", stale5)],
            instances=[("devbox", _instance("devbox", "devbox"))])
+    state = board_model.load(db, home, True, dt.datetime.now(dt.timezone.utc))
     db.close()
 
     _, _, body = _get(App(home, land_repo))
-    landing = _section(body, "h-landing")
-    assert re.search(r'<h2 id="h-landing">Landing', body)
-    for task in ("stack-t02", "stale-t05", "unjudged-t04", "waits-t03"):
-        assert task in landing
-    for task in ("run-t06", "queued-t07", "merged-t08", "failed-t09"):
-        assert task not in landing
-    assert len(re.findall(r'href="https://github\.test/pr/', landing)) == 4
-    assert stack2.reason in landing and waits3.reason in landing
-    assert re.search(r"Blocked by <a[^>]*href=\"/tasks/you-t01\"[^>]*>you-t01</a>", landing)
-    assert landing.count("factory land hasn't judged this head yet") == 2
+    landing = _landing(body)
+    assert '<h2 id="h-landing">Landing <span>2</span></h2>' in body
+    assert '<h2 id="h-run">Running <span>1</span></h2>' in body
+    assert _ids(landing) == [item.id for item in state.landing]
+    for item in state.landing:
+        row = _row(landing, item.id)
+        assert item.reason in html.unescape(row)
+        assert _pr_link(item.url).search(row)
+    # pull requests land hasn't judged, with no record or one for another head, are left out
+    assert 'href="/tasks/unjudged-t04"' not in landing and 'href="/tasks/stale-t05"' not in landing
+    assert "factory land hasn't judged this head yet" not in body
     assert body.index('id="h-run"') < body.index('id="h-landing"') < body.index('id="h-plans"')
 
-    needs = _section(body, "h-you")
-    assert you1.next_step in needs and 'href="/tasks/you-t01"' in needs
-    assert you1.next_step not in landing
-    assert "Read why it failed, then run it again." in needs   # a failed task without a PR stays
-    assert "Read why it failed, then run it again." not in landing
+    needs = _you(body)
+    assert _ids(needs) == [need.key for need in state.needs]
+    assert you1.next_step in html.unescape(needs) and 'href="/tasks/you-t01"' in needs
+    assert stack2.reason not in needs          # a PR land is handling is not a need-you row
+    assert "factory run failed-t09" in _row(needs, "failed-t09")   # a failed task keeps its action
 
 
-def test_the_banner_shows_each_land_and_the_trunk(home, land_repo):
-    """One banner line per cached instance — running with how long since its last pass, or when
-    it stopped and why — plus the trunk at its short sha, the promotion PR with the number of
-    landed tasks it carries, and how long ago the board fetched. Before any fetch the banner
-    says no land has shared its state with this board yet."""
+def test_the_land_banner_is_gone_from_the_board(home, land_repo):
+    """The banner is gone, before any fetch and after one: no instance lines, no trunk line, no
+    promotion line, no fetched line. The landing light says the land is on, and the promotion pull
+    request is a link in the ••• menu."""
     db = _board(home, [_contract("queued-t01"), _contract("merged-t02")])
     db.update("merged-t02", status="merged")
     db.close()
 
     _, _, body = _get(App(home, land_repo))
-    banner = _banner(body)
-    assert "no land has shared its state with this board yet" in banner
-    assert "land on" not in banner
+    assert "no land has shared" not in body and "land on" not in body
+    for gone in ("land-banner", "land-instance", "land-trunk", "land-promotion", "land-fetched"):
+        assert gone not in body
 
     promotion_url = "https://github.test/pr/90"
-    stopped_at = _now(-3 * 3600)
     devbox = _instance("devbox", "devbox", promotion_url=promotion_url, promotion_tasks=6)
-    laptop = _instance("laptop", "laptop", checked=-3 * 3600 + 30, stopped_at=stopped_at,
-                      stop_reason="PipelineError: git worktree add failed")
     idle = _instance("idle", "idle", checked=-2 * 3600, promotion_url="javascript:alert(2)",
                      promotion_tasks=1)
     db = open_db(home)
-    _cache(db, instances=[("devbox", devbox), ("laptop", laptop), ("idle", idle)])
+    _cache(db, instances=[("devbox", devbox), ("idle", idle)])
     db.close()
 
     _, _, body = _get(App(home, land_repo))
-    banner = _banner(body)
-    assert "no land has shared its state with this board yet" not in banner
-    assert body.index('<h1 class="lede">') < banner.index("land on")   # under the page heading
-    assert re.search(r"land on devbox: watching, last pass \d+s ago", banner)
-    laptop_line = _line(banner, "land on laptop")
-    assert "stopped" in laptop_line and stopped_at[11:16] in laptop_line
-    assert "PipelineError: git worktree add failed" in laptop_line
-    assert "not running" in _line(banner, "land on idle")
-    assert re.search(rf"{TRUNK} green at {TRUNK_SHA[:7]}", banner)
-    assert re.search(rf'<a[^>]*href="{re.escape(promotion_url)}"', banner)
-    assert "Promotion PR #90" in banner
-    assert "carries 6 landed tasks" in banner
-    assert re.search(r"fetched \d+s ago", banner)
+    assert "land on" not in body and "land-banner" not in body and "fetched" not in body
+    assert '<i class="light"></i>Landing on' in body
+    assert f'<a class="item" href="{promotion_url}">Open promotion #90</a>' in body
+    assert "carries 6 landed tasks" not in body
     assert 'href="javascript' not in body       # only web links become links
 
 
@@ -389,9 +379,10 @@ def test_a_pr_tasks_page_takes_its_next_step_from_its_record(home, land_repo):
     assert stale4.reason not in body
 
 
-def test_a_board_without_land_is_unchanged(home, repo):
-    """Without land: the page is exactly today's — no banner, no Landing section, no record
-    text — even when the board's cache already holds records."""
+def test_a_board_without_land_leaves_the_landing_and_the_records_out(home, repo):
+    """Without land: the page is the new board — no Landing section, no land light, no record text
+    — even when the board's cache already holds records. A PR that needs you still gets its row,
+    with today's wording and the pull request as its action."""
     db = _board(home, [_contract("open-t01"), _contract("failed-t02")])
     db.update("open-t01", status="pr_open", pr_url="https://github.test/pr/9", candidate_sha=H1)
     db.update("failed-t02", status="failed", note="unit tests failed")
@@ -400,21 +391,24 @@ def test_a_board_without_land_is_unchanged(home, repo):
                      path=".github/workflows/ci.yml")
     db = open_db(home)
     _cache(db, tasks=[("open-t01", record)], instances=[("devbox", _instance("devbox", "devbox"))])
+    state = board_model.load(db, home, False, dt.datetime.now(dt.timezone.utc))
     db.close()
 
     _, _, body = _get(App(home, repo))
-    assert "no land has shared" not in body and "land on" not in body
+    assert "no land has shared" not in body and "land on" not in body and "devbox" not in body
     assert not re.search(r'<h2 id="h-landing"', body)
     assert "factory land hasn't judged this head yet" not in body
-    assert "needs you for" not in body
-    assert "devbox" not in body
+    assert "Landing off" not in body and "Landing on" not in body   # no land light at all
     assert record.reason not in body and record.next_step not in body
-    assert '<h1 class="lede">2 tasks need you.</h1>' in body
-    assert "<dt>need you</dt><dd>2</dd>" in body
-    section = _section(body, "h-you")
-    assert _ids(section) == ["failed-t02", "open-t01"]
+    assert "needs you for" not in body
+    assert "<h1>2 things need you.</h1>" in body and "<title>2 need you · demo</title>" in body
+    section = _you(body)
+    assert _ids(section) == [need.key for need in state.needs]      # == ["failed-t02", "open-t01"]
+    assert "Every gate passed. Merging is your approval." in section
     assert "Review and merge pull request #9." in section
-    assert "Read why it failed, then run it again." in section
+    assert _pr_link("https://github.test/pr/9").search(section)
+    failed = _row(section, "failed-t02")
+    assert "Unit tests failed" in failed and "Run again" in failed and "Put on hold" in failed
 
     _, _, body = _get(App(home, repo), path="/tasks/open-t01")
     step = _step_section(body)
