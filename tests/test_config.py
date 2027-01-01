@@ -133,6 +133,15 @@ def test_land_is_a_role_for_models_and_max_steps():
         C.parse({"models": {"pilot": "x"}})
 
 
+def test_ingest_is_a_role_for_models_and_max_steps():
+    """The knowledge crew's ingester is a role the config can set a model and a step limit for."""
+    assert "ingest" in C.ROLES
+    assert C.parse({"models": {"ingest": "openrouter:z-ai/glm-5.3"}}).models == {"ingest": "openrouter:z-ai/glm-5.3"}
+    assert C.parse({"max_steps": {"ingest": 6}}).max_steps == {"ingest": 6}
+    with pytest.raises(C.ConfigError, match=r"unknown role\(s\) pilot \(roles: .*\bingest\b[),]"):
+        C.parse({"models": {"pilot": "x"}})
+
+
 def test_plan_flows_name_a_known_flow_for_a_plan():
     """`plan_flows` maps a plan name (the plan file's stem, what `factory run PLAN` takes) to the flow
     its tasks run on. Every value must name a flow the config defines."""

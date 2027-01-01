@@ -220,6 +220,24 @@ class PathGuard:
         return rel
 
 
+class WikiPathGuard(PathGuard):
+    """An ingester may read the worktree but write only wiki pages, never the schema."""
+
+    def __init__(self, root: Path, wiki_root: Path, sources: tuple[Path, ...] = ()):
+        super().__init__(root, sources)
+        self.wiki_root = wiki_root.resolve()
+        self.schema = (wiki_root / "SCHEMA.md").resolve()
+
+    def check_write(self, path: str) -> str:
+        rel = super().check_write(path)
+        resolved = (self.root / rel).resolve()
+        if resolved != self.wiki_root and self.wiki_root not in resolved.parents:
+            raise PermissionError(f"{path} is outside the wiki directory")
+        if resolved == self.schema:
+            raise PermissionError(f"{path}: SCHEMA.md is read-only")
+        return rel
+
+
 @dataclass
 class ToolLog:
     written: list[str] = field(default_factory=list)

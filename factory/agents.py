@@ -27,12 +27,13 @@ from .config import Config
 from .contracts import Task
 from .flows import Flow, Step
 from .log import NullLog, clip
-from .tools import READ_CAP, OutputFiles, PathGuard, ToolLog, denied_pattern, diff_tool, read_tools, run_tool, write_tools
+from .tools import (READ_CAP, OutputFiles, PathGuard, ToolLog, WikiPathGuard, denied_pattern, diff_tool,
+                    read_tools, run_tool, write_tools)
 
 OVERRIDE_DIR = ".factory/agents"                 # per-repository prompt overrides, in the main checkout
 ROLE_FILES = {"plan": "planner", "test": "tester", "build": "builder", "review": "reviewer",
               "security": "security", "verify": "verifier", "select": "selector", "land": "lander",
-              "release": "releaser"}
+              "release": "releaser", "ingest": "ingester"}
 _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 _VERDICT = re.compile(r"^VERDICT:\s*(APPROVE|CHANGES)\s*$", re.M)
 _LAND_VERDICT = re.compile(r"VERDICT:\s*(MERGE|HOLD)\b")
@@ -103,6 +104,7 @@ class Roles(Protocol):
     def resolve(self, ctx: Ctx, step: Step = Step("build", "build")) -> Output: ...
     def review(self, ctx: Ctx) -> Output: ...
     def verify(self, ctx: Ctx) -> Output: ...
+    def ingest(self, ctx: Ctx, source: str, model: str | None = None) -> Output: ...
 
 
 def parse_verdict(text: str) -> str:
@@ -260,6 +262,17 @@ def _repo_wiki(root: Path, wiki: str, base_sha: str, kind: str) -> str:
     return "\n\n".join(sections)
 
 
+def _ingester_wiki(worktree: Path, wiki: str) -> str:
+    """The standing branch's schema and index, embedded in the ingester's system prompt."""
+    wiki_root = worktree / wiki
+    sections = []
+    for name in ("SCHEMA.md", "index.md"):
+        path = wiki_root / name
+        text = path.read_text() if path.is_file() else ""
+        sections.append(f"# Wiki {name} ({wiki}/{name})\n\n{text}")
+    return "\n\n".join(sections)
+
+
 def project_rules(cfg: Config, tester: bool = False, root: Path | None = None, shell: bool = False) -> str:
     """What the gates will check beyond the contract, generated from .factory/config.yaml. The tester's
     version leaves the session log to the builder: it may write only under test_paths."""
@@ -388,7 +401,7 @@ def role_models(root: Path, override: str | None = None, cfg: Config | None = No
     """The original four roles, for callers not running a flow; optional steps use `flow_models`."""
     cfg = cfg or Config()
     return {role: role_model(root, role, cfg, override) for role in ROLE_FILES
-            if role not in ("test", "select", "land", "release")}
+            if role not in ("test", "select", "land", "release", "ingest")}
 
 
 def step_model(root: Path, step: Step, cfg: Config, override: str | None = None) -> str:
@@ -723,9 +736,9 @@ class LangChainRoles:
         steps = step_limit(step, self.cfg, meta)
         parts = [                                    # (text, per_task): per-task parts stay out of the version
             (instructions.strip(), False),
-            (contract_block(ctx.task) if step.kind != "release" else "", True),
+            (contract_block(ctx.task) if step.kind not in ("release", "ingest") else "", True),
             (project_rules(self.cfg, tester=step.kind == "test", root=self.root,
-                           shell=step.shell == "readonly") if step.kind != "release" else "", False),
+                           shell=step.shell == "readonly") if step.kind not in ("release", "ingest") else "", False),
             (f"Today: {dt.date.today().isoformat()}. Worktree root is the tools' working directory.", True),
             (_repo_guidance(self.root, self.cfg.guidance), False),
         ]
@@ -741,7 +754,11 @@ class LangChainRoles:
                              "FIXTURE_CHECK: <command> after running it. " + FIXTURE_LINE + " If the tests create "
                              "or transform no fixtures, write FIXTURE_CHECK: none. If setup is unresolved, end "
                              "with RESULT: BLOCKED <reason>.", False))
-        if self.cfg.wiki and step.kind != "release":
+        if step.kind == "ingest":
+            parts.insert(1, (_ingester_wiki(ctx.worktree, self.cfg.wiki), False))
+            if ctx.feedback:
+                parts.insert(2, (f"# Errors from the previous ingest attempt\n\n{ctx.feedback}", True))
+        elif self.cfg.wiki and step.kind != "release":
             parts.insert(1, (_repo_wiki(self.root, self.cfg.wiki, ctx.base_sha, step.kind), False))
         system = "\n\n".join(text for text, _ in parts if text)
         version = prompt_version(text for text, per_task in parts if text and not per_task)
@@ -947,8 +964,13 @@ class LangChainRoles:
         """A step's tools and task message, plus the test or build tool log when needed."""
         outputs = ctx.outputs()                  # late-bound: role() has opened this run's transcript by now
         files = OutputFiles(outputs) if outputs is not None else None
-        guard = self._guard(ctx, outputs)
         cap = READ_CAP if "trim" in step.loop else None
+        if step.kind == "ingest":
+            sources = self.cfg.dependency_dirs(home=Path.home(), root=self.root) + ((outputs,) if outputs else ())
+            guard = WikiPathGuard(ctx.worktree, ctx.worktree / self.cfg.wiki, sources)
+            tools = read_tools(ctx.worktree, guard, cap) + write_tools(ctx.worktree, guard, ToolLog())
+            return tools, "Ingest the source named in the task message.", None
+        guard = self._guard(ctx, outputs)
         if step.kind == "plan":
             tools = read_tools(ctx.worktree, guard, cap)
             if step.shell == "readonly":
@@ -1098,6 +1120,15 @@ class LangChainRoles:
 
     def verify(self, ctx: Ctx) -> Output:
         return self.step(Step("verify", "verify"), ctx)
+
+    def ingest(self, ctx: Ctx, source: str, model: str | None = None) -> Output:
+        msg = (f"Ingest `{source}` into `{self.cfg.wiki}/`.\n\n"
+               f"The source and the wiki are being checked at the base tip `{ctx.base_sha}`. "
+               f"Every page you change must have `verified: {ctx.base_sha}`; every new page must include "
+               f"`{source}` in its `sources`. Add exactly one log entry for this source.")
+        if ctx.feedback:
+            msg += f"\n\n# Errors to fix from the previous attempt\n\n{ctx.feedback}"
+        return self.step(Step("ingest", "ingest", model=model), ctx, tag=f"ingest#{ctx.attempt}", message=msg)
 
 
 def run(*, cwd: Path, root: Path, home: Path | None = None, flow: Flow, model: str | None = None,
