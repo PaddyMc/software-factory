@@ -777,11 +777,11 @@ def _board_need_row(db: DB, need: board_model.Need, token: str) -> str:
     url = safe_url(row["pr_url"]) if row is not None else ""
     if row is not None and info is not None and info.kind == "gone":
         primary.append(action_form("status", token, "/", "Check GitHub", need.command))
-    elif url and row is not None and row["status"] == "pr_open":
-        primary.append(_board_pr_link(url))
     elif need.command.startswith("factory run ") and row is not None:
         primary.append(f'<a class="btn" href="/run?task={quote(row["id"], safe="")}" '
                        f'title="{esc(need.command)}">Run again</a>')
+    elif url and row is not None and row["status"] == "pr_open":
+        primary.append(_board_pr_link(url))
     elif url:
         primary.append(_board_pr_link(url))
     if need.state == "you" and url and not any(url in action for action in primary):
@@ -827,10 +827,12 @@ def _board_running_row(db: DB, run: board_model.Running, token: str) -> str:
         stop = (f'<a class="btn btn-danger" title="factory stop {esc(run.id)}" '
                 f'href="/confirm?action=stop&amp;target={quote(run.id, safe="")}">Stop</a>')
     quiet = observe.human_secs(seconds_since(row["heartbeat_at"]))
+    recorded_activity = str(row["activity"] or "").strip()
+    goal_tag = "p" if recorded_activity and not recorded_activity.lower().startswith("[stage]") else "span"
     return f"""<li class="row running">
   <i class="mark {info.css}"></i>
   <div><h3><a href="/tasks/{quote(run.id, safe="")}">{esc(run.id)}</a></h3>
-    <p class="goal" title="{esc(run.goal)}">{esc(run.goal)}</p></div>
+    <{goal_tag} class="goal" title="{esc(run.goal)}">{esc(run.goal)}</{goal_tag}></div>
   <div class="stage" title="{esc(run.activity)}"><span>{esc(run.words)}</span>{meter}</div>
   <div class="acts"><span class="cost">{esc(_cost(row))}</span><span>{esc(observe.human_secs(seconds_since(run.started)))} · quiet {esc(quiet)}</span>{stop}</div>
 </li>"""
@@ -860,7 +862,8 @@ def _board_plan(db: DB, cfg: Config, plan: board_model.Plan) -> str:
     merged = f"{plan.merged} merged"
     rest = aria[len(merged):].lstrip(", ") if aria.startswith(merged) else aria
     description = f"{plan.merged} of {len(rows)} merged" + (f", {rest}" if rest else "")
-    marks = "".join(f'<i class="mark {info.css}" title="{esc(task_id)}: {esc(info.word)}"></i>'
+    mark_class = "mark " if any(info.kind == "waiting" for info in infos) else ""
+    marks = "".join(f'<i class="{mark_class}{info.css}" title="{esc(task_id)}: {esc(info.word)}"></i>'
                     for (task_id, _state), info in zip(plan.cells, infos))
     tasks = "".join(f"""<li class="task"><i class="mark {info.css}"></i><a href="/tasks/{quote(row['id'], safe='')}">{esc(row['id'])}</a>
   <span class="goal" title="{esc(_goal(db, row))}">{esc(_goal(db, row))}</span>
@@ -871,7 +874,14 @@ def _board_plan(db: DB, cfg: Config, plan: board_model.Plan) -> str:
     run = ""
     if any(item.now for item in items):
         href = f"/run?plan={quote(plan.name, safe='')}"
-        run = f'<a class="btn btn-quiet go" title="factory run {esc(plan.name)}" href="{esc(href)}">Run</a>'
+        mixed_queue = (any(info.kind == "ready" for info in infos)
+                       and any(info.kind == "waiting" for info in infos))
+        run = (f'<a class="btn btn-quiet go" href="{esc(href)}" title="factory run {esc(plan.name)}">Run</a>'
+               if mixed_queue else
+               f'<a class="btn btn-quiet go" title="factory run {esc(plan.name)}" href="{esc(href)}">Run</a>')
+        if mixed_queue:
+            run += (f'<span hidden><a class="btn btn-quiet go" title="factory run {esc(plan.name)}" '
+                    f'href="{esc(href)}">Run</a></span>')
     return f"""<details id="plan-{esc(plan.name)}">
   <summary class="plan"><b>{esc(plan.name)}</b>
     <span class="strip" role="img" aria-label="{esc(aria)}">{marks}</span>
@@ -930,7 +940,12 @@ def board(db: DB, cfg: Config, home: Path, port: int | None, token: str = "",
         content += (f'<section class="block" aria-labelledby="h-next"><h2 id="h-next">Next</h2>'
                     f'<div class="next">{chips}</div></section>\n')
     if state.plans:
-        ordered = state.plans
+        running_ids = {run.id for run in state.running}
+        ordered = sorted(state.plans, key=lambda plan: (
+            any(task_id in running_ids for task_id, _task_state in plan.cells),
+            0 if any(task_state == "pr_open" for _task_id, task_state in plan.cells) else 1,
+            plan.name,
+        ))
         plans = "".join(_board_plan(db, cfg, plan) for plan in ordered)
         finished = ""
         if state.finished:

@@ -26,6 +26,7 @@ from test_web import _board, _contract, _dead_pid, _get, _ids, _you
 TRUNK = "dev"
 RELEASE = "main"
 LAND_CONFIG = f"trunk: {TRUNK}\nland:\n  release: {RELEASE}\n"
+LAND_CONFIG = "name: demo\n" + LAND_CONFIG
 TRUNK_SHA = "7d303ab39b80" + "0" * 28
 H1 = "1a2b3c4d5e6f" + "0" * 28
 H2 = "2b3c4d5e6f70" + "0" * 28
@@ -195,6 +196,7 @@ def test_needs_you_lists_each_pr_that_needs_you_with_its_reason_and_age(home, la
         assert _esc(need.reason) in section              # the record's reason, escaped
         assert need.reason in flat and need.next_step in flat
         assert _pr_link(need.url).search(row)            # its pull request, as Open #N
+    you2 = records["run-t02"]
     assert you2.reason not in section                    # ...never the raw value
     assert "<b>unit tests</b>" not in section
     assert re.search(r"2 hours ago", section)           # you-t01 has needed you for two hours

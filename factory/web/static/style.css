@@ -108,6 +108,7 @@ summary::-webkit-details-marker { display: none; }
 .row p { color: var(--soft); max-width: 74ch; overflow-wrap: anywhere; }
 .row .why { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .row .goal { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: none; }
+.row.running .goal { display: block; }
 .acts { display: flex; align-items: center; gap: 0.35rem; margin-left: 1.5rem; }
 
 /* an error is one sentence; what the machine said is one click away */
@@ -154,7 +155,7 @@ details[open] > .plan::before { transform: rotate(45deg); }
 .plan:hover { background: var(--hover); }
 .plan b { font-weight: 600; color: var(--bright); }
 .strip { display: flex; flex-wrap: wrap; gap: 5px; }
-.strip i { width: 13px; height: 13px; }
+.strip i { flex: none; display: inline-block; width: 13px; height: 13px; border: 1px solid currentColor; }
 .plan .go { justify-self: end; font-size: 0.875rem; }
 .tasks { padding: 0 0 1rem 1.5rem; }
 .task { display: grid; grid-template-columns: 1.5rem 11rem minmax(0, 1fr) 6.5rem 4.5rem; align-items: center; padding: 0.4rem 0; }

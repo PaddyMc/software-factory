@@ -229,6 +229,7 @@ def test_needs_you_lists_each_task_waiting_on_you_with_its_next_step(home, repo)
     db.update("needs-t11", status="abandoned")
     db.close()
 
+    db = open_db(home)
     state = board_model.load(db, home, False, dt.datetime.now(dt.timezone.utc))
     db.close()
 

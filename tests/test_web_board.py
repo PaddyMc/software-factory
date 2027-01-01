@@ -204,6 +204,8 @@ def test_an_error_shows_one_sentence_with_the_recorded_text_behind_show_the_erro
 def test_plan_lines_carry_one_mark_per_task_and_link_to_their_tasks_when_opened(home, repo):
     db = _board(home, [_contract("marks-t01"), _contract("marks-t02"), _contract("marks-t03"),
                        _contract("marks-t04")])
+    for task_id in ("marks-t01", "marks-t02", "marks-t03", "marks-t04"):
+        db.update(task_id, plan="docs/plans/marks/marks.md")
     _add(db, [_contract("done-t01"), _contract("done-t02")], plan="docs/plans/demo/done.md")
     db.update("marks-t01", status="merged", cost_usd=1.0)
     db.update("marks-t02", status="failed", cost_usd=2.0)
