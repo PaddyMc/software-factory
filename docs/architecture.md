@@ -1118,7 +1118,7 @@ A command that selects zero tests is **inconclusive, not a pass**. `factory gate
 
 ## The knowledge crew
 
-The knowledge crew maintains an optional, durable repository wiki. It is enabled by a repository-relative `wiki:` directory (normally `docs/wiki`), scaffolded with `factory init --wiki`; without that setting, task flows and gates are unchanged.
+The knowledge crew maintains an optional, durable repository wiki. It is enabled by a repository-relative `wiki:` directory (normally `docs/wiki`), scaffolded with `factory init --wiki DIR`; without that setting, task flows and gates are unchanged.
 
 ### Three layers
 
@@ -1130,7 +1130,7 @@ The knowledge crew maintains an optional, durable repository wiki. It is enabled
 
 The **ingester** handles one source per job. It reads the existing index and pages, writes or updates only pages justified by that source, updates the index, and appends one log entry. A repository path must exist at the base; a `task:` source must name a merged task. With no explicit source, ingest selects the oldest merged tasks not already represented in the base or standing-branch log, up to `--limit`.
 
-The **linter** maintains the whole wiki rather than ingesting a new source. It receives structural errors and stale pages, stalest first, with the commits and patches that changed their sources. It re-reads the code, repairs or removes unsupported claims, re-verifies pages at the base, fixes the index and appends a lint entry. A clean lint runs no agent; `--all` also considers pages that are not yet stale.
+The **linter** maintains the whole wiki rather than ingesting a new source. It receives structural errors and stale pages, stalest first, with the commits and patches that changed their sources. It re-reads the code, repairs or removes unsupported claims, re-verifies pages at the base, fixes the index and appends a lint entry. A clean lint runs no agent.
 
 The **wiki reviewer** (`wiki_review`) is the crew's independent, read-only reviewer. After the mechanical check passes, it compares the complete wiki diff with the source and citations. It can approve the change or return findings for another attempt. A rejection consumes one of the job's three attempts; a job that never passes is refused and is not committed or pushed. Ingester and linter writes are confined to the wiki, and even there cannot change `SCHEMA.md`.
 
@@ -1142,7 +1142,7 @@ Accepted work is committed on the repository's `factory-wiki` branch in the crew
 
 ### How task agents read the wiki
 
-A task step reads the wiki from the task's **base commit**, never from the live checkout or the unmerged standing branch. The factory inlines the base's `index.md` and the step's role page: `roles/planner.md` for planners and test steps, `roles/builder.md` for builders and fixers, `roles/reviewer.md` for reviewers, and `roles/verifier.md` for verifiers and security reviewers. Thus every attempt sees the same wiki snapshot, and an unmerged crew change cannot steer a task already in flight.
+A task step reads the wiki from the task's **base commit**, never from the live checkout or the unmerged standing branch. The factory inlines the base's `index.md` for every step and adds the step's role page when its kind has one: `roles/planner.md` for planners, `roles/builder.md` for builders and fixers, `roles/reviewer.md` for reviewers, and `roles/verifier.md` for verifiers. Test and security steps receive the index without a role page. Thus every attempt sees the same wiki snapshot, and an unmerged crew change cannot steer a task already in flight.
 
 The separation is enforced in both directions. When `wiki:` is configured, the **`wiki_untouched` gate** requires an empty diff under that directory between the task's base and candidate. Ordinary task agents therefore cannot promote their own edits into the wiki; knowledge enters through the ingester or linter, the wiki reviewer and the human-reviewed standing PR. Crew runs skip the ordinary task gates because their candidate is intentionally a wiki change.
 

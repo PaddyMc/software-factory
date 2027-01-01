@@ -55,14 +55,14 @@ Plain `factory status` prints **Needs you** first, with each reason and the exac
 
 ## Start and maintain the repository wiki
 
-The knowledge crew is opt-in. `factory init --wiki [DIR]` sets `wiki:` (default `docs/wiki`) and scaffolds its schema, index and log. Ordinary tasks can't edit that directory; use the separate crew:
+The knowledge crew is opt-in. `factory init --wiki DIR` sets `wiki:` to that repository-relative directory and scaffolds its schema, index and log. Ordinary tasks can't edit that directory; use the separate crew:
 
 ```bash
-factory init --wiki [DIR]                                  # start the wiki
+factory init --wiki docs/wiki                            # start the wiki
 factory wiki ingest [PATH|task:ID ...] [--base REF] [--limit N]
-factory wiki lint [--base REF] [--all] [--max-pages N]     # repair stale pages
-factory wiki status                                        # standing PR, pending sources, stale pages
-factory wiki check [--ref COMMIT]                          # deterministic format/freshness check
+factory wiki lint [--base REF] [--model MODEL] [--no-pr] [--max-pages N]
+factory wiki status                                      # standing PR, pending sources, stale pages
+factory wiki check [--ref COMMIT] [--base DIR]            # deterministic format/freshness check
 ```
 
 An accepted ingest or lint updates the `factory-wiki` standing branch and its PR. Run `factory wiki status` to get the PR URL, then review the PR's **Updates**, **Stale pages**, page diff, sources, `verified` commits and log entry; the human merges it. Later crew runs add to that PR until it merges. See `references/wiki.md` for source selection, flags, failure recovery and the human review.
@@ -150,7 +150,7 @@ records to tell a policy refusal from an unreachable engine or an HTTP error.
 | Tag gate failed, or my release is waiting for `tag gate` | Read the run's `summary.md` and `logs/` (in the `tag-gate` artifact on GitHub) for the failed step, then fix and run the gate again. For a release, merge the promotion PR first, wait for `tag gate` to pass on main's head, then tag that commit and push the tag. If the tag went first, re-run the release workflow after the gate passes. |
 | The PR body cut a report / What does `report (fallback)` mean? | Run the pointer's `factory show TASK --step STEP` for the whole report; `factory show TASK` has the planner's plan and every agent's full report, also available on the task's web page. `report (fallback)` means the verifier's summary couldn't be parsed, so the factory wrote one; the PR still opens |
 | Review a factory PR | `/review-task TASK` (Codex: `$review-task TASK`) |
-| Start or maintain the wiki | `factory init --wiki [DIR]`, then `factory wiki ingest`, `factory wiki lint` and `factory wiki status`; review and merge the `factory-wiki` standing PR as a human. See `references/wiki.md` |
+| Start or maintain the wiki | `factory init --wiki docs/wiki`, then `factory wiki ingest`, `factory wiki lint` and `factory wiki status`; review and merge the `factory-wiki` standing PR as a human. See `references/wiki.md` |
 | New work | `/plan-workstream` (Codex: `$plan-workstream`) → plan PR → `factory sync` → `factory run PLAN` |
 | Several boards | One board per `FACTORY_HOME`. Parallelism comes from `--parallel` and concurrent plan runs. Boards sharing a repository coordinate through draft-PR claims; each worker's `--budget` covers only its own board. Use a separate `FACTORY_HOME` for experiments |
 | Several people, one backlog | Each keeps their own board; never commit `factory.db`. `factory sync && factory status --refresh` takes up the open and merged `factory/*` PRs others opened and records their claims. Every run claims its task with a draft PR, so several boxes can share the backlog; a live foreign claim makes a foreground task run exit 75 |
