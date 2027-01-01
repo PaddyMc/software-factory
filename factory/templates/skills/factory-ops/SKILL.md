@@ -75,23 +75,27 @@ flows:
 ```
 
 A step with `web: true` gets `web_fetch`, plus `web_search` when `web.search` is configured. SearXNG
-must be running with its JSON format enabled before `factory run`; see
-`docs/reference.md#searxng-setup`. Fetches still refuse private addresses, the repository's own
-remote, disallowed hosts and oversized or non-text content. Do not troubleshoot a refusal by
-passing `--network`: the request belongs to the factory, not the sandbox. A plan step can also use
-`shell: readonly` for a shell in a read-only, offline copy of the worktree.
+should be running with its JSON format enabled before `factory run`; see
+`docs/reference.md#searxng-setup`. If its pre-run probe does not answer, the factory warns and
+continues: `web_fetch` remains available, but `web_search` calls return errors. Fetches still refuse
+private addresses, the repository's own remote, disallowed hosts and oversized or non-text content.
+Do not troubleshoot a refusal by passing `--network`: the request belongs to the factory, not the
+sandbox. A plan step can also use `shell: readonly` for a shell in a read-only, offline view of the
+worktree.
 
-To see what an agent requested, read the `web` events in its transcript:
+To see what an agent requested, inspect its tool records, raw `web` events and run log:
 
 ```bash
-factory transcript TASK --full                       # latest run: URLs, queries, status and refusals
+factory transcript TASK --full                       # tool calls/results: URLs, queries and refusals
 factory transcript TASK --step build --all --full    # every build attempt
-factory trace TASK                                    # web fetches, searches, refusals and bytes
+factory trace TASK                                    # tool counts, including refused results
+factory logs TASK                                     # fetch status/bytes; search status/results
 ```
 
-The event names the tool, requested URL or query and engine; a fetch also records its final URL,
-status, bytes and refusal, and a search records kept and dropped results. Use these records to tell
-a policy refusal from an unreachable engine or an HTTP error.
+A raw `web` event names the tool, requested URL or query and engine; a fetch also records its final
+URL, status, bytes and refusal, and a search records kept and dropped results. The rendered
+transcript shows the associated tool call and result rather than the raw `web` event. Use these
+records to tell a policy refusal from an unreachable engine or an HTTP error.
 
 ## Requests and answers
 

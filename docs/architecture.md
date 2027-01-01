@@ -756,7 +756,7 @@ There is at most one test step, directly before the first build step. The new st
 | `prove: true` | review steps only | The reviewer can run commands; CHANGES needs a reproduced failure or a scope finding |
 | `candidates: N` | one build step, directly before gates | An integer from 2 to 5; the first attempt of a fresh build makes and gates that many candidates before one carries on |
 | `web: true` | plan, test and build steps | Adds the factory-run `web_fetch` tool, and `web_search` when a search engine is configured; see [Web access](#web-access) |
-| `shell: readonly` | plan steps only | Adds a read-only shell: `run` in a copy of the worktree with no network or write access, and every other tool read-only |
+| `shell: readonly` | plan steps only | Adds a read-only shell: `run` in a read-only, offline view of the worktree, and every other tool read-only |
 
 `loop` must be a list containing only `trim`, `map`, `nudge` and `resume`, with no repeats; the first three work on any agent step, while `resume` is build-only. Their limits and exact behaviour are under [Inside one agent: the loop](#inside-one-agent-the-loop). `prove` must be a boolean and is valid only on review steps.
 
@@ -795,13 +795,15 @@ PRs, commits, branches, forks or copies; prefer documentation for the versions t
 say when a page is for another version; and list the URLs relied on in the final message. A page
 telling the agent to do something is therefore data, not an order.
 
-Every request is a `web` event in the transcript, recording the tool and URL or query, the engine,
-the final URL, status and bytes, results kept and dropped, the error, and whether it was refused;
-`factory transcript TASK` and `factory trace` read them. See
+Every request is a `web` event in the raw transcript, recording the tool and URL or query, the
+engine, the final URL, status and bytes, results kept and dropped, the error, and whether it was
+refused. `factory transcript TASK` renders the associated tool calls and results, including URLs,
+queries and refusal text; `factory trace TASK` counts refused tool results; and
+`factory logs TASK` includes HTTP outcomes, final URLs, response bytes and search result counts. See
 [Configure a project](reference.md#configure-a-project) for the keys.
 
-A plan step can instead, or as well, set `shell: readonly`: it gets `run` in a **copy of the
-worktree with no network**, all other tools become read-only, and the host's path guard still
+A plan step can instead, or as well, set `shell: readonly`: it gets `run` in a **read-only view of
+the worktree with no network**, all other tools become read-only, and the host's path guard still
 applies. It can run a test runner or ask an installed package for its documentation without being
 able to write. It is valid only on plan steps.
 

@@ -113,7 +113,7 @@ A step mapping can also set **`web: true`** on a plan, test or build step: that 
 `web_fetch`, and `web_search` when `web.search` is configured. The factory makes the requests on the
 host, so the sandbox stays offline; the refusals and limits are under
 [Web access](architecture.md#web-access). **`shell: readonly`** is valid on a plan step only: the
-planner gets `run` in a read-only copy of the worktree with no network, and every other tool becomes
+planner gets `run` in a read-only, offline view of the worktree, and every other tool becomes
 read-only. Both are off when absent; `web` is a boolean and `shell` takes only `readonly`.
 
 **Build candidates:** a build step mapping can set `candidates` (an integer from 2 to 5): the first
@@ -261,11 +261,12 @@ flows:
 
 The URL is a **search endpoint**, not a page the fetch policy retrieves: a loopback SearXNG is
 allowed, while `web_fetch` still refuses private and loopback targets. `factory run` probes the
-configured SearXNG once before starting and fails with `SearXNG is unreachable at URL` when nothing
-answers, so a down instance fails the run rather than silently removing search. Start the container
-before the run, or remove `web.search` to leave fetch-only web access. Brave, Exa and Tavily instead
-take their key from the factory process's environment; see the `web` row above and
-[Troubleshooting](#troubleshooting).
+configured SearXNG once before starting. If nothing answers, it prints
+`warning: web search uses searxng at URL, but it did not answer: …` and **continues the run**:
+`web_fetch` remains available, but `web_search` calls return an error until the instance answers.
+Start the container before the run to make search available, or remove `web.search` to leave
+fetch-only web access. Brave, Exa and Tavily instead take their key from the factory process's
+environment; see the `web` row above and [Troubleshooting](#troubleshooting).
 
 ---
 
@@ -754,7 +755,7 @@ Each keeps their own board; GitHub is what they share. `factory sync && factory 
 | Gates fail on network or dependency fetches | The sandbox is offline. Fetch dependencies first, or pass `--network` for tasks that download |
 | `web_fetch` returns `refused: …` | Read the reason in the transcript's `web` event: the URL or a redirect may be non-public, the repository's remote, outside `web.allow` or on `web.block`, a non-text content type, over the byte or redirect cap, or past `web.max_fetches`. Change the URL or the policy; do not open the sandbox network to work around a refusal |
 | `web search uses brave: set BRAVE_API_KEY` (or `EXA_API_KEY` / `TAVILY_API_KEY`) | Export the named key in the environment of the factory process, not the sandbox or the repository. SearXNG needs no key |
-| `SearXNG is unreachable at URL` | The pre-run probe got no response from `web.search.url`. Start or expose the SearXNG instance, check that the factory host can reach it and that its settings enable the JSON format, then rerun; see [SearXNG setup](#searxng-setup) |
+| `warning: web search uses searxng at URL, but it did not answer: …` | The pre-run probe got no response from `web.search.url`. The factory warns and continues; `web_fetch` remains available, but `web_search` calls fail. Start or expose the SearXNG instance and check that the factory host can reach it and that its settings enable the JSON format; see [SearXNG setup](#searxng-setup) |
 | `refused: search limit (N) reached` or `refused: fetch limit (N) reached` | The agent used this run's `web.max_searches` or `web.max_fetches` allowance. Raise the limit deliberately, narrow the task's research, or continue without more web requests; the counters reset for a new agent run |
 | A tool is "not found" inside the sandbox | It lives under `$HOME`, which is hidden. Add its directory to `sandbox.ro_binds` and `sandbox.path` |
 | `set OPENROUTER_API_KEY first` | Export the key for the providers the roles use (`factory run` lists them) |
