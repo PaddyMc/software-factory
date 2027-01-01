@@ -87,6 +87,7 @@ Dotted lines are observability data, not control flow.
 | Inner loop | `agents.py` | One LangChain `create_agent` per role: loads the role prompt (the repository's override, else the shipped one), builds the system prompt (role + contract + project rules + repository guidance), streams steps, counts tokens and cost, records the transcript |
 | Tools | `tools.py` | `read_file`, `list_dir`, `grep` (the worktree, plus `dependency_sources` read-only), `git_diff`, `write_file`/`edit_file` (builders anywhere in the worktree except `.git`, testers under `test_paths`), `run` (sandboxed; denied commands refused) |
 | Checks | `gates.py`, `verification.py` | Conflict markers, plan untouched, the test commit's `acceptance_untouched` lock, and the configured session-log, e2e, unit and verification checks. Zero tests selected counts as failed |
+| Knowledge crew | `wiki.py`, `wiki_ingest.py`, `wiki_lint.py` | Optional repository wiki: parse and check pages, ingest one source or lint the wiki, review the change, and commit it to the `factory-wiki` standing branch. Its worktree, transcripts, log and `wiki_runs` records live under the state directory |
 | GitHub | `github.py` | Which identity: a `GH_TOKEN`/`GITHUB_TOKEN` when set (`gh` reads it; git's github.com fetches and pushes go over HTTPS with it), else the gh login and git's own credentials |
 | Isolation | `sandbox.py` | bubblewrap: read-only host, empty `$HOME`/`/tmp`/`/run`, cleared environment, no network unless asked |
 | State | `db.py` | SQLite `tasks` (status, branch, SHAs, PR, pid, heartbeat, activity, cost) and `runs` (every role step: outcome, report, steps, tokens, cost, refused calls, transcript path, model and `prompt_version`) |
@@ -697,8 +698,11 @@ sequenceDiagram
 | verifier | `deepseek/deepseek-v4-flash-0731` | 30 | read, `git_diff`, sandboxed `run` | Nothing: it writes the PR's title and summary (what changed, what to check); **the gates decide** |
 | lander | `openrouter:z-ai/glm-5.3` | 40 | read, `git_diff`; no writes, commands or GitHub operations | `VERDICT: MERGE` or `HOLD` for one pinned PR head; only factory code performs the merge |
 | releaser | `openrouter:z-ai/glm-5.3` | 60 | **read-only**: read, `git_diff`; no writes, commands or GitHub operations | `VERDICT: PROMOTE` or `HOLD`, with release notes and findings for the whole promotion; a human performs the merge |
+| ingester | `openrouter:z-ai/glm-5.3` | 60 | read; write/edit only inside the wiki, never `SCHEMA.md`; no commands | The pages, index and log entry for one source |
+| linter | `openrouter:deepseek/deepseek-v4-pro` | 40 | read; write/edit only inside the wiki, never `SCHEMA.md`; no commands | Repairs and re-verification of failed or stale pages |
+| wiki reviewer | `openrouter:z-ai/glm-5.3` | 40 | read, `git_diff`; no writes or commands | `VERDICT: APPROVE` or `CHANGES` for a checked wiki diff |
 
-The tester's and selector's prompts ship as `factory/prompts/tester.md` and `factory/prompts/selector.md`. The planner, tester, builder, reviewer, security reviewer and verifier are **step kinds**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. The selector is the extra read-only role used by [Build candidates](#build-candidates), with config key `select`. The lander and releaser are the separate read-only roles used by `factory land` and a hand-run `factory promote`, with config keys `land` and `release`, not flow steps. Set models and step limits per kind, and for `select`, `land` and `release`, with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every agent for one run, and `factory promote --model` overrides the releaser. To replace a kind's or the selector's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|security|verifier|selector>.md` (frontmatter `model` and `max_steps` optional); the lander's and releaser's overrides are `.factory/agents/lander.md` and `.factory/agents/releaser.md`. The config's settings still win over its frontmatter. `factory prompt test`, `factory prompt security`, `factory prompt select`, `factory prompt land` and `factory prompt release` print the shipped or overridden prompts. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
+The tester's and selector's prompts ship as `factory/prompts/tester.md` and `factory/prompts/selector.md`. The planner, tester, builder, reviewer, security reviewer and verifier are **step kinds**: a flow step of kind `build` gets the builder's tools and default prompt whatever its name. The selector is the extra read-only role used by [Build candidates](#build-candidates), with config key `select`. The lander and releaser are the separate read-only roles used by `factory land` and a hand-run `factory promote`, with config keys `land` and `release`, not flow steps. The ingester, linter and wiki reviewer are the optional [knowledge crew](#the-knowledge-crew), invoked by `factory wiki` rather than a task flow; their config keys are `ingest`, `lint` and `wiki_review`. Set models and step limits per kind, and for `select`, `land` and `release`, with `models` and `max_steps` in `.factory/config.yaml`; `--model` overrides every agent for one run, and `factory promote --model` overrides the releaser. To replace a kind's or the selector's whole prompt, put it in `.factory/agents/<planner|tester|builder|reviewer|security|verifier|selector>.md` (frontmatter `model` and `max_steps` optional); the lander's and releaser's overrides are `.factory/agents/lander.md` and `.factory/agents/releaser.md`. The config's settings still win over its frontmatter. `factory prompt test`, `factory prompt security`, `factory prompt select`, `factory prompt land` and `factory prompt release` print the shipped or overridden prompts. Any `provider:model` that LangChain's `init_chat_model` supports works, with the provider's key in the environment (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
 
 A **custom step** (a mapping step whose `name` differs from its `kind`) gets its own prompt from `.factory/agents/<name>.md` when that file exists, else its kind's prompt. Model precedence is `--model` > the step's `model` > `models[kind]` > prompt frontmatter > the default; step-limit precedence is the step's `max_steps` > `max_steps[kind]` > prompt frontmatter > 60.
 
@@ -1098,6 +1102,7 @@ They run in the sandbox against the exact candidate commit, in this order. Gates
 | `diff` | The candidate changes something. Changed `lockfiles` are noted |
 | `conflict_markers` | No added line opens, splits or closes a merge-conflict hunk |
 | `plan_untouched` | The task's plan doc was not edited |
+| `wiki_untouched` *(configured)* | With `wiki` set, the candidate changes nothing under the configured wiki directory; only the separate knowledge crew maintains those pages |
 | `acceptance_untouched` *(with a test commit)* | Every file the test step wrote still exists, and the test-commit→candidate diff removes no line from those files. The detail lists the locked files and red commands, or each file with removed lines; the gate is absent without a test commit |
 | `secrets` *(configured)* | With `security` set, no added line in `base..candidate` matches a private-key or provider-token pattern outside `security.allow_secrets`. Failures name the path, new-file line and pattern, never the matched credential; allowed matches are counted but do not fail |
 | `guarded_paths` *(configured)* | With `security` set, every changed CI, factory, skill, guidance or lockfile path, and every path matching `security.guarded_paths`, is named in the contract's goal, spec refs or acceptance criteria. Non-goals and verification commands do not authorize a path |
@@ -1108,6 +1113,38 @@ They run in the sandbox against the exact candidate commit, in this order. Gates
 | `e2e_tests` *(configured)* | The new e2e tests pass by name (`run_new`), or the whole suite (`run_all`) with `--full-e2e` or when `run_all_when` matches |
 
 A command that selects zero tests is **inconclusive, not a pass**. `factory gates <task> --ref <ref>` runs the same gates without agents, for reviewing hand-written work; `/review-task` builds on it ([skills](reference.md#skills)).
+
+---
+
+## The knowledge crew
+
+The knowledge crew maintains an optional, durable repository wiki. It is enabled by a repository-relative `wiki:` directory (normally `docs/wiki`), scaffolded with `factory init --wiki`; without that setting, task flows and gates are unchanged.
+
+### Three layers
+
+1. **Sources** are repository files and merged `task:<id>` briefs. The ingester reads a source at the job's base commit and a page cites the repository paths or task ids that support it. The `verified` commit records when those citations were last checked.
+2. **The wiki** is the set of durable Markdown pages under the configured directory. Module, concept, decision, overview and role pages let knowledge outlive one task's branch and model transcript. `index.md` links every page and `log.md` records ingests and lints.
+3. **The schema** is `SCHEMA.md`, the stable contract for page kinds, frontmatter, structure and size caps. The deterministic checker enforces it, and the crew's writing tools treat it as read-only. The schema is maintained with the factory, not rewritten by an ingest.
+
+### The ingester, linter and wiki reviewer
+
+The **ingester** handles one source per job. It reads the existing index and pages, writes or updates only pages justified by that source, updates the index, and appends one log entry. A repository path must exist at the base; a `task:` source must name a merged task. With no explicit source, ingest selects the oldest merged tasks not already represented in the base or standing-branch log, up to `--limit`.
+
+The **linter** maintains the whole wiki rather than ingesting a new source. It receives structural errors and stale pages, stalest first, with the commits and patches that changed their sources. It re-reads the code, repairs or removes unsupported claims, re-verifies pages at the base, fixes the index and appends a lint entry. A clean lint runs no agent; `--all` also considers pages that are not yet stale.
+
+The **wiki reviewer** (`wiki_review`) is the crew's independent, read-only reviewer. After the mechanical check passes, it compares the complete wiki diff with the source and citations. It can approve the change or return findings for another attempt. A rejection consumes one of the job's three attempts; a job that never passes is refused and is not committed or pushed. Ingester and linter writes are confined to the wiki, and even there cannot change `SCHEMA.md`.
+
+### The wiki check and standing PR
+
+`factory wiki check` is a mechanical check with no model in the loop. It validates frontmatter, page kinds, source and commit existence, local links, exact index coverage, log headings and the schema's caps. It also compares each page's `verified` commit with the requested ref: commits that subsequently changed a cited source make the page stale. Crew jobs run the same check against uncommitted worktree pages before review and again before commit.
+
+Accepted work is committed on the repository's `factory-wiki` branch in the crew's own worktree. With a standing PR open, the next job rebases that branch onto the requested base and adds to the same PR; otherwise it starts at the base. A successful job pushes with a lease and opens or updates the **standing PR**, whose body lists updates and stale pages. The human reviews that diff and merges it. A rebase conflict stops the job before an agent runs and leaves the branch and PR unchanged. `--no-pr` keeps the accepted commit local instead of pushing it.
+
+### How task agents read the wiki
+
+A task step reads the wiki from the task's **base commit**, never from the live checkout or the unmerged standing branch. The factory inlines the base's `index.md` and the step's role page: `roles/planner.md` for planners and test steps, `roles/builder.md` for builders and fixers, `roles/reviewer.md` for reviewers, and `roles/verifier.md` for verifiers and security reviewers. Thus every attempt sees the same wiki snapshot, and an unmerged crew change cannot steer a task already in flight.
+
+The separation is enforced in both directions. When `wiki:` is configured, the **`wiki_untouched` gate** requires an empty diff under that directory between the task's base and candidate. Ordinary task agents therefore cannot promote their own edits into the wiki; knowledge enters through the ingester or linter, the wiki reviewer and the human-reviewed standing PR. Crew runs skip the ordinary task gates because their candidate is intentionally a wiki change.
 
 ---
 
@@ -1151,6 +1188,8 @@ The agent interface is a single seam: a role receives a `Ctx` with `log`, `progr
 - **The default flow reviews before the gates**, so its reviewer can approve builds that then fail mechanical checks. The default keeps that behaviour; [strict](#the-strict-flow) puts the gates first and makes its reviewer prove CHANGES. Other custom flows can also put the gates first.
 - **A few cases and repeats make bench comparisons noisy.** Five cases and one repeat can't tell two good flows apart; use `--repeat` (3 or more) and read counts and means, not a single percentage. See [Evaluating flows](#evaluating-flows-factory-bench).
 - **Context cost in the default flow:** whole files stay in context for every later step. The default keeps that behaviour; under [strict](#the-strict-flow), [`trim`](#inside-one-agent-the-loop) caps reads at 400 lines and clears old tool results in batches while leaving the transcript full.
+- **The wiki lags the code until a lint runs and the standing PR merges.** Task agents read the base commit's wiki, so an ingest or lint updates their knowledge only after its changes reach a later task's base.
+- **Injected wiki pages cost tokens on every step.** When a wiki is configured, the base's index and role page are added to each step's prompt, whether or not the task needs their guidance.
 - **The default builder re-explores what the planner already read.** The default keeps that behaviour; under [strict](#the-strict-flow), `map` supplies the repository and spec references up front and `resume` carries the builder's conversation into later attempts instead of starting exploration again.
 - **Strict does not supply holdout tests or a gate that runs the tests again with the change taken out of the candidate.** Its tester-written tests are red-checked at the pre-build test commit and locked thereafter; those two stronger checks remain open.
 - **Conflicts and CI failures are found on refresh, not live.** GitHub computes `mergeable` lazily, so a PR that just started conflicting may show up one `status --refresh` later.

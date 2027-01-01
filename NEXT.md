@@ -8,7 +8,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | Act on human PR review comments. Done: [Review comments](docs/architecture.md#review-comments) | — | — |
 | ✓ | The builder writes the test that judges it. Done: [The strict flow](docs/architecture.md#the-strict-flow); the without-change gate and holdout tests stay open | — | — |
 | ✓ | Nothing measures the factory itself. Done: `factory stats` ([Measuring the factory](docs/architecture.md#measuring-the-factory)) and `factory bench` ([Evaluating flows](docs/architecture.md#evaluating-flows-factory-bench)) | — | — |
-| 4 | Learn from feedback. Planned as a knowledge crew: [wiki](docs/plans/wiki.md) | medium | 1, 3 |
+| ✓ | 4. Learn from feedback. Done through [the knowledge crew](docs/architecture.md#the-knowledge-crew): merged tasks and code feed the wiki, and its index and role pages reach task agents | — | — |
 | ✓ | Steer a running agent. Done: [Steering a run](docs/architecture.md#steering-a-run) | — | — |
 | 6 | Runs need this machine. Several boxes can share one backlog through [claims](docs/architecture.md#claims); a **shared board** for one live view of every box stays open | large | — |
 | ✓ | Reshape the agent flow. Done: [Agent flows](docs/architecture.md#agent-flows) | — | — |
@@ -110,6 +110,8 @@ Later, holdout tests could be written at plan time by `/plan-workstream` and kep
 - Every crew change passes a deterministic wiki check and the wiki reviewer, then lands as a commit on one standing PR that you merge. A `wiki_untouched` gate keeps tasks out of the wiki.
 - Task agents get `index.md` and their role page from the base commit, and read other pages on demand.
 - `factory wiki ingest` and `factory wiki lint` are run by hand. Measure's prompt versions show the effect in `factory stats`.
+
+**Done through the knowledge crew.** The schema and deterministic check (`wiki-t01`), base-commit reading and `wiki_untouched` (`wiki-t02`), ingester and wiki reviewer (`wiki-t03`), ingest command and standing PR (`wiki-t04`), linter (`wiki-t05`), and lint command and status (`wiki-t06`) are shipped; `wiki-t07` supplies the operator and contributor documentation. See [The knowledge crew](docs/architecture.md#the-knowledge-crew).
 
 ## 5. Steer a running agent
 

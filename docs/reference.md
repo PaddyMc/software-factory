@@ -10,14 +10,15 @@ Run it at the root of a repository (any subdirectory works; it finds the main ch
 
 | File | What |
 |---|---|
-| `.factory/config.yaml` | Settings, every key documented in comments. `name` is the directory name, `session_log: docs/sessions` is on, `unit_tests` is guessed from `Cargo.toml` (`cargo test --workspace`) or `pyproject.toml` (`uv run pytest -q`), and the default, strict and secure flows are written out |
+| `.factory/config.yaml` | Settings, every key documented in comments. `name` is the directory name, `session_log: docs/sessions` is on, `unit_tests` is guessed from `Cargo.toml` (`cargo test --workspace`) or `pyproject.toml` (`uv run pytest -q`), and the default, strict and secure flows are written out. `--wiki` adds or sets `wiki:` |
+| `docs/wiki/` (with `--wiki`) | The opt-in knowledge wiki: `SCHEMA.md`, `index.md` and `log.md`. `--wiki DIR` chooses another repository-relative directory |
 | `.claude/skills/{plan-workstream,review-task,factory-ops}/` | The workflow skills, copied from the installed factory |
 | `.agents/skills/{plan-workstream,review-task,factory-ops}` | Relative symlinks to those same skill folders, for Codex discovery |
 | `docs/sessions/README.md` | The session-log convention, when the directory is new or empty |
 | `docs/plans/example.md` | When the repository has no plans yet: the contract format and one valid, runnable task. Replace or delete it before `factory run` |
 | `AGENTS.md` | A "Software factory" section between `<!-- factory:begin -->` and `<!-- factory:end -->`. It goes into the first `guidance` file that exists (so a `CLAUDE.md`-only repository gets it there), and `AGENTS.md` is created when there is none |
 
-Re-running is safe: existing files are kept (`keep … (exists; --force overwrites)`), and only the text between the markers is replaced. `--force` rewrites the files, which is how skills pick up a new factory version. `--no-skills` skips the skills, `--session-log DIR` picks another log directory, and `--no-session-log` turns the requirement off.
+Re-running is safe: existing files are kept (`keep … (exists; --force overwrites)`), and only the text between the markers is replaced. `--force` rewrites the files, which is how skills pick up a new factory version. `--no-skills` skips the skills, `--session-log DIR` picks another log directory, and `--no-session-log` turns the requirement off. `--wiki [DIR]` enables the knowledge wiki, defaulting to `docs/wiki`; on an existing config it appends `wiki:` when that key is absent, and existing wiki files are kept unless `--force` is used. Plain init leaves the wiki disabled.
 
 Codex links are also added when re-running `factory init` in a repository initialized by an older version. Existing files and directories at the Codex skill paths are preserved, even with `--force`; an existing symlink to a different target is replaced only with `--force`. To refresh the skill instructions for Codex after upgrading, use `factory init --force` (this also rewrites the other scaffolded files).
 
@@ -43,6 +44,7 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `land.fix_parallel` | `2` | Maximum background fix children one `factory land` process runs at once. Additional eligible tasks are considered on a later pass when a slot is free; this is a concurrency limit, not a per-task fix cap |
 | `land.require_checks` | `true` | Require at least one finished, passing CI check on a PR head before it can be ready. Trunk checks are always required |
 | `guidance` | `["AGENTS.md", "CLAUDE.md"]` | Repository guidance: the first file that exists is appended to every agent's prompt |
+| `wiki` | — (disabled) | Repository-relative directory for the knowledge crew's durable pages, normally `docs/wiki`. Setting it enables base-commit wiki reading and the `wiki_untouched` gate; `factory init --wiki [DIR]` scaffolds and sets it, and the `factory wiki` subcommands operate on it. See [Repository wiki](#repository-wiki) |
 | `session_log` | — | Directory: every task must add its own `<dir>/<today>-<task id>.md` (`session_log` gate) |
 | `e2e.dir` | — | Every task must add a new test directly under this directory (`e2e_written` gate) |
 | `e2e.language` | `rust` | How new tests are found: `rust` (`#[test]`, `#[tokio::test]` fns) or `python` (`def test_*`) |
@@ -66,8 +68,8 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `deploy.ssh_from` | `["0.0.0.0/0", "::/0"]` | CIDRs allowed to reach TCP 22. The default allows anywhere; narrow it to your own addresses |
 | `deploy.engine` | first of `terraform` and `tofu` on `PATH` | Provisioner to run; an explicit value must be `terraform` or `tofu` |
 | `flows` | — | Named agent flows: name → ordered step list, with no flows added by the config loader. `default` and `strict` are ordinary names that may be defined, changed or omitted. Without this key, the only configured flow is the fallback `default`: build → review → gates. A step is a kind string (`plan`, `test`, `build`, `review`, `security`, `verify`, `gates`) or a mapping with `kind` and optional `name`, `model`, `max_steps`, `loop`, `prove`, `candidates`, `web` and `shell`. Exactly one gates step; one is inserted after the last review or security (else build) step when omitted |
-| `models` | `{}` | Model per step kind (`plan`, `test`, `build`, `review`, `security`, `verify`), the candidates `select` role, the `land` role and the `release` role, e.g. `{review: "anthropic:claude-…"}`; over the prompt's frontmatter |
-| `max_steps` | `{}` | Model calls per agent run, per step kind (`plan`, `test`, `build`, `review`, `security`, `verify`), the candidates `select` role, the `land` role and the `release` role; over the prompt's frontmatter |
+| `models` | `{}` | Model per step kind (`plan`, `test`, `build`, `review`, `security`, `verify`), the candidates `select` role, the `land` role, the `release` role, and the knowledge crew's `ingest`, `lint` and `wiki_review` roles, e.g. `{review: "anthropic:claude-…"}`; over the prompt's frontmatter |
+| `max_steps` | `{}` | Model calls per agent run, per step kind (`plan`, `test`, `build`, `review`, `security`, `verify`), the candidates `select` role, the `land` role, the `release` role, and the knowledge crew's `ingest`, `lint` and `wiki_review` roles; over the prompt's frontmatter |
 | `denied_commands` | `[]` | Extra regexes the agents' `run` tool refuses, matched anywhere in the command. Built in: git push/commit/reset…, `sudo`, `gh`, `terraform apply/destroy` and `factory`, matched only where the shell runs a command, so a heredoc body, a quoted string or a path that mentions one is allowed |
 | `sandbox.image` | — | Optional Docker image reference. When set, agent and gate commands run in Docker even if `--no-sandbox` is passed; SWE-rebench preparation inspects or pulls the image and bench preflight resolves its exact id |
 | `sandbox.mount` | — | Optional absolute path inside the container where the worktree is additionally mounted. Commands still execute in the worktree's host path; prepared SWE-rebench cases use `/testbed` so image tooling that names that path still works. Relative paths are refused |
@@ -270,6 +272,110 @@ environment; see the `web` row above and [Troubleshooting](#troubleshooting).
 
 ---
 
+## Repository wiki
+
+The optional knowledge crew maintains durable Markdown pages outside the task flow. Set `wiki: docs/wiki` (or another repository-relative path) under [Configure a project](#configure-a-project), or use [`factory init --wiki`](#factory-init) to set it and scaffold `SCHEMA.md`, `index.md` and `log.md`. With no `wiki:` key, task prompts and gates are unchanged and the wiki commands refuse to run.
+
+The ingester adds knowledge from one source at a time, the linter repairs the whole wiki, and the read-only wiki reviewer approves or returns findings. Every accepted change passes the mechanical check before it reaches the `factory-wiki` standing branch. See [The knowledge crew](architecture.md#the-knowledge-crew) for the pipeline.
+
+### factory wiki check
+
+`factory wiki check [--ref COMMIT]`
+
+Run the deterministic page and freshness checks against `COMMIT` (default: the checkout's current `HEAD`). This command calls no model. It loads the wiki at that ref, validates frontmatter, page kinds, source and commit existence, relative links, exact index coverage, log headings and size caps, then reports pages whose cited sources changed after their `verified` commit.
+
+The exit status is **0** when there are no errors or stale pages, **1** when either is reported, and **2** when `wiki:` is not configured or the requested ref cannot be read. Crew jobs run the same check on uncommitted worktree pages before review and commit.
+
+### factory wiki ingest
+
+`factory wiki ingest [PATH|task:ID ...] [--base REF] [--model MODEL] [--no-pr] [--limit N]`
+
+Ingest each named source as a separate job. `PATH` is a repository file or directory that must exist at `REF`; `task:ID` reads a merged task's brief, including its change, reviewer findings, failed gates and human feedback. An unmerged task is refused. With no sources, the command selects the oldest merged tasks not already represented in the base or standing-branch log.
+
+- `--base REF` sets the source and wiki base (default: `trunk:` when configured, otherwise the current branch; origin's tip is used when it can be fetched).
+- `--model MODEL` overrides the configured models for this run's ingester and wiki-reviewer steps.
+- `--no-pr` keeps an accepted commit local and does not push or open/update a PR.
+- `--limit N` caps automatic merged-task selection (default: **10**); it does not limit explicitly named sources.
+
+Each job gets at most three ingester/check/reviewer attempts. A refused source or a job that never passes is not committed or pushed. Use `factory wiki status`, `$FACTORY_HOME/logs/wiki.log` and `$FACTORY_HOME/transcripts/wiki/` to diagnose the outcome.
+
+### factory wiki lint
+
+`factory wiki lint [--base REF] [--model MODEL] [--no-pr] [--max-pages N] [--all]`
+
+Check the whole wiki and, when needed, give the linter its structural errors and stale pages with the commits and patches that changed their sources. The linter re-reads those sources, repairs pages, updates `verified` and the index, and appends a lint log entry. A clean wiki starts no agent.
+
+- `--base REF` sets the source and wiki base (default: `trunk:` when configured, otherwise the current branch; origin's tip is used when it can be fetched).
+- `--model MODEL` overrides the configured models for this run's linter and wiki-reviewer steps.
+- `--no-pr` keeps an accepted commit local and does not push or open/update a PR.
+- `--max-pages N` limits the failed or stale pages sent to the linter (default: **20**), stalest first.
+- `--all` considers every clean page as well as failed or stale pages; `--max-pages` still caps the resulting maintenance batch.
+
+### factory wiki status
+
+`factory wiki status`
+
+Print the `factory-wiki` PR URL (or that none is open), merged tasks still awaiting ingestion, the current stale-page count and the last ten ingest/lint runs with their outcomes and reports. This command has no flags and starts no model run.
+
+### Standing PR and task reads
+
+Without `--no-pr`, each accepted ingest or lint pushes with a lease and opens or updates one **standing PR** for `factory-wiki`. A later job rebases the branch onto its requested base and adds to that PR until a human merges it. Review the PR's **Updates**, **Stale pages**, complete page diff, citations, `verified` commits and log entry before merging. A rebase conflict stops the crew before its agent starts and leaves the branch and PR unchanged; see [Troubleshooting](#troubleshooting).
+
+Task steps instead read `index.md` and their role page from the task's base commit: `roles/planner.md`, `roles/builder.md`, `roles/reviewer.md` or `roles/verifier.md`. They never read the live standing branch. When `wiki:` is configured, the `wiki_untouched` gate rejects task changes under the wiki directory, so durable knowledge goes through the crew and its human-reviewed PR.
+
+### Page format and its caps
+
+Every content page is Markdown with YAML frontmatter containing `title`, `kind`, `sources` and `verified`:
+
+```markdown
+---
+title: Task state
+kind: module
+sources:
+  - factory/task_log.py
+verified: 0123456789abcdef0123456789abcdef01234567
+---
+
+The board's states and transitions are …
+```
+
+`kind` is `module`, `concept`, `decision`, `overview` or `role`. `sources` cites the repository paths or `task:` ids supporting the page, and `verified` is the commit at which those sources were checked (use a full commit SHA). Local Markdown links must resolve, `index.md` must link every content page exactly once, and `log.md` records ingests and lints. `SCHEMA.md` defines the contract and is read-only to the ingester and linter.
+
+The checker enforces these caps, including frontmatter in the file length:
+
+| Page | Cap |
+|---|---|
+| Ordinary wiki page | **20,000 characters** |
+| Role page under `roles/` | **3,000 characters** |
+| Wiki index page (`index.md`) | **8,000 characters** |
+
+### Crew models, prompts and step limits
+
+Configure `models.ingest`, `models.lint` and `models.wiki_review`, plus their independent `max_steps` limits. For example, these are the shipped values:
+
+```yaml
+models:
+  ingest: "openrouter:z-ai/glm-5.3"
+  lint: "openrouter:deepseek/deepseek-v4-pro"
+  wiki_review: "openrouter:z-ai/glm-5.3"
+max_steps:
+  ingest: 60
+  lint: 40
+  wiki_review: 40
+```
+
+Print each effective prompt, model and limit with:
+
+```bash
+factory prompt ingest
+factory prompt lint
+factory prompt wiki_review
+```
+
+A repository can replace the whole prompt with `.factory/agents/ingester.md`, `.factory/agents/linter.md` or `.factory/agents/wiki-reviewer.md`. Optional frontmatter supplies `model` and `max_steps`; explicit config values take precedence. The command-line `--model` applies only to that ingest or lint run.
+
+---
+
 ## Credentials
 
 Each factory instance takes its credentials from its own environment, so two shells or services can run as different identities. They are never in the repository, and agents never see them: both sandboxes clear the environment.
@@ -361,8 +467,12 @@ Use `factory init --no-skills` to skip the skills, and `factory init --force` to
 
 | Command | Purpose |
 |---|---|
-| `factory init [--force] [--no-skills] [--session-log DIR \| --no-session-log]` | Set the repository up: config, skills, session log, starter plan, guidance section |
+| `factory init [--force] [--no-skills] [--session-log DIR \| --no-session-log] [--wiki [DIR]]` | Set the repository up: config, skills, session log, starter plan, guidance section, and the opt-in knowledge wiki with `--wiki` (default `docs/wiki`) |
 | `factory config` | Print the effective project settings, the state directory and the GitHub identity |
+| `factory wiki check [--ref COMMIT]` | Mechanically validate the configured wiki and report stale pages at `COMMIT` (default `HEAD`); no model run. See [Repository wiki](#repository-wiki) |
+| `factory wiki ingest [PATH\|task:ID …] [--base REF] [--model MODEL] [--no-pr] [--limit N]` | Ingest repository sources or merged task briefs, one job per source; without sources, select up to 10 pending merged tasks |
+| `factory wiki lint [--base REF] [--model MODEL] [--no-pr] [--max-pages N] [--all]` | Repair failed or stale wiki pages (20 per run by default); `--all` also considers clean pages |
+| `factory wiki status` | Show the standing wiki PR, pending merged tasks, stale-page count and recent crew runs |
 | `factory deploy [--dry-run] [--destroy] [--yes]` | Provision and bootstrap the Hetzner devbox named by the `deploy:` settings. `--dry-run` renders the module, initializes the provisioner and plans without applying or bootstrapping; `--destroy` destroys the box and everything on it and requires `--yes`. Run this yourself, not through an agent; see [Deploying a devbox](architecture.md#deploying-a-devbox) |
 | `factory version` / `factory --version` | Print the installed version. From a git checkout of the factory (an editable install), it also adds that checkout's `git describe` — for `v0.1.0-25-ge5f6b95-dirty`, the last release tag is `v0.1.0`, the code is 25 commits past it at commit `e5f6b95`, and `-dirty` means uncommitted edits to tracked files. A checkout that hasn't fetched its tags shows an older tag or just the commit; run `git fetch --tags` |
 | `factory prompt ROLE\|STEP [--flow F]` | Print a role's or flow step's prompt as the agents get it, with its model and step limit. A step name resolves within `--flow`, defaulting to the config's `flow` |
@@ -686,6 +796,9 @@ Each keeps their own board; GitHub is what they share. `factory sync && factory 
 
 | Symptom | Cause, and what to do |
 |---|---|
+| A wiki ingest is `refused`, or the wiki reviewer rejects it | Run `factory wiki status`, then read `$FACTORY_HOME/logs/wiki.log` and the relevant `ingest` or `wiki_review` transcript under `$FACTORY_HOME/transcripts/wiki/`. Correct an invalid source or address the page/citation findings and re-run the ingest. A refused job has committed and pushed nothing |
+| A rebase conflict on the `factory-wiki` standing branch | The crew stopped before its agent ran and left the branch and PR unchanged. Resolve the rebase against the requested base in a separate worktree, preserving both source-backed changes; run `factory wiki check --ref factory-wiki`, push the resolved branch with a lease, and re-run the ingest or lint. Never delete pages just to evade the conflict or hand-edit `SCHEMA.md` |
+| A task fails the `wiki_untouched` gate | The candidate edited the configured wiki, which only the knowledge crew maintains. Revert the task's paths named by the gate and rerun the task's gates; make the durable knowledge change separately with `factory wiki ingest` or `factory wiki lint`, then review the standing PR |
 | `… which the factory refuses; run it by hand` | The contract's verification runs a denied command. Do the task by hand, or `--skip-gates verification` |
 | `.factory/config.yaml: unknown key …` | A typo in the config; `factory config` shows what was understood |
 | `no deploy: section in .factory/config.yaml` | Add a `deploy:` block with at least `provider: hetzner`; see [Configure a project](#configure-a-project) |
