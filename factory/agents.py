@@ -33,7 +33,7 @@ from .tools import (READ_CAP, OutputFiles, PathGuard, ToolLog, WikiPathGuard, de
 OVERRIDE_DIR = ".factory/agents"                 # per-repository prompt overrides, in the main checkout
 ROLE_FILES = {"plan": "planner", "test": "tester", "build": "builder", "review": "reviewer",
               "security": "security", "verify": "verifier", "select": "selector", "land": "lander",
-              "release": "releaser", "ingest": "ingester", "wiki_review": "wiki-reviewer"}
+              "release": "releaser", "ingest": "ingester", "lint": "linter", "wiki_review": "wiki-reviewer"}
 _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 _VERDICT = re.compile(r"^VERDICT:\s*(APPROVE|CHANGES)\s*$", re.M)
 _LAND_VERDICT = re.compile(r"VERDICT:\s*(MERGE|HOLD)\b")
@@ -41,6 +41,7 @@ _RELEASE_VERDICT = re.compile(r"VERDICT:\s*(PROMOTE|HOLD)\b")
 _RELEASE_NOTES = re.compile(r"^##[ \t]+Release notes[ \t]*\r?\n(.*?)(?=^#{1,2}[ \t]+|\Z)", re.M | re.S)
 _CHOICE = re.compile(r"^CHOICE:\s*(\d+)\s*$", re.M)
 DEFAULT_MODEL = "openrouter:z-ai/glm-5.3"
+LINT_MESSAGE_LIMIT = 40_000                  # one lint brief: errors, stale pages and their source evidence
 PROVIDER_KEYS = {"openrouter": "OPENROUTER_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
                  "ollama": "OLLAMA_API_KEY"}
 OLLAMA_CLOUD = "https://ollama.com/v1"      # its OpenAI-compatible API; $OLLAMA_BASE_URL names another server
@@ -105,6 +106,7 @@ class Roles(Protocol):
     def review(self, ctx: Ctx) -> Output: ...
     def verify(self, ctx: Ctx) -> Output: ...
     def ingest(self, ctx: Ctx, source: str, model: str | None = None, brief: str | None = None) -> Output: ...
+    def lint(self, ctx: Ctx, brief: str, model: str | None = None) -> Output: ...
     def wiki_review(self, ctx: Ctx, source: str, start_sha: str, model: str | None = None,
                     brief: str | None = None) -> Output: ...
 
@@ -403,7 +405,7 @@ def role_models(root: Path, override: str | None = None, cfg: Config | None = No
     """The original four roles, for callers not running a flow; optional steps use `flow_models`."""
     cfg = cfg or Config()
     return {role: role_model(root, role, cfg, override) for role in ROLE_FILES
-            if role not in ("test", "select", "land", "release", "ingest")}
+            if role not in ("test", "select", "land", "release", "ingest", "lint")}
 
 
 def step_model(root: Path, step: Step, cfg: Config, override: str | None = None) -> str:
@@ -738,10 +740,10 @@ class LangChainRoles:
         steps = step_limit(step, self.cfg, meta)
         parts = [                                    # (text, per_task): per-task parts stay out of the version
             (instructions.strip(), False),
-            (contract_block(ctx.task) if step.kind not in ("release", "ingest", "wiki_review") else "", True),
+            (contract_block(ctx.task) if step.kind not in ("release", "ingest", "lint", "wiki_review") else "", True),
             (project_rules(self.cfg, tester=step.kind == "test", root=self.root,
                            shell=step.shell == "readonly")
-             if step.kind not in ("release", "ingest") else "", False),
+             if step.kind not in ("release", "ingest", "lint") else "", False),
             (f"Today: {dt.date.today().isoformat()}. Worktree root is the tools' working directory.", True),
             (_repo_guidance(self.root, self.cfg.guidance), False),
         ]
@@ -757,7 +759,7 @@ class LangChainRoles:
                              "FIXTURE_CHECK: <command> after running it. " + FIXTURE_LINE + " If the tests create "
                              "or transform no fixtures, write FIXTURE_CHECK: none. If setup is unresolved, end "
                              "with RESULT: BLOCKED <reason>.", False))
-        if step.kind in ("ingest", "wiki_review"):
+        if step.kind in ("ingest", "lint", "wiki_review"):
             parts.insert(1, (_ingester_wiki(ctx.worktree, self.cfg.wiki), False))
             if step.kind == "ingest" and ctx.feedback:
                 parts.insert(2, (f"# Errors from the previous ingest attempt\n\n{ctx.feedback}", True))
@@ -968,11 +970,13 @@ class LangChainRoles:
         outputs = ctx.outputs()                  # late-bound: role() has opened this run's transcript by now
         files = OutputFiles(outputs) if outputs is not None else None
         cap = READ_CAP if "trim" in step.loop else None
-        if step.kind == "ingest":
+        if step.kind in ("ingest", "lint"):
             sources = self.cfg.dependency_dirs(home=Path.home(), root=self.root) + ((outputs,) if outputs else ())
             guard = WikiPathGuard(ctx.worktree, ctx.worktree / self.cfg.wiki, sources)
             tools = read_tools(ctx.worktree, guard, cap) + write_tools(ctx.worktree, guard, ToolLog())
-            return tools, "Ingest the source named in the task message.", None
+            default = ("Ingest the source named in the task message." if step.kind == "ingest" else
+                       "Lint the wiki against the source evidence in the task message.")
+            return tools, default, None
         if step.kind == "wiki_review":
             guard = self._guard(ctx, outputs)
             tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha, files, worktree=True)
@@ -1140,6 +1144,15 @@ class LangChainRoles:
         if ctx.feedback:
             msg += f"\n\n# Errors to fix from the previous attempt\n\n{ctx.feedback}"
         return self.step(Step("ingest", "ingest", model=model), ctx, tag=f"ingest#{ctx.attempt}", message=msg)
+
+    def lint(self, ctx: Ctx, brief: str, model: str | None = None) -> Output:
+        suffix = f"\n\n# Errors to fix from the previous attempt\n\n{ctx.feedback}" if ctx.feedback else ""
+        room = max(0, LINT_MESSAGE_LIMIT - len(suffix))
+        if len(brief) > room:
+            marker = "\n\n… lint evidence truncated …"
+            brief = brief[:room - len(marker)] + marker if room >= len(marker) else ""
+        return self.step(Step("lint", "lint", model=model), ctx, tag=f"lint#{ctx.attempt}",
+                         message=(brief + suffix)[:LINT_MESSAGE_LIMIT])
 
     def wiki_review(self, ctx: Ctx, source: str, start_sha: str, model: str | None = None,
                     brief: str | None = None) -> Output:

@@ -81,7 +81,7 @@ class ScriptedModel(BaseChatModel):
         # The role by the prompt's opening line, so one model can play them all: the fixture writes
         # each role's script under the role's name. The lander is left to the test that plays it.
         role = next(r for r in ("FIXER", "FIX REVIEWER", "PLANNER", "TESTER", "BUILDER", "SELECTOR",
-                                "SECURITY", "WIKI REVIEWER", "REVIEWER", "VERIFIER", "RELEASER", "INGESTER")
+                                "SECURITY", "WIKI REVIEWER", "REVIEWER", "VERIFIER", "RELEASER", "INGESTER", "LINTER")
                     if f"You are the {r}" in system)
         step = sum(isinstance(m, AIMessage) for m in messages)
         if role == "WIKI REVIEWER":
