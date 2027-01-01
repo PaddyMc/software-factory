@@ -2591,3 +2591,206 @@ def test_the_factory_ops_skill_covers_web_access():
         "the factory-ops skill doesn't cover reading a task's web requests"
     assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
         ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+
+
+# The knowledge crew (wiki-t07): the factory's own docs describe the shipped wiki — architecture's
+# `## The knowledge crew` section with the three layers, the crew, the check, the standing PR, the
+# reading and the `wiki_untouched` gate, reference's configuration, commands, page format and
+# troubleshooting rows, README's state paths, NEXT.md's item 4, the factory-ops skill, the agents
+# section, and this task's session log entry.
+
+
+def test_the_docs_describe_the_knowledge_crew():
+    """The factory's own docs describe the knowledge crew. docs/architecture.md gains a
+    `## The knowledge crew` section covering the three layers (sources, the wiki, the schema), the
+    ingester, the linter and the wiki reviewer, the wiki check, the standing PR, how task agents
+    read the wiki (from the base commit, the index and their role page) and the `wiki_untouched`
+    gate; its Components and Roles mention the crew; its Known limitations say the wiki lags the
+    code until a lint runs and the standing PR merges, and that the injected pages cost tokens on
+    every step. NEXT.md marks item 4 done through the knowledge crew, linking
+    docs/architecture.md#the-knowledge-crew."""
+    repo = PACKAGE.parent
+
+    # ------------------------------------------------------- `## The knowledge crew`
+    crew = _section(_doc("architecture.md"), "## The knowledge crew")
+    assert re.search(r"layers?", crew, re.I), \
+        "`## The knowledge crew` doesn't describe the three layers"
+    for layer in ("sources", "wiki", "schema"):
+        assert re.search(rf"\b{layer}\b", crew, re.I), \
+            f"`## The knowledge crew` doesn't describe the {layer} layer"
+    for member in ("ingester", "linter"):
+        assert re.search(rf"\b{member}\b", crew), \
+            f"`## The knowledge crew` doesn't name the {member}"
+    assert re.search(r"wiki reviewer|wiki[-_]review", crew), \
+        "`## The knowledge crew` doesn't name the wiki reviewer"
+    assert any(re.search(r"check", l, re.I) and re.search(r"wiki|page", l, re.I)
+               for l in crew.splitlines()), \
+        "`## The knowledge crew` doesn't cover the wiki check"
+    assert re.search(r"standing PR", crew, re.I), \
+        "`## The knowledge crew` doesn't cover the standing PR"
+    assert re.search(r"task agents?|agents? read", crew, re.I), \
+        "`## The knowledge crew` doesn't say how task agents read the wiki"
+    assert re.search(r"base commit|base.s SHA", crew, re.I), \
+        "`## The knowledge crew` doesn't say the pages agents read come from the base commit"
+    assert re.search(r"index", crew, re.I), \
+        "`## The knowledge crew` doesn't say agents read the index"
+    assert re.search(r"role pages?|roles/", crew, re.I), \
+        "`## The knowledge crew` doesn't say agents read their role page"
+    assert "wiki_untouched" in crew, \
+        "`## The knowledge crew` doesn't cover the `wiki_untouched` gate"
+
+    # ------------------------------------- Components and Roles mention the crew too
+    components = _section(_doc("architecture.md"), "## Components")
+    assert re.search(r"wiki", components, re.I), \
+        "the Components section doesn't mention the wiki"
+    roles = _section(_doc("architecture.md"), "### Roles")
+    for member in ("ingester", "linter"):
+        assert re.search(rf"\b{member}\b", roles), \
+            f"the Roles section doesn't mention the {member}"
+    assert re.search(r"wiki reviewer|wiki[-_]review", roles), \
+        "the Roles section doesn't mention the wiki reviewer"
+
+    # ----------------------------------------------------------- Known limitations
+    known = _section(_doc("architecture.md"), "## Known limitations and next steps")
+    wiki_limits = [l for l in known.splitlines() if re.search(r"wiki|crew", l, re.I)]
+    assert wiki_limits, "Known limitations says nothing about the wiki"
+    assert any(re.search(r"lag|behind|stale", l, re.I) and re.search(r"lint", l, re.I)
+               and re.search(r"standing", l, re.I) and re.search(r"merge", l, re.I)
+               for l in wiki_limits), \
+        "Known limitations doesn't say the wiki lags the code until a lint runs and the standing PR merges"
+    assert any(re.search(r"token", l, re.I) and re.search(r"step", l, re.I)
+               and re.search(r"page|wiki|inject", l, re.I) for l in wiki_limits), \
+        "Known limitations doesn't say the injected pages cost tokens on every step"
+
+    # ------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    item_rows = [line for line in nxt.splitlines()
+                 if line.startswith("|") and re.match(r"\| (?:✓ \| )?4[. |]", line)
+                 and "feedback" in line]
+    assert item_rows, "NEXT.md's table has no item 4 row (learn from feedback)"
+    assert item_rows[0].startswith("| ✓ |"), "NEXT.md's item 4 isn't marked done in its table"
+    assert "architecture.md#the-knowledge-crew" in item_rows[0], \
+        "the done item doesn't link docs/architecture.md#the-knowledge-crew"
+    item = _section(nxt, "## 4. Learn from feedback")
+    assert re.search(r"\b[Dd]one\b|shipped|landed", item), \
+        "NEXT.md's item 4 section doesn't say it is done"
+    assert "architecture.md#the-knowledge-crew" in item, \
+        "NEXT.md's item 4 section doesn't link docs/architecture.md#the-knowledge-crew"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-wiki-t07.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-wiki-t07.md)"
+
+
+def test_reference_documents_the_wiki():
+    """docs/reference.md documents the wiki: the `wiki` configuration key, `factory init --wiki`,
+    the `factory wiki check`, `ingest`, `lint` and `status` commands with every flag, the page
+    format and its caps, the `ingest`, `lint` and `wiki_review` keys for `models` and `max_steps`,
+    `factory prompt` for the crew's roles, the `wiki_untouched` gate, and troubleshooting for a
+    refused or rejected ingest, a rebase conflict on the standing branch and a task that fails
+    `wiki_untouched`. README.md's `Where things live` lists the crew's worktree, transcripts
+    and log."""
+    repo = PACKAGE.parent
+    ref = _doc("reference.md")
+
+    # ------------------------------------------ the `wiki` key, and `factory init --wiki`
+    configure = _section(ref, "## Configure a project")
+    table = _table(configure)
+    _row(table, "wiki")                                    # the knowledge crew's directory
+    init = _section(ref, "## `factory init`")
+    assert "--wiki" in init, "the `factory init` section doesn't document `--wiki`"
+    assert any(l.startswith("| `factory init") and "--wiki" in l for l in ref.splitlines()), \
+        "the Commands table's `factory init` row doesn't list `--wiki`"
+
+    # --------------------------------------------- the wiki commands, with every flag
+    def documented(command, flags):
+        rows = [l for l in ref.splitlines() if f"`{command}" in l]
+        assert rows, f"reference.md doesn't document `{command}`"
+        for flag in flags:
+            assert flag in rows[0], f"`{command}` documentation doesn't cover {flag}"
+
+    documented("factory wiki check", ["--ref"])
+    documented("factory wiki ingest", ["--base", "--model", "--limit", "--no-pr"])
+    documented("factory wiki lint", ["--base", "--model", "--no-pr", "--max-pages"])
+    documented("factory wiki status", [])
+
+    # ------------------------------------------------ the page format and its caps
+    wiki_lines = [l for l in ref.splitlines() if re.search(r"wiki|page", l, re.I)]
+    assert any(re.search(r"front[ -]?matter", l, re.I) for l in wiki_lines), \
+        "reference.md doesn't document the page's frontmatter"
+    for key in ("title", "kind", "sources", "verified"):
+        assert any(re.search(rf"\b{key}\b", l) for l in wiki_lines), \
+            f"the documented page format doesn't cover the `{key}` frontmatter key"
+    for cap, what in ((r"8[,.]?000", "index"), (r"3[,.]?000", "role page"),
+                      (r"20[,.]?000", "page")):
+        assert any(re.search(cap, l) and re.search(what, l, re.I) for l in wiki_lines), \
+            f"the documented caps don't give the {what} cap"
+
+    # ------------------------- the crew's `models` and `max_steps` keys, and `factory prompt`
+    for key in ("models", "max_steps"):
+        row = _row(table, key)
+        for role in ("ingest", "lint", "wiki_review"):
+            assert role in row, f"the `{key}` row doesn't document the crew's `{role}` key"
+    for role in ("ingest", "lint", "wiki_review"):
+        assert any("prompt" in l and role in l for l in ref.splitlines()), \
+            f"reference.md doesn't document `factory prompt` for the crew's `{role}` role"
+
+    # ------------------------------------------------------------- the gate list
+    gate_lines = [l for l in ref.splitlines() if "wiki_untouched" in l]
+    assert gate_lines, "reference.md never names the `wiki_untouched` gate"
+    assert any(re.search(r"gate", l, re.I) for l in gate_lines), \
+        "the `wiki_untouched` mention isn't documented as a gate"
+
+    # ----------------------------------------------------------------- troubleshooting
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any(re.search(r"refus|reject", r, re.I) and re.search(r"ingest", r, re.I)
+               and re.search(r"wiki", r, re.I) for r in trouble), \
+        "Troubleshooting has no row for a refused or rejected ingest"
+    assert any(re.search(r"conflict", r, re.I)
+               and re.search(r"rebas|standing|factory-wiki", r, re.I) for r in trouble), \
+        "Troubleshooting has no row for a rebase conflict on the standing branch"
+    assert any("wiki_untouched" in r for r in trouble), \
+        "Troubleshooting has no row for a task that fails the `wiki_untouched` gate"
+
+    # ------------------------------------------------------------------ README.md
+    where = _section((repo / "README.md").read_text(), "## Where things live")
+    for path in ("worktrees/factory-wiki", "transcripts/wiki/", "logs/wiki.log"):
+        assert path in where, f"README's Where things live doesn't list {path}"
+
+
+def test_the_factory_ops_skill_and_agents_section_cover_the_wiki():
+    """The factory-ops skill answers how to start and maintain the wiki — `factory init --wiki`,
+    `factory wiki ingest`, `lint` and `status` — and how to review the standing PR, with SKILL.md
+    naming the wiki commands where it lists them. The shipped agents section says the knowledge
+    crew keeps the wiki and that task agents can't edit it. The changed skill is installed at
+    .claude/skills/factory-ops/ (as test_this_repository_uses_the_factory_it_ships also requires)."""
+    repo = PACKAGE.parent
+    skill_dir = PACKAGE / "templates/skills/factory-ops"
+    skill = (skill_dir / "SKILL.md").read_text()
+    references = "\n".join(p.read_text() for p in sorted((skill_dir / "references").glob("*.md")))
+    everything = skill + "\n" + references
+    for command in ("init --wiki", "wiki ingest", "wiki lint", "wiki status"):
+        assert command in everything, \
+            f"the factory-ops skill doesn't cover `{command}`"
+    assert re.search(r"wiki\s+lint", skill), \
+        "the factory-ops SKILL.md doesn't name `factory wiki lint` where it lists commands"
+    assert re.search(r"standing PR|factory-wiki", everything), \
+        "the factory-ops skill doesn't cover the standing PR"
+    assert any(re.search(r"standing", l, re.I)
+               and re.search(r"review|read|inspect|check|diff|look", l, re.I)
+               for l in everything.splitlines()), \
+        "the factory-ops skill doesn't say how to review the standing PR"
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
+
+    section = (PACKAGE / "templates/agents-section.md").read_text()
+    assert "knowledge crew" in section, \
+        "the agents section doesn't mention the knowledge crew"
+    crew_lines = [l for l in section.splitlines() if re.search(r"knowledge crew|wiki", l, re.I)]
+    assert any(re.search(r"knowledge crew", l, re.I) and re.search(r"wiki", l, re.I)
+               for l in crew_lines), \
+        "the agents section doesn't say the knowledge crew keeps the wiki"
+    assert any(re.search(r"task|agent", l, re.I)
+               and re.search(r"never|don.t|cannot|can.t", l, re.I)
+               and re.search(r"edit|write|touch", l, re.I) for l in crew_lines), \
+        "the agents section doesn't say task agents can't edit the wiki"
