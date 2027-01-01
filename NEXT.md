@@ -38,6 +38,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | 31. [Nothing checks a release end to end with real models](docs/architecture.md#the-tag-gate) | Done: [The tag gate](docs/architecture.md#the-tag-gate) — real models build, land and promote the three-task notes project, then hidden checks run on the promoted head | — | — |
 | ✓ | 32 | Land doesn't say what it needs from you. Done: [Shared land state](docs/architecture.md#shared-land-state) records each handoff and its next step for the terminal, web page and every machine running land ([plan](docs/plans/land-handoffs.md)) | — | — |
 | 33 | `factory status` and `factory web` are hard to read, repeat themselves, and disagree about what needs you. Planned: [polish](docs/plans/polish.md) | medium | 20 (`thought-timeline-t03`), 32 (shipped) |
+| 36 | Nothing deploys what the factory builds: after a promotion, publishing and updating servers is done by hand. Planned: [app-deploy](docs/plans/app-deploy.md) | large | 26, 31 (shipped), 33 |
 
 ## 1. Act on human PR review comments
 
@@ -424,3 +425,15 @@ The [compact-status plan](docs/plans/compact-status.md) builds on the shipped we
 - One board model decides what needs you, what is running, what is landing and what is next, for the terminal and the web page.
 - `factory status` and `factory top` share one layout: what needs you first, each with the command that fixes it, and one line per open plan.
 - The web page keeps its dark look and loses what repeats: two pages in the navigation, three lights in the header, errors in one sentence. The [mockups](docs/design/webui/README.md) and the stylesheet are done; the tasks move one page at a time.
+
+## 36. Nothing deploys what the factory builds
+
+**Gap.** The factory takes work to the release branch and stops. Publishing a package, updating servers or sending a build to a store is done by hand, differently in every project, and nobody checks whether a release needs something special, such as new servers that can't read the old data. `factory deploy` exists, but it builds a machine for the worker.
+
+**Plan.** [docs/plans/app-deploy.md](docs/plans/app-deploy.md) (planned 2027-01-01, tasks `app-deploy-t01`…`t14`, after [polish](docs/plans/polish.md) and [wiki](docs/plans/wiki.md)):
+- A repository lists its apps. Each has its own written instructions, credentials and checks, so a library, a web service and a mobile app can live together.
+- `factory deploy` runs a flow for each app that changed: a planner, a deploy agent on staging, checks the factory runs itself, and a reviewer. Then it waits for you.
+- `factory deploy --approve APP` takes that exact commit to production, and `--rollback APP` undoes it the way its plan says.
+- Only the deploy agent holds credentials, for one environment at a time, and never production's before you approve.
+- The command that builds a worker machine becomes `factory devbox`.
+- Starting deploys automatically, more environments, and limiting which hosts a deploy can reach stay open.
