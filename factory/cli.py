@@ -2134,6 +2134,12 @@ def cmd_wiki_ingest(a) -> int:
                   limit=a.limit)
 
 
+def cmd_wiki_lint(a) -> int:
+    from .wiki_lint import lint
+    return lint(repo_root(), factory_home(), base=a.base, model=a.model, no_pr=a.no_pr,
+                max_pages=a.max_pages)
+
+
 def cmd_wiki_status(a) -> int:
     from .wiki_ingest import status
     return status(repo_root(), factory_home())
@@ -2397,6 +2403,15 @@ def main(argv: list[str] | None = None) -> int:
                    help="commit locally from the base tip without pushing or opening a PR")
     s.add_argument("paths", nargs="*", metavar="SOURCE", help="repository paths or task:<id> sources")
     s.set_defaults(fn=cmd_wiki_ingest)
+    s = wiki_sub.add_parser("lint", help="re-check wiki errors and stale pages in the standing wiki PR")
+    s.add_argument("--base", help=("base branch or commit; a SHA targets the configured trunk for the PR "
+                                   "(default: the configured trunk or current branch)"))
+    s.add_argument("--model", help="linter model override")
+    s.add_argument("--no-pr", action="store_true",
+                   help="commit locally from the base tip without pushing or opening a PR")
+    s.add_argument("--max-pages", type=int, default=15,
+                   help="maximum stale pages per lint, stalest first (default: 15)")
+    s.set_defaults(fn=cmd_wiki_lint)
     s = wiki_sub.add_parser("status", help="show the standing PR, pending tasks, stale pages, and recent runs")
     s.set_defaults(fn=cmd_wiki_status)
 
