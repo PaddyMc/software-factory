@@ -53,6 +53,46 @@ Plain `factory status` prints **Needs you** first, with each reason and the exac
 - **Branches:** runs branch from and target origin's copy of `trunk:` (the checkout's current branch by default; `--base` overrides). Each run reads contracts from the checkout's working tree when it starts, uncommitted edits included.
 - **Settings:** the gates, plans location, models and step limits come from `.factory/config.yaml`, always read from the main checkout. A repository can replace a role's prompt with `.factory/agents/<planner|tester|builder|reviewer|security|verifier|selector|lander>.md`.
 
+## Turn web access on, and read a task's web requests
+
+Web access is off by default, and enabling it never opens the sandbox's network. In
+`.factory/config.yaml`, configure the optional search engine and put `web: true` only on the plan,
+test or build steps that should have it:
+
+```yaml
+web:
+  allow: []                            # optional host allow list; block: [] takes URL prefixes too
+  max_fetches: 20
+  max_searches: 10
+  search:
+    engine: searxng                    # or brave, exa, tavily; keys stay in the factory's environment
+    url: http://127.0.0.1:8888         # SearXNG only; omit search for fetch-only access
+flows:
+  default:
+    - {kind: plan, web: true}
+    - {kind: build, web: true}
+    - review
+```
+
+A step with `web: true` gets `web_fetch`, plus `web_search` when `web.search` is configured. SearXNG
+must be running with its JSON format enabled before `factory run`; see
+`docs/reference.md#searxng-setup`. Fetches still refuse private addresses, the repository's own
+remote, disallowed hosts and oversized or non-text content. Do not troubleshoot a refusal by
+passing `--network`: the request belongs to the factory, not the sandbox. A plan step can also use
+`shell: readonly` for a shell in a read-only, offline copy of the worktree.
+
+To see what an agent requested, read the `web` events in its transcript:
+
+```bash
+factory transcript TASK --full                       # latest run: URLs, queries, status and refusals
+factory transcript TASK --step build --all --full    # every build attempt
+factory trace TASK                                    # web fetches, searches, refusals and bytes
+```
+
+The event names the tool, requested URL or query and engine; a fetch also records its final URL,
+status, bytes and refusal, and a search records kept and dropped results. Use these records to tell
+a policy refusal from an unreachable engine or an HTTP error.
+
 ## Requests and answers
 
 | The user asks | Answer |

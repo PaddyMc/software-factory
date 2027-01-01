@@ -52,8 +52,9 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `unit_tests` | `[]` | Commands for the `unit_tests` gate |
 | `lockfiles` | common lockfiles | Files the `diff` gate notes when they change |
 | `security` | — | Any mapping, including `{}`, enables the `secrets` and `guarded_paths` gates in every flow. `security.guarded_paths` (`[]`) adds globs to the guarded CI, factory, skill, guidance and lockfile defaults; `security.allow_secrets` (`[]`) names paths whose credential-pattern matches are counted but do not fail; `security.threat_model` (none) is a repository-relative Markdown file read from the main checkout into each security step's prompt (capped at 8,000 characters). A missing configured threat-model file refuses the run before any work |
-| `dependency_sources` | cargo registry and git sources, rustup toolchains | Directories the agents' file tools may also read, by absolute path (never write) |
+| `dependency_sources` | cargo registry and git sources, rustup toolchains | Directories the agents' file tools may also read, by absolute path (never write). Entries may start with `{root}` for the main checkout and contain globs; each matching directory is included, and an unmatched glob is ignored |
 | `test_paths` | `[]` | Globs where a `test` step may write, in the syntax of `plans` and `exclude`; required by a flow with a test step (`factory run` refuses without it) |
+| `web` | — | Web tools for steps with `web: true`; see [Web access](architecture.md#web-access). `web.allow` (`[]`) and `web.block` (`[]`) are host globs, and block entries may also be URL prefixes; `web.max_fetches` (`20`) and `web.max_searches` (`10`) are per-agent-run limits; `web.search.engine` (none) is `searxng`, `brave`, `exa` or `tavily`, and `web.search.url` is required for `searxng` only. The other engines need `BRAVE_API_KEY`, `EXA_API_KEY` or `TAVILY_API_KEY` in the factory's environment. See [SearXNG setup](#searxng-setup) |
 | `flow` | `default` | The flow `factory run` uses; `factory run --flow` overrides it per run. It is required whenever `flows:` is set. Without `flows:`, `default` is the fallback build → review → gates flow |
 | `plan_flows` | `{}` | A map from plan file name (without `.md`) to a configured flow, giving each plan its own flow. It overrides `flow` for that plan; a run's or worker's `--flow` overrides both |
 | `deploy.provider` | `hetzner` | Required in a `deploy:` block, and the only supported provider |
@@ -64,7 +65,7 @@ Codex links are also added when re-running `factory init` in a repository initia
 | `deploy.ssh_key` | `~/.ssh/id_ed25519.pub` | Public key allowed to log in as `factory` |
 | `deploy.ssh_from` | `["0.0.0.0/0", "::/0"]` | CIDRs allowed to reach TCP 22. The default allows anywhere; narrow it to your own addresses |
 | `deploy.engine` | first of `terraform` and `tofu` on `PATH` | Provisioner to run; an explicit value must be `terraform` or `tofu` |
-| `flows` | — | Named agent flows: name → ordered step list, with no flows added by the config loader. `default` and `strict` are ordinary names that may be defined, changed or omitted. Without this key, the only configured flow is the fallback `default`: build → review → gates. A step is a kind string (`plan`, `test`, `build`, `review`, `security`, `verify`, `gates`) or a mapping with `kind` and optional `name`, `model`, `max_steps`, `loop`, `prove` and `candidates`. Exactly one gates step; one is inserted after the last review or security (else build) step when omitted |
+| `flows` | — | Named agent flows: name → ordered step list, with no flows added by the config loader. `default` and `strict` are ordinary names that may be defined, changed or omitted. Without this key, the only configured flow is the fallback `default`: build → review → gates. A step is a kind string (`plan`, `test`, `build`, `review`, `security`, `verify`, `gates`) or a mapping with `kind` and optional `name`, `model`, `max_steps`, `loop`, `prove`, `candidates`, `web` and `shell`. Exactly one gates step; one is inserted after the last review or security (else build) step when omitted |
 | `models` | `{}` | Model per step kind (`plan`, `test`, `build`, `review`, `security`, `verify`), the candidates `select` role, the `land` role and the `release` role, e.g. `{review: "anthropic:claude-…"}`; over the prompt's frontmatter |
 | `max_steps` | `{}` | Model calls per agent run, per step kind (`plan`, `test`, `build`, `review`, `security`, `verify`), the candidates `select` role, the `land` role and the `release` role; over the prompt's frontmatter |
 | `denied_commands` | `[]` | Extra regexes the agents' `run` tool refuses, matched anywhere in the command. Built in: git push/commit/reset…, `sudo`, `gh`, `terraform apply/destroy` and `factory`, matched only where the shell runs a command, so a heredoc body, a quoted string or a path that mentions one is allowed |
@@ -107,6 +108,13 @@ flows:
 Steps follow `[plan]? [test]? build+ (review | security | gates)* [verify]?`. There is at most one test step, directly before the first build step; it needs non-empty `test_paths`. In `lean`, `careful`, `default-trim` and `test-first`, a gates step is inserted after the last review; `gates-first` places it explicitly. Custom steps can set their own prompt, model and step limit as described under [Agent flows](architecture.md#agent-flows).
 
 A step mapping also takes **`loop`**, a list containing any of `trim`, `map`, `nudge` and `resume` once each. The first three work on any agent step: `trim` caps reads and clears old tool results, `map` adds a repository map and spec references, and `nudge` warns near the step limit and about repeated edits or failures, and tells a tester that has written nothing by 40% of its limit to start. `resume` is valid only on build steps and carries the conversation into later attempts. **`prove`** is a boolean valid only on review steps: with `prove: true`, the reviewer gets sandboxed `run`, and CHANGES needs a reproduced failure or a `[scope]` blocker or major. Kind **`test`** runs the tester once before the builds; its tests are committed, red-checked and locked. Kind **`security`** adds a read-only security reviewer after the builds: a finding blocks only when critical/high severity, high confidence and a non-empty Exploit line coincide, while lower-threshold findings go to the PR without stopping the run.
+
+A step mapping can also set **`web: true`** on a plan, test or build step: that step gets
+`web_fetch`, and `web_search` when `web.search` is configured. The factory makes the requests on the
+host, so the sandbox stays offline; the refusals and limits are under
+[Web access](architecture.md#web-access). **`shell: readonly`** is valid on a plan step only: the
+planner gets `run` in a read-only copy of the worktree with no network, and every other tool becomes
+read-only. Both are off when absent; `web` is a boolean and `shell` takes only `readonly`.
 
 **Build candidates:** a build step mapping can set `candidates` (an integer from 2 to 5): the first
 attempt of a fresh build builds that many candidates, each in its own worktree, and the gates judge
@@ -179,6 +187,22 @@ e2e:
 unit_tests: ["cargo test --workspace --exclude my-e2e"]
 ```
 
+**Installed dependency sources.** `dependency_sources` entries may start with **`{root}`**, the
+main checkout (not the task worktree), and may contain **globs**; a leading `~/` expands to the
+user's home. An entry with a glob contributes each matching directory, in sorted order, and
+a glob that matches nothing contributes nothing rather than failing. This makes an installed
+virtualenv's version-exact sources readable:
+
+```yaml
+dependency_sources:
+  - "{root}/.venv/lib/python*/site-packages"
+  - "~/.cargo/registry/src"
+```
+
+Sources stay read-only and are reached by absolute path through `read_file` and `grep`. With
+`shell: readonly`, the project rules also name the checkout's `.venv/bin/python` when it exists, so
+a planner can run `python -c "import pkg; help(pkg.name)"` without writing.
+
 **A Python project:**
 
 ```yaml
@@ -196,6 +220,52 @@ sandbox:
   env: {UV_CACHE_DIR: "{cache}/uv"}
   offline_env: {UV_OFFLINE: "1"}
 ```
+
+---
+
+### SearXNG setup
+
+[SearXNG](https://docs.searxng.org/) is the keyless search backend: run an instance the factory host
+can reach, enable its JSON format, and point `web.search` at it. For a local throwaway instance:
+
+```bash
+docker run -d --name searxng -p 127.0.0.1:8888:8080 searxng/searxng:latest
+```
+
+In that instance's `settings.yml`, enable JSON and switch off the limiter that otherwise rejects
+non-browser requests (the volume `-v "$PWD/searxng:/etc/searxng"` mounts a local configuration
+directory):
+
+```yaml
+server:
+  limiter: false
+search:
+  formats:
+    - html
+    - json
+```
+
+Then configure and enable a step:
+
+```yaml
+web:
+  search:
+    engine: searxng
+    url: http://127.0.0.1:8888
+flows:
+  default:
+    - {kind: plan, web: true}
+    - {kind: build, web: true}
+    - review
+```
+
+The URL is a **search endpoint**, not a page the fetch policy retrieves: a loopback SearXNG is
+allowed, while `web_fetch` still refuses private and loopback targets. `factory run` probes the
+configured SearXNG once before starting and fails with `SearXNG is unreachable at URL` when nothing
+answers, so a down instance fails the run rather than silently removing search. Start the container
+before the run, or remove `web.search` to leave fetch-only web access. Brave, Exa and Tavily instead
+take their key from the factory process's environment; see the `web` row above and
+[Troubleshooting](#troubleshooting).
 
 ---
 
@@ -682,6 +752,10 @@ Each keeps their own board; GitHub is what they share. `factory sync && factory 
 | `⚠ stopped: step limit` in the log | The agent used `max_steps`. Raise it with `max_steps: {ROLE: N}` in `.factory/config.yaml`, or narrow the task. A review that stops there without a verdict gets one more call, without tools, for its final review (`nudge: verdict` in the log) |
 | `factory prompt` or the run log prints `⚠ <step>'s prompt has no VERDICT: line; every review will count as CHANGES` | A custom review prompt without `VERDICT: APPROVE` and `VERDICT: CHANGES` lines fails safe to CHANGES, so every attempt is spent. Add the verdict lines to `.factory/agents/<step>.md` (or its kind's override) |
 | Gates fail on network or dependency fetches | The sandbox is offline. Fetch dependencies first, or pass `--network` for tasks that download |
+| `web_fetch` returns `refused: …` | Read the reason in the transcript's `web` event: the URL or a redirect may be non-public, the repository's remote, outside `web.allow` or on `web.block`, a non-text content type, over the byte or redirect cap, or past `web.max_fetches`. Change the URL or the policy; do not open the sandbox network to work around a refusal |
+| `web search uses brave: set BRAVE_API_KEY` (or `EXA_API_KEY` / `TAVILY_API_KEY`) | Export the named key in the environment of the factory process, not the sandbox or the repository. SearXNG needs no key |
+| `SearXNG is unreachable at URL` | The pre-run probe got no response from `web.search.url`. Start or expose the SearXNG instance, check that the factory host can reach it and that its settings enable the JSON format, then rerun; see [SearXNG setup](#searxng-setup) |
+| `refused: search limit (N) reached` or `refused: fetch limit (N) reached` | The agent used this run's `web.max_searches` or `web.max_fetches` allowance. Raise the limit deliberately, narrow the task's research, or continue without more web requests; the counters reset for a new agent run |
 | A tool is "not found" inside the sandbox | It lives under `$HOME`, which is hidden. Add its directory to `sandbox.ro_binds` and `sandbox.path` |
 | `set OPENROUTER_API_KEY first` | Export the key for the providers the roles use (`factory run` lists them) |
 | A push or `gh` call fails with 403 or `Permission denied` while a token is set | The token can't do it. Give it the permissions under [Credentials](#credentials), or unset `GITHUB_TOKEN`/`GH_TOKEN` to use your gh login |
