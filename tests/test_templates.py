@@ -114,6 +114,14 @@ def test_the_config_template_documents_trunk_and_land(initialised, capsys):
     assert "trunk:" in out and "land:" in out
 
 
+def test_the_config_template_documents_the_wiki():
+    """`wiki` ships commented out, naming the directory the knowledge crew keeps (wiki-t01), so a
+    fresh `factory init` leaves the wiki off."""
+    text = (PACKAGE / "templates" / "config.yaml").read_text()
+    assert not re.search(r"^wiki:", text, re.M)          # nothing uncommented: off by default
+    assert re.search(r"^# wiki: docs/wiki\b", text, re.M)   # the directory to copy
+
+
 def test_the_section_goes_to_the_guidance_file_agents_read(fresh):
     (fresh / "CLAUDE.md").write_text("# Mine\n")
     assert main(["init", "--no-skills"]) == 0

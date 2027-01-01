@@ -138,6 +138,7 @@ class Config:
     test_paths: tuple[str, ...] = ()             # globs a test step may write (e.g. "tests/**")
     guidance: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")   # the first that exists joins every agent's prompt
     session_log: str | None = None               # e.g. "docs/sessions": every task adds <dir>/<today>-<task id>.md
+    wiki: str | None = None                      # repository-relative wiki directory; unset leaves it off
     e2e: E2E | None = None
     security: SecurityConfig | None = None       # absent, no security gates run
     unit_tests: tuple[str, ...] = ()             # commands for the unit_tests gate
@@ -232,6 +233,12 @@ def parse(data: dict | None, default_name: str = "default") -> Config:
     for key in ("home", "session_log", "trunk"):
         if d.get(key) is not None:
             kw[key] = str(d[key])
+    if d.get("wiki") is not None:
+        wiki = d["wiki"]
+        if (not isinstance(wiki, str) or not wiki or Path(wiki).is_absolute()
+                or ".." in Path(wiki).parts):
+            raise ConfigError("wiki must be a repository-relative directory")
+        kw["wiki"] = wiki
     for key in ("plans", "exclude", "test_paths", "guidance", "unit_tests", "lockfiles", "denied_commands",
                 "dependency_sources"):
         v = _strs(d, key, CONFIG_PATH)

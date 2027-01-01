@@ -205,6 +205,16 @@ def test_dependency_sources_expand_root_and_globs(tmp_path):
         guard.readable("/opt/factory/example/__init__.py")
 
 
+def test_wiki_is_an_optional_directory_key(tmp_path):
+    """`wiki` (wiki-t01) names the directory the knowledge crew keeps, repository-relative and
+    unset — off — by default: a project without it never gets a wiki."""
+    assert C.parse({}).wiki is None and C.parse({"session_log": "docs/sessions"}).wiki is None
+    assert C.parse({"wiki": "docs/wiki"}).wiki == "docs/wiki"
+    (tmp_path / ".factory").mkdir()
+    (tmp_path / ".factory/config.yaml").write_text("wiki: notes/wiki\n")
+    assert C.load(tmp_path).wiki == "notes/wiki"
+
+
 def test_project_rules_name_sources_and_the_interpreter(tmp_path):
     """The project rules list the dependency source directories that exist under the main
     checkout, and a step with `shell: readonly` names the checkout's interpreter
