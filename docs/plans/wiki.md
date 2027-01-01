@@ -504,7 +504,7 @@ The repository configures no `e2e` gate. `test_wiki_reading.py`, `test_wiki_inge
   - [web-tools](web-tools.md). `wiki-t01` depends on `web-tools-t03` and `wiki-t07` on `web-tools-t05`: that plan changes the same `agents.py`, `config.py` and docs, and its `web_search` is what the crew's out-of-scope web search during lint would use.
   - [agent-flows](agent-flows.md), through measure. wiki-t02 adds its block where `LangChainRoles.step` builds each step's prompt, and picks the role page by the step's kind.
   - [pr-review-rework](pr-review-rework.md), merged. t04's briefs read the `human_review` runs from its t04.
-- **Required by:** nothing planned. `factory bench` (NEXT.md item 3), when it's planned, could replay tasks with and without the wiki.
+- **Required by:** [app-deploy](app-deploy.md). `app-deploy-t01` waits for `wiki-t07`, which edits the same docs and skill. `factory bench` (NEXT.md item 3), when it's planned, could replay tasks with and without the wiki.
 - **Related:** The [factory specification](factory-spec.md) defines shipped behavior for implementers. The wiki maintains repository knowledge from task history. The two workstreams have independent deliverables.
 
 ## Notes / Out of Scope
