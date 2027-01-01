@@ -280,9 +280,9 @@ The ingester adds knowledge from one source at a time, the linter repairs the wh
 
 ### factory wiki check
 
-`factory wiki check [--ref COMMIT] [--base DIR]`
+`factory wiki check [--ref COMMIT]`
 
-Run the deterministic page and freshness checks on the Markdown files in the working tree; this command calls no model. By default it reads the configured `wiki:` directory, while `--base DIR` reads pages from `DIR` instead, such as a resolved worktree's wiki directory. It validates frontmatter, page kinds, source and commit existence, relative links, exact index coverage, log headings and size caps.
+Run the deterministic page and freshness checks on the Markdown files in the working tree's configured `wiki:` directory; this command calls no model. It validates frontmatter, page kinds, source and commit existence, relative links, exact index coverage, log headings and size caps.
 
 `--ref COMMIT` (default: the checkout's current `HEAD`) bounds source existence and staleness: the checker resolves cited paths at that commit and reports pages whose sources changed after their `verified` commit. It does **not** load the wiki pages themselves from `COMMIT`.
 
@@ -316,7 +316,7 @@ Check the whole wiki and, when needed, give the linter its structural errors and
 
 `factory wiki status`
 
-Print the `factory-wiki` PR URL (or that none is open), merged tasks still awaiting ingestion, the current stale-page count and the last ten ingest/lint runs with their outcomes and reports. This command has no flags and starts no model run.
+Print the `factory-wiki` PR URL (or that none is open), merged tasks still awaiting ingestion, the current stale-page count and the last ten ingest/lint runs with their outcomes and costs. This command has no flags and starts no model run.
 
 ### Standing PR and task reads
 
@@ -470,7 +470,7 @@ Use `factory init --no-skills` to skip the skills, and `factory init --force` to
 |---|---|
 | `factory init [--force] [--no-skills] [--session-log DIR \| --no-session-log] [--wiki DIR]` | Set the repository up: config, skills, session log, starter plan, guidance section, and the opt-in knowledge wiki with `--wiki DIR` (for example, `--wiki docs/wiki`) |
 | `factory config` | Print the effective project settings, the state directory and the GitHub identity |
-| `factory wiki check [--ref COMMIT] [--base DIR]` | Mechanically validate working-tree wiki pages from the configured directory or `DIR`; use `COMMIT` (default `HEAD`) for source existence and staleness. No model run; stale pages alone exit 0. See [Repository wiki](#repository-wiki) |
+| `factory wiki check [--ref COMMIT]` | Mechanically validate working-tree pages in the configured wiki directory; use `COMMIT` (default `HEAD`) for source existence and staleness. No model run; stale pages alone exit 0. See [Repository wiki](#repository-wiki) |
 | `factory wiki ingest [PATH\|task:ID …] [--base REF] [--model MODEL] [--no-pr] [--limit N]` | Ingest repository sources or merged task briefs, one job per source; without sources, select up to 10 pending merged tasks |
 | `factory wiki lint [--base REF] [--model MODEL] [--no-pr] [--max-pages N]` | Repair structural errors and stale wiki pages; cap the stale pages at 15 per run by default, stalest first |
 | `factory wiki status` | Show the standing wiki PR, pending merged tasks, stale-page count and recent crew runs |
@@ -798,7 +798,7 @@ Each keeps their own board; GitHub is what they share. `factory sync && factory 
 | Symptom | Cause, and what to do |
 |---|---|
 | A wiki ingest is `refused`, or the wiki reviewer rejects it | Run `factory wiki status`, then read `$FACTORY_HOME/logs/wiki.log` and the relevant `ingest` or `wiki_review` transcript under `$FACTORY_HOME/transcripts/wiki/`. Correct an invalid source or address the page/citation findings and re-run the ingest. A refused job has committed and pushed nothing |
-| A rebase conflict on the `factory-wiki` standing branch | The crew stopped before its agent ran and left the branch and PR unchanged. Resolve the rebase against the requested base in a separate worktree, preserving both source-backed changes. From the main checkout, run `factory wiki check --base <worktree>/<wiki-dir> --ref <base>` so it checks the resolved worktree's pages, push the resolved branch with a lease, and re-run the ingest or lint. Never delete pages just to evade the conflict or hand-edit `SCHEMA.md` |
+| A rebase conflict on the `factory-wiki` standing branch | The crew stopped before its agent ran and left the branch and PR unchanged. Resolve the rebase against the requested base in a separate worktree, preserving both source-backed changes. Push the resolved branch with a lease, then re-run the ingest or lint; its normal worktree check validates the resolved pages before review. Never delete pages just to evade the conflict or hand-edit `SCHEMA.md` |
 | A task fails the `wiki_untouched` gate | The candidate edited the configured wiki, which only the knowledge crew maintains. Revert the task's paths named by the gate and rerun the task's gates; make the durable knowledge change separately with `factory wiki ingest` or `factory wiki lint`, then review the standing PR |
 | `… which the factory refuses; run it by hand` | The contract's verification runs a denied command. Do the task by hand, or `--skip-gates verification` |
 | `.factory/config.yaml: unknown key …` | A typo in the config; `factory config` shows what was understood |

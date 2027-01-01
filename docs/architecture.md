@@ -1136,7 +1136,7 @@ The **wiki reviewer** (`wiki_review`) is the crew's independent, read-only revie
 
 ### The wiki check and standing PR
 
-`factory wiki check` is a mechanical check with no model in the loop. It validates frontmatter, page kinds, source and commit existence, local links, exact index coverage, log headings and the schema's caps. It also compares each page's `verified` commit with the requested ref: commits that subsequently changed a cited source make the page stale. Crew jobs run the same check against uncommitted worktree pages before review and again before commit.
+`factory wiki check` is a mechanical check with no model in the loop. It validates frontmatter, page kinds, source and commit existence, local links, exact index coverage, log headings and the schema's caps. It also compares each page's `verified` commit with the requested ref: commits that subsequently changed a cited source make the page stale. Crew jobs run the same check against uncommitted worktree pages before review and commit.
 
 Accepted work is committed on the repository's `factory-wiki` branch in the crew's own worktree. With a standing PR open, the next job rebases that branch onto the requested base and adds to the same PR; otherwise it starts at the base. A successful job pushes with a lease and opens or updates the **standing PR**, whose body lists updates and stale pages. The human reviews that diff and merges it. A rebase conflict stops the job before an agent runs and leaves the branch and PR unchanged. `--no-pr` keeps the accepted commit local instead of pushing it.
 

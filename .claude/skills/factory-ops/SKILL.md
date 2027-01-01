@@ -62,7 +62,7 @@ factory init --wiki docs/wiki                            # start the wiki
 factory wiki ingest [PATH|task:ID ...] [--base REF] [--limit N]
 factory wiki lint [--base REF] [--model MODEL] [--no-pr] [--max-pages N]
 factory wiki status                                      # standing PR, pending sources, stale pages
-factory wiki check [--ref COMMIT] [--base DIR]            # deterministic format/freshness check
+factory wiki check [--ref COMMIT]                           # deterministic format/freshness check
 ```
 
 An accepted ingest or lint updates the `factory-wiki` standing branch and its PR. Run `factory wiki status` to get the PR URL, then review the PR's **Updates**, **Stale pages**, page diff, sources, `verified` commits and log entry; the human merges it. Later crew runs add to that PR until it merges. See `references/wiki.md` for source selection, flags, failure recovery and the human review.
