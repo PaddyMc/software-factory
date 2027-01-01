@@ -1633,14 +1633,18 @@ def test_docs_describe_land_handoffs():
     assert "refs/factory/land" in land_row \
            or (re.search(r"shared", land_row, re.I) and re.search(r"record", land_row, re.I)), \
         "the `factory land` row doesn't mention land's shared records"
-    assert re.search(r"\bland", status_row), \
-        "the `factory status` row doesn't mention the land lines"
+    assert re.search(r"Needs you", status_row) and re.search(r"land|Landing", status_row), \
+        "the `factory status` row doesn't describe the new plain view"
+    assert "done:" not in status_row and "hidden" not in status_row, \
+        "the `factory status` row still describes the done: or hidden lines"
     assert "## land" in show_row, \
         "the `factory show` row doesn't mention its `## land` section"
 
     trouble = _table(_section(ref, "## Troubleshooting"))
-    assert any(re.search(r"land on .*stopped", row) for row in trouble), \
-        "no troubleshooting row for `land on HOST: stopped`"
+    assert any(re.search(r"stopped", row) and re.search(r"land", row, re.I) for row in trouble), \
+        "no troubleshooting row for a stopped landing"
+    assert not any(re.search(r"land on .*in `factory status`", row) for row in trouble), \
+        "a troubleshooting row still describes the old land-on status line"
     assert any("factory: needs you" in row for row in trouble), \
         "no troubleshooting row for a PR labelled `factory: needs you`"
     assert any("refs/factory" in row for row in trouble), \
@@ -1686,6 +1690,18 @@ def test_docs_describe_land_handoffs():
         "the what-land-needs answer doesn't point at the web page's Needs you"
     assert "factory: needs you" in row, \
         "the what-land-needs answer doesn't name the `factory: needs you` label"
+
+    # the new plain output: the README, the board-reads chapter and both copies of the skill
+    # describe it, and none keeps the done: or hidden lines the old listing printed
+    whole_readme = (repo / "README.md").read_text()
+    for doc, what in ((ref, "the reference"), (whole_readme, "the README"),
+                      (board, "the board-reads chapter"), (skill, "the factory-ops skill")):
+        assert re.search(r"[Nn]eeds you", doc), f"{what} doesn't describe the new plain status"
+        assert "done:" not in doc, f"{what} still describes the done: line"
+        assert "hidden line" not in doc and not re.search(r"tasks? hidden", doc), \
+            f"{what} still describes the hidden line"
+    assert "one group for finished plans" not in skill, \
+        "the factory-ops skill still describes the old plain listing"
 
     # -------------------------------------------------------------------------- NEXT.md
     nxt = (repo / "NEXT.md").read_text()

@@ -717,7 +717,7 @@ def test_conflicting_pr_is_resolved_by_the_builder_then_reviewed_and_gated(facto
     assert main(["status", "--refresh"]) == 0
     captured = capsys.readouterr()
     assert "demo-t01: conflicts with main (`factory run demo-t01` resolves them)" in captured.err
-    assert "≠" in captured.out and "1 conflict" in captured.out
+    assert "≠" in captured.out and "Conflicts with main" in captured.out
     assert open_db(home).task("demo-t01")["status"] == "conflict"
 
     plays = scripts(review_verdicts=["APPROVE"])
@@ -951,7 +951,8 @@ def test_a_stacked_pr_merged_into_its_merged_dependency_is_not_merged_and_replay
     captured = capsys.readouterr()
     assert "demo-t02: not merged: https://github.test/pr/2 merged into factory/demo-t01 after the PR of " \
            "factory/demo-t01 had merged or closed, so its changes never reached main" in captured.err
-    assert "1/2 merged · 1 conflict" in captured.out
+    assert re.search(r"demo\s+■≠\s+1 of 2", captured.out)   # the plan line keeps the marks
+    assert "Conflicts with main" in captured.out
     db = open_db(home)
     assert db.task("demo-t01")["status"] == "merged"
     row = db.task("demo-t02")
@@ -1162,7 +1163,7 @@ def test_failing_ci_is_fixed_on_the_pr_branch_then_reviewed_and_gated(factory_re
     assert main(["status", "--refresh"]) == 0
     captured = capsys.readouterr()
     assert "demo-t01: CI fails (factory / rust fmt) (`factory run demo-t01` fixes it)" in captured.err
-    assert "!" in captured.out and "1 CI failing" in captured.out
+    assert "!" in captured.out and "CI fails on its head: factory / rust fmt" in captured.out
     assert open_db(home).task("demo-t01")["status"] == "ci_failed"
 
     plays = scripts(review_verdicts=["APPROVE"])
@@ -1302,7 +1303,7 @@ def test_a_review_requesting_changes_marks_the_task_on_refresh(factory_repo, hom
     assert main(["status", "--refresh"]) == 0
     captured = capsys.readouterr()
     assert "demo-t01: changes requested by @alice (`factory run demo-t01` addresses them)" in captured.err
-    assert "↺" in captured.out and "1 changes requested" in captured.out
+    assert "↺" in captured.out and "A review requests changes (@alice)" in captured.out
     row = db.task("demo-t01")
     assert row["status"] == "changes_requested"
     assert "@alice" in row["note"] and "`factory run demo-t01`" in row["note"]

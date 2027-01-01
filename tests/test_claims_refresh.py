@@ -406,7 +406,8 @@ def test_readiness_names_the_board_holding_a_claim(factory_repo, home, fake_gh, 
     live = f"claimed on {block['host']} since {str(block['since'])[11:16]} UTC: {claim.url}"
     assert db.readiness("demo-t01") == live
     main(["status"])
-    assert live in capsys.readouterr().out
+    out = capsys.readouterr().out                  # the live claim puts the task under Running
+    assert "Running  1" in out and "  ▶ demo-t01" in out
     main(["top", "demo", "--once"])
     assert live in capsys.readouterr().out
     assert live in _task_row(_get(App(home, factory_repo), "/plans/demo")[2], "demo-t01")
@@ -419,7 +420,8 @@ def test_readiness_names_the_board_holding_a_claim(factory_repo, home, fake_gh, 
     silent = f"claim on {block['host']} silent since {beat[11:16]} UTC; a run takes it over"
     assert db.readiness("demo-t01") == silent
     main(["status"])
-    assert silent in capsys.readouterr().out
+    out = capsys.readouterr().out                  # a silent claim no longer runs the task
+    assert "  ▶ demo-t01" not in out and "    demo-t01" in out
 
     # a claim this board holds is not recorded
     _github_says(fake_gh, "factory/demo-t01", body=_claim_line({**block, "board": claims.board_id(home)}))
