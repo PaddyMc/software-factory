@@ -1,15 +1,17 @@
 """`factory status`, `factory show` and `--json` once `land:` is configured
 (docs/plans/land-handoffs.md#design).
 
-Every board refresh fetches land's shared records into its cache, so plain `factory status` can
-say what each land concluded: after the worker's line one line per cached instance that ran in the
-last 24 hours, and, when anything needs you, a needs-you section before the plans — the board's
-own cases first, then one block per task whose record is `you`, in plan order. A PR task's line
-ends with its record's state, `factory show` adds a `## land` section, and `factory status --json`
-carries the record in its row. Without `land:` configured nothing changes, even when the board's
-cache already holds records. The boards are built like tests/test_web_land.py's boards, their
-snapshots cached through `landstate.cache` or fetched from the bare origin the `repo` fixture
-pushes to, and read back through `main(["status"|"show", ...])`, as the CLI does.
+Every board refresh fetches land's shared records into its cache. Plain `factory status` prints
+the board's view: the worker and land lights with the spend, then Needs you, Running, Landing,
+Next and one line per open plan. A stopped landing is one two-line Needs you entry with its
+command; plain status prints no per-instance `land on HOST` lines. `factory status PLAN` and
+`factory status -v` keep those instance lines, their needs-you section and open-PR task rows
+ending with the record's state. `factory show` adds a `## land` section, and
+`factory status --json` carries the record in its row. Without `land:` configured the view has no
+land light or shared-record entries, even when the board's cache already holds records. The boards are built
+like tests/test_web_land.py's boards, their snapshots cached through `landstate.cache` or fetched
+from the bare origin the `repo` fixture pushes to, and read back through
+`main(["status"|"show", ...])`, as the CLI does.
 """
 
 import dataclasses
@@ -68,6 +70,8 @@ def _task_line(out, task_id):
 
 def _land_lines(out):
     """The status output's land-instance lines, in print order."""
+    if isinstance(out, list):
+        return [line for line in out if line.startswith("land on ")]
     return [l for l in out.splitlines() if l.startswith("land on ")]
 
 
@@ -107,7 +111,7 @@ def test_refresh_caches_every_lands_records(home, land_repo, fake_gh, monkeypatc
     assert main(["status", "--refresh"]) == 0
     assert len(fetches) == 1 and len(caches) == 1        # one fetch and one cache per refresh
     assert states_at_fetch == ["failed"]                 # ...after the rest of the reconciliation
-    assert "land on devbox" in capsys.readouterr().out   # the cache the status then reads
+    assert "land ● on" in capsys.readouterr().out       # the cache the status then reads
 
     def state():
         db = open_db(home)
@@ -148,19 +152,18 @@ def test_refresh_caches_every_lands_records(home, land_repo, fake_gh, monkeypatc
 # ----------------------------------------------------------------- status's land lines
 
 def test_status_starts_with_a_line_per_land(home, land_repo, capsys):
-    """With land: configured, status prints after the worker's line one line per cached instance
-    that ran in the last 24 hours — watching, one pass, or stopped, each with the trunk and how
-    long ago the board fetched — and says no land has shared before any fetch."""
+    """With land: configured, the status header's land light reads the cached instances: no land
+    has shared its state yet is `off`, and a watching one turns it `on` — plain status prints no
+    line per instance, so their hosts and their stops stay out of it."""
     db = _board(home, [_contract("demo-t01"), _contract("demo-t02")])
     db.close()
     _worker(home)
 
     assert main(["status"]) == 0
     out = capsys.readouterr().out
-    lines = out.splitlines()
-    assert lines[0].startswith("worker: pid")                        # the worker's line, when there is one
-    assert lines[1] == "land: no land has shared its state with this board"
-    assert next(i for i, l in enumerate(lines) if l.startswith("demo ")) > 1   # the plans come later
+    assert "worker ● up" in out                        # the worker light heads the view
+    assert "land ○ off" in out                         # no land has shared its state yet
+    assert _land_lines(out.splitlines()) == []         # plain status prints no line per instance
 
     watching = _instance("devbox", "devbox", checked=-30)
     one_pass = dataclasses.replace(_instance("laptop", "laptop", checked=-120), watching=False)
@@ -174,30 +177,20 @@ def test_status_starts_with_a_line_per_land(home, land_repo, capsys):
 
     assert main(["status"]) == 0
     out = capsys.readouterr().out
-    land = _land_lines(out)
-    assert len(land) == 3 and "ancient" not in out    # an instance that last ran 3 days ago gets no line
     lines = out.splitlines()
-    assert lines[0].startswith("worker: pid")
-    assert land == lines[1:4]                         # right after the worker's line
-    assert next(i for i, l in enumerate(lines) if l.startswith("demo ")) > 3
-    trunk_and_fresh = rf" · {TRUNK} green at {TRUNK_SHA[:7]}\S* · fetched \S+ ago$"
-    assert re.fullmatch(rf"land on devbox: watching, last pass \d+s ago" + trunk_and_fresh,
-                        next(l for l in land if l.startswith("land on devbox")))
-    assert re.fullmatch(r"land on laptop: one pass 2m\d*s? ago" + trunk_and_fresh,
-                        next(l for l in land if l.startswith("land on laptop")))
-    stopped_line = next(l for l in land if l.startswith("land on board"))
-    assert (f"land on board: stopped " in stopped_line
-            and stopped.stopped_at[11:16] in stopped_line
-            and "PipelineError: git worktree add failed" in stopped_line)
-    assert re.search(trunk_and_fresh, stopped_line)
+    assert "land ● on" in out and "land ○ off" not in out    # the light reads the cache
+    assert _land_lines(lines) == []                          # still no line per instance
+    for host in ("devbox", "laptop", "board", "ancient"):    # not even the stopped one's error
+        assert host not in out
+    assert "git worktree add failed" not in out
 
 
 # ----------------------------------------------------------------- the needs-you section
 
 def test_status_lists_what_needs_you_before_the_plans(home, land_repo, capsys):
-    """When anything needs you, the land lines are followed by `needs you:` — the board's own
-    cases first, then one block per task whose record is `you`, in plan order — and nothing extra
-    is printed when nothing needs you."""
+    """When anything needs you, the section holds the board's own cases first, then one entry
+    per task whose record is `you`, in plan order — and nothing extra is printed when nothing
+    needs you."""
     you1 = _record("demo-t01", H1, "you", "protected_path", pr_url=PR[1],
                    path=".github/workflows/ci.yml", blocks=("demo-t03",))
     you2 = _record("demo-t02", H2, "you", "review", pr_url=PR[2], logins="alice")
@@ -206,7 +199,7 @@ def test_status_lists_what_needs_you_before_the_plans(home, land_repo, capsys):
                     failed=(("fmt", "https://github.test/checks/11"),),
                     commit="HEAD is #166 (demo-t01), landed by factory land")
     stopped = _instance("laptop", "laptop", checked=-3 * 3600 + 30, stopped_at=_now(-3 * 3600),
-                       stop_reason="PipelineError: git worktree add failed")
+                        stop_reason="PipelineError: git worktree add failed")
     db = _open_prs(home, [("demo-t01", "pr_open", PR[1], H1),
                           ("demo-t02", "pr_open", PR[2], H2),
                           ("demo-t03", "pr_open", PR[3], H3)])
@@ -217,22 +210,21 @@ def test_status_lists_what_needs_you_before_the_plans(home, land_repo, capsys):
     assert main(["status"]) == 0
     out = capsys.readouterr().out
     lines = out.splitlines()
-    land_at = [i for i, l in enumerate(lines) if l.startswith("land on ")]
-    assert land_at, "status prints one line per cached land instance"
-    assert lines[land_at[-1] + 1] == "needs you:"             # the land lines are followed by it
-    plans_at = next(i for i, l in enumerate(lines) if i > land_at[-1] and l.startswith("demo "))
-    section = "\n".join(lines[land_at[-1] + 1:plans_at])
     cases = handoff.board_cases([red, stopped], 3, dt.datetime.now(dt.timezone.utc))
     assert [c[0] for c in cases] == ["trunk_red", "land_stopped"]   # the fixture, as the board sees it
-    at_task = section.index("NEEDS YOU demo-t01")
-    for code, reason, next_step in cases:                     # the board's own cases come first
-        assert reason in section and next_step in section
-        assert section.index(reason) < at_task
-    for you, pr in ((you1, PR[1]), (you2, PR[2])):             # the blocks handoff.render returns
-        for line in handoff.render(you, pr):
-            assert re.search(rf"^\s*{re.escape(line)}$", out, re.M)
-    assert (section.index("NEEDS YOU demo-t01") < section.index("NEEDS YOU demo-t02"))  # in plan order
-    assert waits3.reason not in section     # a PR land is handling is not a need-you row
+    at = lines.index("Needs you  3")
+    section = lines[at:lines.index("Landing  1")]
+    flat = " ".join(l.strip() for l in section)
+    assert section[1].startswith("  ✗ trunk")              # the board's own case comes first
+    for code, reason, next_step in cases[:1]:              # its reason and its next step
+        assert reason in flat and next_step in flat
+    assert flat.index("trunk") < flat.index("demo-t01") < flat.index("demo-t02")  # then the records
+    assert "It changes .github/workflows/ci.yml" in flat   # you1's reason
+    assert "Review #1 and merge it on GitHub, or close it." in flat
+    assert "Holds up: demo-t03" in flat
+    assert "alice requested changes." in flat and "run factory run demo-t02" in flat
+    assert waits3.reason not in section     # a PR land is handling is in Landing, not a need
+    assert "  ◆ demo-t03" in out
 
     # nothing needs you: a green land and no `you` records, and no section is printed at all
     db = open_db(home)
@@ -244,15 +236,16 @@ def test_status_lists_what_needs_you_before_the_plans(home, land_repo, capsys):
     db.close()
     assert main(["status"]) == 0
     out = capsys.readouterr().out
-    assert "needs you:" not in out and "NEEDS YOU" not in out
+    assert "Nothing needs you." in out and "Needs you" not in out
 
 
 # ----------------------------------------------------------------- PR task lines
 
 def test_pr_task_lines_show_their_record(home, land_repo, capsys):
-    """A pr_open, conflict, ci_failed or changes_requested task's line ends with its PR URL and
-    its record's state — needs you: REASON, blocked by TASK_ID, land: fixing…, land: ready or
-    land: REASON — and a task without a current record keeps today's line."""
+    """Each task with a current record shows it: a `you` record is a Needs you entry with its
+    reason and next step, and a blocked, fixing, waits or ready one is a Landing line with its
+    number and, when it is blocked, the task it waits for; a task without a current record, or
+    with one for another head, keeps today's marks."""
     you = _record("demo-t01", H1, "you", "protected_path", pr_url=PR[1],
                   path=".github/workflows/ci.yml")
     blocked = _record("demo-t02", H2, "blocked", "blocked", pr_url=PR[2],
@@ -278,15 +271,18 @@ def test_pr_task_lines_show_their_record(home, land_repo, capsys):
 
     assert main(["status"]) == 0
     out = capsys.readouterr().out
-    assert _task_line(out, "demo-t01").endswith(f"{PR[1]} · needs you: {you.reason}")
-    assert _task_line(out, "demo-t02").endswith(f"{PR[2]} · blocked by demo-t01")
-    line = _task_line(out, "demo-t03")
-    assert line.endswith(f"{PR[3]} · land: {fixing.reason}") or f"{PR[3]} · land: fixing" in line
-    line = _task_line(out, "demo-t04")
-    assert line.endswith(f"{PR[4]} · land: ready") or line.endswith(f"{PR[4]} · land: {ready.reason}")
-    assert _task_line(out, "demo-t05").endswith(f"{PR[5]} · land: {waits.reason}")
-    assert _task_line(out, "demo-t06").endswith(PR[6])   # no record: the line is as today's
-    assert _task_line(out, "demo-t07").endswith(PR[7])   # a record for another head is not current
+    flat = " ".join(l.strip() for l in out.splitlines())
+    flat = " ".join(flat.split())  # column padding is not part of the content assertions
+    # a `you` record: one Needs you entry, with its reason and its next step
+    assert "◆ demo-t01 It changes .github/workflows/ci.yml" in flat
+    assert "Review #1 and merge it on GitHub, or close it." in flat
+    # blocked, fixing, waits and ready records: Landing lines with their numbers
+    assert "◆ demo-t02 #2 https://github.test/pr/2 after demo-t01" in flat
+    assert "◆ demo-t03 #3 https://github.test/pr/3 Factory land is fixing CI on this PR." in flat
+    assert "◆ demo-t04 #4 https://github.test/pr/4 Every gate passed. Merging is your approval." in flat
+    assert "◆ demo-t05 #5 https://github.test/pr/5 CI is running (2 of 5 checks pending)." in flat
+    # a task without a record, and a record for another head, change nothing in the view
+    assert "demo-t06" not in out and "demo-t07" not in out
 
 
 # ----------------------------------------------------------------- factory show
@@ -358,8 +354,9 @@ def test_json_rows_carry_the_land_record(home, land_repo, capsys):
 # ----------------------------------------------------------------- without land: configured
 
 def test_status_without_land_is_unchanged(home, repo, monkeypatch, capsys):
-    """Without land: configured, status, show and --json stay exactly today's output, even when
-    the board's cache already holds records that would be current."""
+    """Without land: configured, plain status prints the view with no land light and reads no
+    record, so an open PR is only your merge to approve; show and --json stay exactly today's
+    output, even when the board's cache already holds records that would be current."""
     you = _record("demo-t01", H1, "you", "protected_path", pr_url=PR[1],
                   path=".github/workflows/ci.yml")
     db = _open_prs(home, [("demo-t01", "pr_open", PR[1], H1), ("demo-t02", "queued", None, None)])
@@ -376,9 +373,10 @@ def test_status_without_land_is_unchanged(home, repo, monkeypatch, capsys):
 
     assert main(["status"]) == 0
     out = capsys.readouterr().out
-    assert "land on " not in out and "no land has shared" not in out
-    assert "needs you:" not in out and "NEEDS YOU" not in out and "devbox" not in out
-    assert _task_line(out, "demo-t01").endswith(PR[1])   # the PR line is as today's
+    assert not re.search(r"land [●○✗]", out)              # no land light and no land lines
+    assert "devbox" not in out and you.reason not in out   # the cached record is not read
+    assert "Every gate passed. Merging is your approval." in out
+    assert "Review and merge pull request #1." in out     # the open PR is yours to merge
 
     assert main(["show", "demo-t01"]) == 0
     out = capsys.readouterr().out

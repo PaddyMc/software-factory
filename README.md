@@ -44,7 +44,7 @@ uv sync                         # or cargo fetch, npm ci, …: the sandbox is of
 
 factory validate-plan           # check the contracts
 factory sync                    # load them into the db
-factory status                  # compact board: work that needs attention, with full plan counters
+factory status                  # what needs you, running and next work, then open plans
 factory status -v               # every plan and task (also --verbose)
 
 factory run <plan>              # every task in a plan, one PR each (a plan's file name or path)
@@ -53,7 +53,7 @@ factory top                     # live dashboard, in another terminal
 factory web                     # the board as a page on 127.0.0.1:8765, with a button per command
 ```
 
-Plain `factory status` lists running, ready, PR-bearing and problem tasks, and keeps queued tasks with live or silent claims visible even when their dependencies are unmet. Merged, held and merely waiting rows are counted in a closing hidden line, with wholly finished plans grouped on one `done:` line. Use `-v` or `--verbose` for the full board; `factory status <plan>` always prints the full selected plan, even when finished. `--json` emits every selected row without text lines in either mode.
+Plain `factory status` starts with **Needs you**, giving each reason and the command to resolve it (including `factory run <task-id>` for a failed task without a PR). **Running**, **Landing** (with `land:` configured), **Next** and **Plans** follow, with one progress line per open plan. A stopped lander is one two-line Needs you entry ending in `factory land --watch`. An empty board says `No tasks yet.` and points to `factory sync`. Use `factory status --no-color` or `NO_COLOR=1` to suppress colours and hyperlinks; redirected output has neither. Use `-v` or `--verbose` for the full board; `factory status <plan>` always prints the full selected plan, even when finished. `--json` emits every selected row without text lines in either mode.
 
 `factory web` opens a page that says what needs you, where every button runs the `factory` command you'd type ([the web page](docs/reference.md#the-web-page)); `factory stop <task>` stops one running task.
 
@@ -231,7 +231,7 @@ factory land --watch
 
 A watcher polls every 120 seconds by default (`--poll SECONDS` changes this), and only one `factory land` process can run on a board. Each ready head needs green PR checks, a gate pass at that head, and the read-only lander's `VERDICT: MERGE`. High-risk contracts and changes to `.factory/`, `.github/` or guidance files stay with a human. A `HOLD` goes back for rework up to `land.max_holds`; see [Landing on the trunk](docs/architecture.md#landing-on-the-trunk) for all readiness rules.
 
-**Several machines can run `factory land` against one repository.** They share each PR's handoff, their instance state and the hold/fix caps through the git refs under `refs/factory/land`; each board's refresh caches those records. When land **needs you**, run `factory status --refresh`: its `land on HOST` lines show each land's freshness and its **needs you** section gives the reason and next step. The web page's **Needs you** section shows the same records, and the PR carries a `factory: needs you` label and a land comment with the `do:` instruction. `factory show TASK` has the full record under `## land`.
+**Several machines can run `factory land` against one repository.** They share each PR's handoff, their instance state and the hold/fix caps through the git refs under `refs/factory/land`; each board's refresh caches those records. When land **needs you**, run `factory status --refresh`: the terminal's **Needs you** section gives each reason with its exact command, and **Landing** lists the other PRs in flight. The web page's **Needs you** section shows the same records, and the PR carries a `factory: needs you` label and a land comment with the `do:` instruction. `factory show TASK` has the full record under `## land`.
 
 Land fixes **conflicts, failing CI and its own HOLDs** by itself: it starts background `fixer → gates → fix-review` runs on the existing PRs, then lands a fixed head only after fresh CI, gates and lander review. A PR that is merely behind the trunk gets a no-agent replay instead. `land.max_fixes` (default **2** per fresh build) and `land.max_holds` (default **2**) bound automatic rework; `land.fix_max_cost` (default **3 USD per fix**) bounds its spend and `land.fix_parallel` (default **2**) bounds concurrent fix children. Human review requests, someone else's push and a PR at either rework cap still wait for a person. The fixer and fix reviewer spend from the **same `OPENROUTER_API_KEY`** and credits as the factory's other model calls; no extra key or service is needed. See [Fixes](docs/architecture.md#fixes) for the flow and handoff rules.
 

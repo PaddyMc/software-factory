@@ -283,13 +283,15 @@ def _plan_lines(plans: list[board.Plan], ready: set[str], style: Style) -> list[
 
 
 def _view(b: board.Board, style: Style, name: str, now: dt.datetime, *,
-          top: bool = False, interval: float = 2) -> str:
+          top: bool = False, interval: float = 2, empty: bool = False) -> str:
     blocks = [_header(b, style, name, now)]
     if b.needs:
         needs = [f"Needs you  {len(b.needs)}"]
         for need in b.needs:
             needs.extend(_need_lines(need, style, now))
         blocks.append(needs)
+    elif empty:
+        blocks.append(["No tasks yet.", "Run factory sync to load the plans."])
     else:
         blocks.append(["Nothing needs you."])
     if b.running:
@@ -329,9 +331,9 @@ def _ago_seconds(now: dt.datetime, seconds: int) -> str:
 
 
 def status_view(b: board.Board, style: Style, *, name: str = "software-factory",
-                now: dt.datetime | None = None) -> str:
+                now: dt.datetime | None = None, empty: bool = False) -> str:
     now = now or dt.datetime.now(dt.timezone.utc)
-    return _view(b, style, name, now)
+    return _view(b, style, name, now, empty=empty)
 
 
 def top_view(b: board.Board, style: Style, *, name: str = "software-factory",

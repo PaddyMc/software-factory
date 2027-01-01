@@ -1,16 +1,14 @@
-"""`factory status`: the compact board and its full listings (compact-status-t01).
-
-Plain status keeps the worker line, prints each unfinished plan's unchanged summary over all its
-tasks and only the task lines that need attention — running or dead tasks, open, conflicting,
-CI-failing, reworked or failed PRs, and queued tasks a claim holds or whose dependencies are met —
-then groups the plans with only merged or abandoned tasks into one trailing `done:` line and
-closes with how many task lines it omitted. `factory status -v` (or `--verbose`) and a named plan
-keep the previous full listing; `--json` is untouched by both.
+"""Plain `factory status` prints the board's view: the worker light and the spend in the
+header, then what needs you with the command to run, running, landing, next, and one line per
+open plan (factory/terminal.py::status_view). `factory status PLAN` and `factory status -v`
+print one block per plan: the plan's summary, every task's row, then `done:` for finished
+plans; `factory status --json` prints one row per task.
 """
 
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -22,8 +20,6 @@ from factory.contracts import parse_text
 from factory.db import open_db
 
 from conftest import plan_text
-
-HIDDEN = " hidden (merged, held or waiting): factory status -v lists every task"
 
 
 @pytest.fixture(autouse=True)
@@ -164,8 +160,9 @@ def _plain(capsys, *args):
 
 
 def test_plain_status_lists_only_tasks_that_need_attention(home, tmp_path, monkeypatch, capsys):
-    # an empty board keeps its message
-    assert _plain(capsys) == ["no tasks yet — `factory sync` loads every contract from the plans"]
+    # an empty board says so, and names `factory sync`
+    out = _status(capsys)
+    assert "No tasks yet." in out and "factory sync" in out
     db = _zoo(home)
     # the fixtures the listing below turns on: a held row readiness calls ready, a claimed one
     # whose dependency is unmet
@@ -173,82 +170,94 @@ def test_plain_status_lists_only_tasks_that_need_attention(home, tmp_path, monke
     assert not db.ready("beta-t08") and not db.ready("beta-t09")
     _worker(home, os.getpid())
 
-    lines = _plain(capsys)
-    assert lines[0] == WORKER.format(pid=os.getpid())          # the worker line stays first
-    assert lines[1] == ALPHA_HEAD                              # the summary covers all of alpha's tasks
-    assert lines[2].startswith(_row("alpha-t01", "queued")) and "ready" in lines[2]
-    assert lines[3] == BETA_HEAD                               # ...and all of beta's, listed or not
-    rows = {l.split()[0]: l for l in lines if l.startswith("  ")}
-    assert list(rows) == ATTENTION                             # dependency order, beta-t09 before beta-t08
-    assert rows["beta-t01"].startswith(_row("beta-t01", "pr_open")) \
-        and "https://github.test/pr/1" in rows["beta-t01"]
-    assert rows["beta-t02"].startswith(_row("beta-t02", "conflict"))
-    assert rows["beta-t03"].startswith(_row("beta-t03", "ci_failed"))
-    assert rows["beta-t04"].startswith(_row("beta-t04", "changes_requested"))
-    assert rows["beta-t05"].startswith(_row("beta-t05", "failed")) and "gates failed" in rows["beta-t05"]
-    assert rows["beta-t06"].startswith(_row("beta-t06", "building"))
-    assert rows["beta-t07"].startswith(_row("beta-t07", "DEAD")) \
-        and "factory clean beta-t07" in rows["beta-t07"]
-    # claim details are kept, live and silent, even against unmet dependencies
-    assert "claimed on devbox-b since" in rows["beta-t08"] and "https://github.test/pr/9" in rows["beta-t08"]
-    assert "claim on devbox-b silent since" in rows["beta-t09"] and "a run takes it over" in rows["beta-t09"]
-
-    # merged, held and merely waiting rows are omitted — each counted once, in the last line
-    out = "\n".join(lines)
-    for tid in ("alpha-t02", "alpha-t03", "beta-t10", "beta-t11"):
+    # the plain view: the worker light in the header, then the board's sections
+    out = _status(capsys)
+    lines = out.splitlines()
+    assert re.search(r"worker ● up \d+[smhd]   \$0\.00 of \$20 today$", out, re.M)
+    # what needs you, one entry per task, each with the command to run
+    at = lines.index("Needs you  6")
+    needs = " ".join(l.strip() for l in lines[at:lines.index("Running  2")])
+    needs = " ".join(needs.split())  # column padding is not part of the content assertions
+    assert ("◆ beta-t01 Every gate passed. Merging is your approval. "
+            "Review and merge pull request #1.") in needs
+    assert "≠ beta-t02 Conflicts with its base run factory run beta-t02" in needs
+    assert "! beta-t03 CI fails on its head: rust fmt run factory run beta-t03" in needs
+    assert "↺ beta-t04 A review requests changes (@alice) run factory run beta-t04" in needs
+    assert "✗ beta-t05 Gates failed run factory run beta-t05" in needs
+    assert "✗ beta-t07 Its process ended without a result run factory status --refresh" in needs
+    # the two claims this board can see are running, even against an unmet dependency
+    assert "  ▶ beta-t06" in out and "  ▶ beta-t08" in out
+    # the one ready task
+    at = lines.index("Next  1")
+    assert lines[at + 1] == "    alpha-t01"
+    # one line per open plan, every task as a mark
+    at = lines.index("Plans  2 open, 0 finished")
+    assert any(re.fullmatch(r"    alpha\s+□·■\s+1 of 3", l) for l in lines[at:])
+    assert any(re.fullmatch(r"    beta\s+◆≠!↺✗▶▶–···\s+0 of 11", l) for l in lines[at:])
+    # merged, held and merely waiting tasks are marks only: their ids appear nowhere
+    for tid in ("alpha-t02", "alpha-t03", "beta-t09", "beta-t10", "beta-t11"):
         assert tid not in out
-    assert lines[-1] == f"4 tasks{HIDDEN}"
-    assert "done:" not in out                                  # no plan is finished
+    assert "done:" not in out and "hidden" not in out      # the done: and hidden lines are gone
+    assert not any(l.startswith("worker:") for l in lines)  # the worker: line is gone
+    assert lines[-1] == "factory status PLAN shows one plan, -v every task."
 
-    # one omitted task: the singular wording
+    # one plan, nothing needing attention: its ready task and its line
     solo = tmp_path / "solo-home"
     solo.mkdir()
     monkeypatch.setenv("FACTORY_HOME", str(solo))
     _board(solo, {"solo": _task("solo-t01") + _task("solo-t02", ["solo-t01"])})
-    lines = _plain(capsys)
-    assert lines[0] == "solo  ··  0/2 merged · 1 ready · 1 waiting"
-    assert lines[1].startswith(_row("solo-t01", "queued"))
-    assert lines[-1] == f"1 task{HIDDEN}" and len(lines) == 3
+    out = _status(capsys)
+    lines = out.splitlines()
+    assert "Nothing needs you." in out and "    solo-t01" in out
+    assert any(re.fullmatch(r"    solo\s+□·\s+0 of 2", l) for l in lines)
 
-    # a plan none of whose tasks qualify still prints its summary
+    # a plan none of whose tasks is ready still prints its line
     quiet = tmp_path / "quiet-home"
     quiet.mkdir()
     monkeypatch.setenv("FACTORY_HOME", str(quiet))
     _board(quiet, {"quiet": _task("quiet-t01", ["solo-t01"]) + _task("quiet-t02", ["solo-t01"])})
-    assert _plain(capsys) == ["quiet  ··  0/2 merged · 2 waiting", f"2 tasks{HIDDEN}"]
+    out = _status(capsys)
+    assert "Next" not in out                                  # nothing is ready
+    assert any(re.fullmatch(r"    quiet\s+··\s+0 of 2", l) for l in out.splitlines())
 
-    # nothing omitted: no hidden line at all
+    # one task, no omissions: no hidden line anywhere in the view
     only = tmp_path / "only-home"
     only.mkdir()
     monkeypatch.setenv("FACTORY_HOME", str(only))
     _board(only, {"only": _task("only-t01")})
-    lines = _plain(capsys)
-    assert lines[0] == "only  ·  0/1 merged · 1 ready" and lines[1].startswith(_row("only-t01", "queued"))
-    assert len(lines) == 2 and "hidden" not in "\n".join(lines)
+    out = _status(capsys)
+    assert "    only-t01" in out
+    assert any(re.fullmatch(r"    only\s+□\s+0 of 1", l) for l in out.splitlines())
+    assert "hidden" not in out
 
 
 def test_finished_plans_share_one_done_line(home, tmp_path, monkeypatch, capsys):
+    """Finished plans — every task merged or abandoned — share one count in the Plans heading and
+    get no line of their own, so their tasks appear only as marks; a plan with any unfinished
+    task keeps its line, and a board of only finished plans holds the count and nothing else."""
     db = _done_board(home)
     assert not db.ready("zz-t02")          # merged against an unmet dependency: done, never listed
 
-    lines = _plain(capsys)
-    assert lines[0] == "gamma  ··✓  1/3 merged · 1 ready · 1 waiting"
-    assert lines[1].startswith(_row("gamma-t01", "queued"))
-    assert lines[2] == "done: alpha, beta (2 plans)"          # name order, one trailing line
-    assert lines[3] == f"6 tasks{HIDDEN}"                    # finished plans' tasks count once too
-    assert len(lines) == 4
-    out = "\n".join(lines)
+    out = _status(capsys)
+    lines = out.splitlines()
+    assert "Nothing needs you." in out
+    assert "Next  1" in lines and lines[lines.index("Next  1") + 1] == "    gamma-t01"
+    at = lines.index("Plans  1 open, 2 finished")
+    assert any(re.fullmatch(r"    gamma\s+□·■\s+1 of 3", l) for l in lines[at:])  # the open plan
+    assert "done:" not in out                                        # the done: line is gone
     for tid in ("zz-t01", "zz-t02", "zz-t03", "aa-t01", "gamma-t02", "gamma-t03"):
-        assert tid not in out
-    assert not any(l.startswith(("alpha  ", "beta  ")) for l in lines)   # no group headers either
+        assert tid not in out                    # finished plans' tasks appear only as marks
+    assert not any(l.lstrip().startswith(("alpha ", "beta ")) for l in lines)  # no line per plan
 
-    # one finished plan on its own: the singular wording, nothing else to list
+    # one finished plan on its own: the count, and no plan line at all
     omega = tmp_path / "omega-home"
     omega.mkdir()
     monkeypatch.setenv("FACTORY_HOME", str(omega))
     _board(omega, {"omega": _task("omega-t01")})
     open_db(omega).update("omega-t01", status="merged")
-    assert _plain(capsys) == ["done: omega (1 plan)", f"1 task{HIDDEN}"]
+    out = _status(capsys)
+    assert "Plans  0 open, 1 finished" in out and "done:" not in out
+    assert "omega-t01" not in out and "omega " not in out
 
 
 def test_verbose_status_lists_every_task(home, tmp_path, monkeypatch, capsys):
@@ -263,11 +272,12 @@ def test_verbose_status_lists_every_task(home, tmp_path, monkeypatch, capsys):
     assert [l.split()[0] for l in lines if l.startswith("  ")] == EVERY
     assert "done:" not in verbose and "hidden" not in verbose
 
-    # plain status prints those task lines verbatim, and one done line for the finished plan
+    # plain status prints the same board as the view: its needs and its next, no done: line
     plain = _status(capsys)
-    assert all(l in lines for l in plain.splitlines() if l.startswith("  "))
-    assert "done: delta (1 plan)" in plain.splitlines()
-    assert plain.splitlines()[-1] == f"6 tasks{HIDDEN}"
+    assert "Needs you  6" in plain and "Running  2" in plain and "Next  1" in plain
+    assert "Plans  2 open, 1 finished" in plain
+    assert "done:" not in plain and "hidden" not in plain
+    assert "delta-t01" not in plain and "delta-t02" not in plain   # a finished plan is only a count
 
     # an empty board keeps its message under -v too
     empty = tmp_path / "empty-home"

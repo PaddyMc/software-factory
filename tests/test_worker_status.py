@@ -1,4 +1,5 @@
-"""The worker's line in `factory status`, `factory top` and on the web board (devbox-t05).
+"""The worker's light in `factory status`, and the worker's line under `factory top` and on
+the web board (devbox-t05).
 
 `$FACTORY_HOME/worker.json`, as `factory start` writes it (factory/worker.py):
 
@@ -14,13 +15,15 @@ with SPENT from DB.spent_today(), a dead pid as
 
     worker: pid PID is gone (last update HH:MM UTC); factory start starts a new one
 
-and None with no file or one it can't parse. `factory status` prints the line first,
-`factory top` sits it under its header, and the web board shows it above the plans.
+and None with no file or one it can't parse. `factory status` shows the worker as its header
+light — up with its age, stopped, or off — next to the spend, `factory top` sits the line
+under its header, and the web board shows it above the plans.
 """
 
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -80,9 +83,10 @@ def test_status_and_top_show_the_worker(home, tmp_path, monkeypatch, capsys):
     assert observe.worker_line(db, home) == line
 
     assert main(["status"]) == 0
-    out = capsys.readouterr().out.splitlines()
-    assert out[0] == line                          # printed first, before the plans
-    assert out[1].startswith("demo  ")
+    out = capsys.readouterr().out
+    # the worker light heads the view, with today's spend
+    assert re.search(r"worker ● up \d+[smhd]   \$6\.40 of \$20 today", out)
+    assert "Nothing needs you." in out and "Next  1" in out    # the board's sections follow
 
     screen = observe.render_top(db, home, width=200).splitlines()
     assert screen[0].startswith("factory ·")       # under `factory top`'s header
@@ -98,7 +102,7 @@ def test_a_dead_worker_is_shown_as_gone(home, capsys):
     assert observe.worker_line(db, home) == line
 
     assert main(["status"]) == 0
-    assert capsys.readouterr().out.splitlines()[0] == line
+    assert "worker ✗ stopped" in capsys.readouterr().out     # the light says the worker is gone
 
     screen = observe.render_top(db, home, width=200).splitlines()
     assert screen[0].startswith("factory ·")
@@ -112,5 +116,7 @@ def test_no_worker_means_no_line(home, capsys):
     assert observe.worker_line(db, home) is None          # one it can't parse
 
     assert main(["status"]) == 0
-    assert not any(l.startswith("worker:") for l in capsys.readouterr().out.splitlines())
+    out = capsys.readouterr().out
+    assert "worker ○ off" in out                   # the light is off with no worker at all
+    assert not any(l.startswith("worker:") for l in out.splitlines())
     assert "worker:" not in observe.render_top(db, home, width=200)

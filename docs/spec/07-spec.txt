@@ -28,7 +28,7 @@ underlying behavior is specified.
 | `factory prompt ROLE` | Print the selected role prompt, including a repository override when one exists. | `03-spec.txt`, agents and prompts |
 | `factory validate-plan [PLAN…]` | Parse the selected plans and report contract, dependency and flow-validation errors without running tasks. | `01-spec.txt`, plans and contracts |
 | `factory sync` | Parse configured plans and upsert their contracts on the local board. New tasks become `queued`; existing status and history are retained. Contracts no longer present are reported as orphaned, not deleted. | `01-spec.txt`; `02-spec.txt`, board/scheduling |
-| `factory status [PLAN] [-v\|--verbose]` | Print the compact stored board, the full board with `-v`/`--verbose`, or the full selected plan when named; JSON always contains every selected row. `--refresh` additionally reconciles GitHub and dead processes before display filtering. | Section 4; `06-spec.txt` for PR rework |
+| `factory status [PLAN] [-v\|--verbose] [--no-color]` | Print the stored Needs you / Running / Landing / Next / Plans view, the full board with `-v`/`--verbose`, or the full selected plan when named; JSON always contains every selected row. `--refresh` additionally reconciles GitHub and dead processes before display filtering. | Section 4; `06-spec.txt` for PR rework |
 | `factory land --dry-run` | Read the selected plans' open factory PRs and print whether each is ready or what it waits for, without changing the board or GitHub. | `docs/plans/land.md`; `factory/land.py:readiness` |
 | `factory promote [--dry-run]` | Open or update the single PR from the land trunk to its release branch, listing the tasks and other commits to promote. | `docs/plans/land.md`, promotion; `factory/promote.py` |
 | `factory tag-gate` | Build the disposable notes project through the factory, land its tasks, merge the promotion and score main with hidden checks under a spend cap. | `docs/plans/tag-gate.md`; `factory/tag_gate/run.py:main` |
@@ -86,26 +86,27 @@ connection mode. `factory top` and ordinary web page reads follow the same
 no-remote-refresh rule. A stale active row may therefore display `DEAD` without
 yet being changed to `failed`.
 
-The plain terminal listing is compact. It keeps the worker line first when
-present and each unfinished plan's existing summary, with counters over every
-task in that plan. Task lines retain their dependency order and format, but only
-dead processes, active runs, `pr_open`, `conflict`, `ci_failed`,
-`changes_requested` and `failed` rows, plus queued rows that are ready or carry
-a recorded claim, are listed. Live and silent claim details remain visible even
-when dependencies are unmet; readiness is checked only for queued rows and can
-never expose a merged or abandoned row.
+The plain terminal listing is `terminal.status_view` of the stored board, with
+or without `land:` configured. **Needs you** comes first: each entry gives the
+reason and puts the exact command to resolve it on the following line. In
+particular, a failed task without a pull request names `factory run TASK` and
+its id. A stopped lander appears once as one two-line entry whose reason is
+normalised to its first useful line and whose command is `factory land --watch`,
+regardless of how many lines its recorded error contains.
 
-Plans containing only merged or abandoned tasks have no separate summary: one
-trailing `done: NAME[, NAME…] (N plans)` line groups them in name order (with
-`1 plan` for one). Every omitted task is counted once in the final
-`N tasks hidden (merged, held or waiting): factory status -v lists every task`
-line, using `1 task hidden` for one and omitting the line when none are hidden.
-The `done:` line is omitted when there are no finished plans.
+**Running**, **Landing** (only with `land:` configured), **Next** and **Plans**
+follow in that order when they have content. Next lists ready queued tasks;
+Plans prints one progress line per open plan and a count of finished plans.
+With no needs, the first section says `Nothing needs you.` An entirely empty
+board instead says `No tasks yet.` and `Run factory sync to load the plans.`
 
-`-v` and `--verbose` print the previous full listing, including every plan and
-task, without either footer. A plan name or path always selects that full
-listing, even for a finished plan. `--json`, with or without `-v`, emits every
-selected row as JSON and no worker, plan, task, done or hidden text lines.
+Colour and pull-request hyperlinks require an ANSI-capable terminal. The
+`--no-color` flag and `NO_COLOR=1` disable both, and output that is not a
+terminal has no escape bytes. `-v` and `--verbose` print the previous full
+listing, including every plan and task. A plan name or path always selects that
+full listing, even for a finished plan. `--json`, with or without `-v`, emits
+every selected row as JSON without the terminal sections, preserving its
+`detail` and `land` fields.
 
 `factory status --refresh` is deliberately different. It may:
 
@@ -119,10 +120,10 @@ On a board with `land:` configured, that refresh also fetches land's shared
 records under `refs/factory/land` and caches every task and instance record,
 with the fetch time, after the reconciliation above. A failed fetch warns and
 leaves the previous cache unchanged. Plain `factory status`, `factory show`
-and the web page read only the cache for land state: status's land lines,
-needs-you section, task-line suffixes and JSON land objects, show's `## land`
-section, and the web page's banner, Needs you and Landing rows never trigger a
-git fetch or GitHub call of their own.
+and the web page read only the cache for land state: status's Needs you and
+Landing sections and JSON `land` objects, show's `## land` section, and the web
+page's banner, Needs you and Landing rows never trigger a git fetch or GitHub
+call of their own.
 
 `--json` changes presentation, not refresh semantics. An optional plan limits
 the displayed board rows; refresh reconciles the board before that display filter. The dead-process distinction is covered by

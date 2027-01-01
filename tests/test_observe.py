@@ -54,7 +54,9 @@ def test_dead_run_is_flagged_and_refresh_fails_it(home, monkeypatch, capsys):
     assert not pid_alive(db.task("demo-t01")["pid"])
     assert "DEAD: process" in observe.detail(db, db.task("demo-t01"))
     assert main(["status"]) == 0
-    assert "DEAD" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "  ✗ demo-t01" in out                  # the dead run is flagged under Needs you
+    assert "Its process ended without a result" in out and "run factory status --refresh" in out
     assert main(["status", "--refresh"]) == 0
     row = open_db(home).task("demo-t01")
     assert row["status"] == "failed" and "exited mid-run" in row["note"]
