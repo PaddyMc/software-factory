@@ -506,6 +506,7 @@ The repository configures no `e2e` gate. `test_wiki_reading.py`, `test_wiki_inge
   - [pr-review-rework](pr-review-rework.md), merged. t04's briefs read the `human_review` runs from its t04.
 - **Required by:** nothing planned. `factory bench` (NEXT.md item 3), when it's planned, could replay tasks with and without the wiki.
 - **Related:** The [factory specification](factory-spec.md) defines shipped behavior for implementers. The wiki maintains repository knowledge from task history. The two workstreams have independent deliverables.
+- **Shares files with:** [speed](speed.md) (`agents.py`, `db.py`, `gates.py`, `pipeline.py`, `stats.py`, `tools.py`), with no ordering.
 
 ## Notes / Out of Scope
 

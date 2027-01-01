@@ -367,6 +367,7 @@ A variant replaces strict only if its solved comparison is `better`, or `inconcl
   - [run-output](run-output.md): t01 waits for `run-output-t01`, which changes `run` and `git_diff` in `factory/tools.py` first. `web_fetch`'s read-on line should match its marker's wording.
 - **Required by:** [wiki](wiki.md): `wiki-t01` now waits for t03 and `wiki-t07` for t05, since wiki changes the same `agents.py`, `config.py` and docs. Its out-of-scope web search during lint can use `web_search` later.
 - **Related:** [factory-spec](factory-spec.md)'s chapter on authority and isolation describes the sandbox's network; once this plan lands, it should add the web tools and their refusals.
+- **Shares files with:** [speed](speed.md) (`agents.py`), with no ordering.
 
 ## Notes / Out of Scope
 
