@@ -773,7 +773,7 @@ This repository sets no `e2e`. The terminal tests run through `cli.main` and the
   - [land-handoffs](land-handoffs.md) (shipped through `t08`): the shared land records behind Needs you and Landing. This plan changes how they are shown, not what they say.
   - [compact-status](compact-status.md), [webui](webui.md), [plan-pages](plan-pages.md), [thoughts](thoughts.md) and [steer](steer.md) (shipped): the output and pages this plan redraws.
 - **Required by:** none yet.
-- **Shares files with:** [security-review](security-review.md) (`views.py`, `cli.py`, the docs), [tag-gate](tag-gate.md) and [web-tools](web-tools.md) (`cli.py`, the docs), and [wiki](wiki.md) (`cli.py`). They change other functions. A flow step named `security` already has its words here.
+- **Shares files with:** [security-review](security-review.md) (`views.py`, `cli.py`, the docs), [tag-gate](tag-gate.md) and [web-tools](web-tools.md) (`cli.py`, the docs), [speed](speed.md) (`cli.py`, the docs), and [wiki](wiki.md) (`cli.py`). They change other functions. A flow step named `security` already has its words here.
 
 ## Notes / Out of Scope
 

@@ -38,6 +38,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | 31. [Nothing checks a release end to end with real models](docs/architecture.md#the-tag-gate) | Done: [The tag gate](docs/architecture.md#the-tag-gate) — real models build, land and promote the three-task notes project, then hidden checks run on the promoted head | — | — |
 | ✓ | 32 | Land doesn't say what it needs from you. Done: [Shared land state](docs/architecture.md#shared-land-state) records each handoff and its next step for the terminal, web page and every machine running land ([plan](docs/plans/land-handoffs.md)) | — | — |
 | 33 | `factory status` and `factory web` are hard to read, repeat themselves, and disagree about what needs you. Planned: [polish](docs/plans/polish.md) | medium | 20 (`thought-timeline-t03`), 32 (shipped) |
+| 35 | The factory is slow: the full test suite takes 60% of its working time, and one pull request lands at a time. Planned: [speed](docs/plans/speed.md) | medium | — |
 
 ## 1. Act on human PR review comments
 
@@ -424,3 +425,13 @@ The [compact-status plan](docs/plans/compact-status.md) builds on the shipped we
 - One board model decides what needs you, what is running, what is landing and what is next, for the terminal and the web page.
 - `factory status` and `factory top` share one layout: what needs you first, each with the command that fixes it, and one line per open plan.
 - The web page keeps its dark look and loses what repeats: two pages in the navigation, three lights in the header, errors in one sentence. The [mockups](docs/design/webui/README.md) and the stylesheet are done; the tasks move one page at a time.
+
+## 35. The factory is slow
+
+**Gap.** From 18 to 31 December a task took about an hour to become a pull request, then a median of 30 hours to merge. Of 106 working hours, 64 went on running the same ten-minute test suite: agents ran it 459 times, and the gates ran it again. Landing takes about 40 minutes per pull request, one at a time. Every merge also stops the worker from starting tasks until all running ones finish.
+
+**Plan.** [docs/plans/speed.md](docs/plans/speed.md) (planned 2027-01-01, tasks `speed-t01`…`t11`; t01, t07 and t08 are ready now):
+- The suite runs in parallel in about two minutes. The slowest tests run on `dev` after each merge.
+- A result counts for every commit with exactly the same files, so agents, gates and landing stop repeating it. Nothing untested merges.
+- The worker keeps starting tasks while it updates itself.
+- `factory stats` shows where the time goes. New tests and comments follow five rules, and unit tests that add nothing are deleted.

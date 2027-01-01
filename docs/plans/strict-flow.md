@@ -643,6 +643,7 @@ Through the real CLI, pipeline, agents, git, bubblewrap and fake `gh`, with `Scr
   - [NEXT.md item 2](../../NEXT.md#2-the-builder-writes-the-test-that-judges-it), which t04 and t05 address.
   - [security-review](security-review.md), through [flow-tuning](flow-tuning.md): `security-review-t01` and `t02` depend on `flow-tuning-t04`, which follows `strict-flow-t08`. That plan changes the same `flows.py`, `agents.py`, `pipeline.py`, `gates.py`, `cli.py` and docs. Its `security` kind joins this plan's order rule next to `test`, accepts `loop` and refuses `prove`, and its `secure` flow is built in beside `strict`.
 - **Related:** The [factory specification](factory-spec.md) documents flows and gates at its first-edition baseline. This workstream provides implementation and test evidence for a later edition once merged.
+- **Related:** [speed](speed.md) keeps this flow for every task. `speed-t04` gives the proving reviewer the gates' result when it asks for the whole suite.
 
 ## Notes / Out of Scope
 

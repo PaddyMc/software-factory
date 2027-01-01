@@ -742,6 +742,7 @@ A live claim keeps a task from starting, in the worker and in plan runs; a stale
 
   The factory's conflict resolution handles these as it did for steer and security-review.
 - **Related:**
+  - [speed](speed.md): with `speed-t07` the worker fast-forwards the checkout while tasks run, instead of draining first.
   - [land](land.md). Its `factory land --watch` runs beside the worker. The worker starts `changes_requested` tasks, so it reworks the PRs the lander holds, and once `land-t01` has merged, the trunk this plan's checkout updater fast-forwards is `trunk:`. A land pass on each worker poll is deferred in both plans.
   - NEXT.md item 6 ("Runs need this machine"). With claims, several boxes can share one backlog, each with its own board, while you watch any of them with `factory web` over `ssh -L`. A shared board for one live view of every box, and hosted workspaces, stay open there.
   - The architecture's known limitation "Two boards can run the same task at once … Planned: a draft PR as the claim" is what t07 to t11 deliver, and t06 removes it.
