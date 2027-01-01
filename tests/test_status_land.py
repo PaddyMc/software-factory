@@ -1,15 +1,17 @@
 """`factory status`, `factory show` and `--json` once `land:` is configured
 (docs/plans/land-handoffs.md#design).
 
-Every board refresh fetches land's shared records into its cache, so plain `factory status` can
-say what each land concluded: after the worker's line one line per cached instance that ran in the
-last 24 hours, and, when anything needs you, a needs-you section before the plans — the board's
-own cases first, then one block per task whose record is `you`, in plan order. A PR task's line
-ends with its record's state, `factory show` adds a `## land` section, and `factory status --json`
-carries the record in its row. Without `land:` configured nothing changes, even when the board's
-cache already holds records. The boards are built like tests/test_web_land.py's boards, their
-snapshots cached through `landstate.cache` or fetched from the bare origin the `repo` fixture
-pushes to, and read back through `main(["status"|"show", ...])`, as the CLI does.
+Every board refresh fetches land's shared records into its cache. Plain `factory status` prints
+the board's view: the worker and land lights with the spend, then Needs you, Running, Landing,
+Next and one line per open plan. A stopped landing is one two-line Needs you entry with its
+command; plain status prints no per-instance `land on HOST` lines. `factory status PLAN` and
+`factory status -v` keep those instance lines, their needs-you section and open-PR task rows
+ending with the record's state. `factory show` adds a `## land` section, and
+`factory status --json` carries the record in its row. Without `land:` configured the view has no
+land light or shared-record entries, even when the board's cache already holds records. The boards are built
+like tests/test_web_land.py's boards, their snapshots cached through `landstate.cache` or fetched
+from the bare origin the `repo` fixture pushes to, and read back through
+`main(["status"|"show", ...])`, as the CLI does.
 """
 
 import dataclasses

@@ -167,15 +167,13 @@ def _header(b: board.Board, style: Style, name: str, now: dt.datetime) -> list[s
     return [name, right]
 
 
-def _need_lines(need: board.Need, style: Style, now: dt.datetime, *, top: bool = False) -> list[str]:
+def _need_lines(need: board.Need, style: Style, now: dt.datetime) -> list[str]:
     prefix = f"  {_mark(need.state)} {need.key:<22}"
     indent = " " * 26
     age = _age(now, need.since)
     suffix = f"  {age}" if age else ""
     width = max(1, style.columns - len(prefix) - len(suffix))
     reason = " ".join(need.reason.split())
-    short_stopped_landing = (not top and need.key == "landing" and need.state == "bad" and
-                             len(reason) <= width)
     if _pipe(style):
         chunks = _wrap(reason, width)
         # Keep the age after the whole reason, not between two of its wrapped lines.
@@ -184,12 +182,9 @@ def _need_lines(need: board.Need, style: Style, now: dt.datetime, *, top: bool =
         if len(chunks) > 1:
             lines.append(indent + chunks[-1] + suffix)
         else:
-            padding = "" if short_stopped_landing else " " * (width - len(chunks[0]))
-            lines[0] = prefix + chunks[0] + padding + suffix
+            lines[0] = prefix + chunks[0].ljust(width) + suffix
     else:
-        reason = _clip(reason, width)
-        padding = "" if short_stopped_landing else " " * (width - len(reason))
-        lines = [prefix + reason + padding + suffix]
+        lines = [prefix + _clip(reason, width).ljust(width) + suffix]
 
     if need.command:
         lines.append(indent + "run " + need.command)
@@ -293,7 +288,7 @@ def _view(b: board.Board, style: Style, name: str, now: dt.datetime, *,
     if b.needs:
         needs = [f"Needs you  {len(b.needs)}"]
         for need in b.needs:
-            needs.extend(_need_lines(need, style, now, top=top))
+            needs.extend(_need_lines(need, style, now))
         blocks.append(needs)
     elif empty:
         blocks.append(["No tasks yet.", "Run factory sync to load the plans."])

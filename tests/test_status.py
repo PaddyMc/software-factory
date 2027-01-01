@@ -21,8 +21,6 @@ from factory.db import open_db
 
 from conftest import plan_text
 
-HIDDEN = " hidden (merged, held or waiting): factory status -v lists every task"
-
 
 @pytest.fixture(autouse=True)
 def without_land(tmp_path, monkeypatch):

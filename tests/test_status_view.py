@@ -98,7 +98,8 @@ def test_a_stopped_landing_is_one_entry_of_two_lines(home, land_repo, capsys):
     lines = out.splitlines()
     start = lines.index("Needs you  1")
     key = f"  ✗ {'landing':<22}"
-    assert lines[start + 1].rstrip() == key + "git worktree add failed  2h"
+    width = PIPE.columns - len(key) - len("  2h")
+    assert lines[start + 1] == key + "git worktree add failed".ljust(width) + "  2h"
     assert lines[start + 2] == " " * 26 + "run factory land --watch"
     assert out.count("run factory land --watch") == 1          # the entry appears once
     assert "fatal: could not lock config file" not in out     # only the error's first line
