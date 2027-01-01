@@ -256,7 +256,9 @@ def test_role_prompts_ship_with_the_factory(repo, role):
     assert prompt_source(repo, role) == PACKAGE / "prompts" / f"{ROLE_FILES[role]}.md"
     meta, body = load_role(repo, role)
     assert re.match(r"^openrouter:[\w.-]+/[\w.:-]+$", meta["model"]) and int(meta["max_steps"]) > 0
-    assert f"You are the {ROLE_FILES[role].upper()}" in body
+    # wiki-reviewer.md opens "You are the WIKI REVIEWER" (wiki-t05), not the file stem upper-cased.
+    opening = "WIKI REVIEWER" if role == "wiki_review" else ROLE_FILES[role].upper()
+    assert f"You are the {opening}" in body
     assert "crates/" not in body                                  # project-specific rules come from config
 
 

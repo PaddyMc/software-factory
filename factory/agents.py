@@ -33,7 +33,7 @@ from .tools import (READ_CAP, OutputFiles, PathGuard, ToolLog, WikiPathGuard, de
 OVERRIDE_DIR = ".factory/agents"                 # per-repository prompt overrides, in the main checkout
 ROLE_FILES = {"plan": "planner", "test": "tester", "build": "builder", "review": "reviewer",
               "security": "security", "verify": "verifier", "select": "selector", "land": "lander",
-              "release": "releaser", "ingest": "ingester"}
+              "release": "releaser", "ingest": "ingester", "wiki_review": "wiki-reviewer"}
 _FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 _VERDICT = re.compile(r"^VERDICT:\s*(APPROVE|CHANGES)\s*$", re.M)
 _LAND_VERDICT = re.compile(r"VERDICT:\s*(MERGE|HOLD)\b")
@@ -105,6 +105,8 @@ class Roles(Protocol):
     def review(self, ctx: Ctx) -> Output: ...
     def verify(self, ctx: Ctx) -> Output: ...
     def ingest(self, ctx: Ctx, source: str, model: str | None = None, brief: str | None = None) -> Output: ...
+    def wiki_review(self, ctx: Ctx, source: str, start_sha: str, model: str | None = None,
+                    brief: str | None = None) -> Output: ...
 
 
 def parse_verdict(text: str) -> str:
@@ -736,9 +738,10 @@ class LangChainRoles:
         steps = step_limit(step, self.cfg, meta)
         parts = [                                    # (text, per_task): per-task parts stay out of the version
             (instructions.strip(), False),
-            (contract_block(ctx.task) if step.kind not in ("release", "ingest") else "", True),
+            (contract_block(ctx.task) if step.kind not in ("release", "ingest", "wiki_review") else "", True),
             (project_rules(self.cfg, tester=step.kind == "test", root=self.root,
-                           shell=step.shell == "readonly") if step.kind not in ("release", "ingest") else "", False),
+                           shell=step.shell == "readonly")
+             if step.kind not in ("release", "ingest") else "", False),
             (f"Today: {dt.date.today().isoformat()}. Worktree root is the tools' working directory.", True),
             (_repo_guidance(self.root, self.cfg.guidance), False),
         ]
@@ -754,9 +757,9 @@ class LangChainRoles:
                              "FIXTURE_CHECK: <command> after running it. " + FIXTURE_LINE + " If the tests create "
                              "or transform no fixtures, write FIXTURE_CHECK: none. If setup is unresolved, end "
                              "with RESULT: BLOCKED <reason>.", False))
-        if step.kind == "ingest":
+        if step.kind in ("ingest", "wiki_review"):
             parts.insert(1, (_ingester_wiki(ctx.worktree, self.cfg.wiki), False))
-            if ctx.feedback:
+            if step.kind == "ingest" and ctx.feedback:
                 parts.insert(2, (f"# Errors from the previous ingest attempt\n\n{ctx.feedback}", True))
         elif self.cfg.wiki and step.kind != "release":
             parts.insert(1, (_repo_wiki(self.root, self.cfg.wiki, ctx.base_sha, step.kind), False))
@@ -900,7 +903,7 @@ class LangChainRoles:
         ctx.log(tag, f"done: {out.steps} steps, {out.tokens_in} tokens in / {out.tokens_out} out{thinking_note}{cost}{refused}")
         if log is not None:
             out.log = log
-        if step.kind == "review":
+        if step.kind in ("review", "wiki_review"):
             out.verdict = parse_verdict(out.text)
         elif step.kind == "security":
             out.verdict = security.verdict(out.text)[0]
@@ -970,6 +973,10 @@ class LangChainRoles:
             guard = WikiPathGuard(ctx.worktree, ctx.worktree / self.cfg.wiki, sources)
             tools = read_tools(ctx.worktree, guard, cap) + write_tools(ctx.worktree, guard, ToolLog())
             return tools, "Ingest the source named in the task message.", None
+        if step.kind == "wiki_review":
+            guard = self._guard(ctx, outputs)
+            tools = read_tools(ctx.worktree, guard, cap) + diff_tool(ctx.worktree, ctx.base_sha, files, worktree=True)
+            return tools, "Review this wiki change.", None
         guard = self._guard(ctx, outputs)
         if step.kind == "plan":
             tools = read_tools(ctx.worktree, guard, cap)
@@ -1121,15 +1128,25 @@ class LangChainRoles:
     def verify(self, ctx: Ctx) -> Output:
         return self.step(Step("verify", "verify"), ctx)
 
-    def ingest(self, ctx: Ctx, source: str, model: str | None = None, brief: str | None = None) -> Output:
-        msg = brief if brief is not None else (
+    def _ingest_message(self, ctx: Ctx, source: str, brief: str | None) -> str:
+        return brief if brief is not None else (
             f"Ingest `{source}` into `{self.cfg.wiki}/`.\n\n"
             f"The source and the wiki are being checked at the base tip `{ctx.base_sha}`. "
             f"Every page you change must have `verified: {ctx.base_sha}`; every new page must include "
             f"`{source}` in its `sources`. Add exactly one log entry for this source.")
+
+    def ingest(self, ctx: Ctx, source: str, model: str | None = None, brief: str | None = None) -> Output:
+        msg = self._ingest_message(ctx, source, brief)
         if ctx.feedback:
             msg += f"\n\n# Errors to fix from the previous attempt\n\n{ctx.feedback}"
         return self.step(Step("ingest", "ingest", model=model), ctx, tag=f"ingest#{ctx.attempt}", message=msg)
+
+    def wiki_review(self, ctx: Ctx, source: str, start_sha: str, model: str | None = None,
+                    brief: str | None = None) -> Output:
+        msg = self._ingest_message(ctx, source, brief)
+        review_ctx = replace(ctx, base_sha=start_sha)
+        return self.step(Step("wiki_review", "wiki_review", model=model), review_ctx,
+                         tag=f"wiki_review#{ctx.attempt}", message=msg)
 
 
 def run(*, cwd: Path, root: Path, home: Path | None = None, flow: Flow, model: str | None = None,

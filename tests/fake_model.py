@@ -20,6 +20,10 @@ TEST = ('import unittest\n'
         '    def test_greeting(self):\n'
         '        self.assertTrue(Path("src/greet.txt").read_text().startswith("hello"))\n')
 
+# The wiki reviewer's approving report, for a review no test scripts a report of its own.
+WIKI_APPROVE = ("The change is grounded in what it cites, and the index and the log match it.\n\n"
+                "VERDICT: APPROVE")
+
 
 def scripts(review_verdicts: list[str], greeting: str = "hello",
             security_reports: list[str] = ()) -> dict[str, list]:
@@ -77,10 +81,16 @@ class ScriptedModel(BaseChatModel):
         # The role by the prompt's opening line, so one model can play them all: the fixture writes
         # each role's script under the role's name. The lander is left to the test that plays it.
         role = next(r for r in ("FIXER", "FIX REVIEWER", "PLANNER", "TESTER", "BUILDER", "SELECTOR",
-                                "SECURITY", "REVIEWER", "VERIFIER", "RELEASER", "INGESTER")
+                                "SECURITY", "WIKI REVIEWER", "REVIEWER", "VERIFIER", "RELEASER", "INGESTER")
                     if f"You are the {r}" in system)
         step = sum(isinstance(m, AIMessage) for m in messages)
-        script = self.plays[role]
+        if role == "WIKI REVIEWER":
+            # The wiki reviewer's script and its reports are its own, kept apart from the task
+            # REVIEWER's: a review no test scripts reads the diff and approves, so the knowledge
+            # crew's runs stay green unless a test scripts its reports, one per review.
+            script = self.plays.get(role) or [call("git_diff", stat=True), "WIKI REPORT"]
+        else:
+            script = self.plays[role]
         msg = script[min(step, len(script) - 1)]
         if msg == "FINDINGS":
             msg = AIMessage(self.plays["_findings"].pop(0) if self.plays.get("_findings") else
@@ -92,6 +102,9 @@ class ScriptedModel(BaseChatModel):
             else:
                 msg = AIMessage("## Findings\n1. [major] src/greet.txt:1 — the greeting needs another look\n\n"
                                 "Final verdict: APPROVE")
+        if msg == "WIKI REPORT":
+            reports = self.plays.get("_wiki_reports") or []
+            msg = AIMessage(reports.pop(0) if reports else WIKI_APPROVE)
         if msg == "CHOICE":
             choice = self.plays["_choices"].pop(0) if self.plays.get("_choices") else ""
             msg = AIMessage(f"## Choice\n\nCandidate {choice} fits the contract best.\n\nCHOICE: {choice}" if choice
