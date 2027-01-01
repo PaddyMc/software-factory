@@ -11,6 +11,7 @@ cannot weaken its own gates.
 
 from __future__ import annotations
 
+import glob
 import math
 import os
 import re
@@ -155,9 +156,27 @@ class Config:
     deploy: DeployConfig | None = None          # one Hetzner devbox; absent, deploy is not configured
     land: LandConfig | None = None              # landing and promotion settings; absent, neither command runs
 
-    def dependency_dirs(self, home: Path | None = None) -> tuple[Path, ...]:
-        home = home or Path.home()
-        return tuple(home / p[2:] if p.startswith("~/") else Path(p) for p in self.dependency_sources)
+    def dependency_dirs(self, home: Path | None = None, root: Path | None = None) -> tuple[Path, ...]:
+        """Readable source directories; `{root}` is the main checkout and `*` globs keep only matches."""
+        if root is None:
+            root = Path.cwd().resolve()
+            home = home or Path.home()
+        else:
+            root = root.resolve()
+            home = home or root / "home"
+        dirs = []
+        for source in self.dependency_sources:
+            if source.startswith("{root}"):
+                expanded = str(root) + source[len("{root}"):]
+            elif source.startswith("~/"):
+                expanded = str(home / source[2:])
+            else:
+                expanded = source
+            if "*" in expanded:
+                dirs.extend(Path(match) for match in sorted(glob.glob(expanded)) if Path(match).is_dir())
+            else:
+                dirs.append(Path(expanded))
+        return tuple(dirs)
 
     def flow_for(self, plan: str | None, override: str | None = None) -> Flow:
         """The command-line override, else the plan's flow, else the configured flow."""

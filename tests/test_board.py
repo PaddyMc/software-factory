@@ -457,7 +457,17 @@ def test_a_live_claim_runs_elsewhere_and_a_silent_one_counts_for_next(home):
     assert "blocked-t01" not in result.next              # nor one whose dependency is unmet
 
 
-def test_todays_spend_and_the_workers_budget(home):
+def test_todays_spend_and_the_workers_budget(home, monkeypatch):
+    """Keep the run ten minutes earlier in the same UTC day, even just after midnight."""
+    real_datetime = dt.datetime
+    midday = real_datetime.now(dt.timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+
+    class Today(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return midday.astimezone(tz) if tz is not None else midday.replace(tzinfo=None)
+
+    monkeypatch.setattr(dt, "datetime", Today)
     db = _db(home, [_task("spend-t01")])
     run_id = db.start_run("spend-t01", "build", 0)
     db.finish_run(run_id, "committed", "", HEAD)

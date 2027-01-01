@@ -3,11 +3,14 @@
 import json
 
 import pytest
+import shutil
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from factory import agents, observe, prices
 from factory.agents import Ctx, LangChainRoles, recursion_limit
 from factory.contracts import parse_text
+from factory.flows import Step
+from factory.sandbox import Bwrap
 from fake_model import ScriptedModel, call
 from conftest import plan_text
 
@@ -19,9 +22,9 @@ def _roles(tmp_path, max_steps):
     return LangChainRoles(tmp_path)
 
 
-def _ctx(tmp_path, events):
+def _ctx(tmp_path, events, sandbox=None):
     task = parse_text(plan_text(), "p.md")[0]
-    return Ctx(task=task, worktree=tmp_path, base_sha="0" * 40, attempt=0, sandbox=None,
+    return Ctx(task=task, worktree=tmp_path, base_sha="0" * 40, attempt=0, sandbox=sandbox,
                record=events.append, log=lambda tag, msg: events.append({"type": "log", "msg": msg}))
 
 
@@ -377,3 +380,35 @@ def test_a_review_with_a_verdict_is_not_asked_again(tmp_path, monkeypatch):
     assert not any(e["type"] == "reask" for e in events)
     assert not any("asking once more" in e.get("msg", "") for e in events)
     assert len(seen) == 1 and plays["_calls"] == [("REVIEWER", 0)]
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap not installed")
+def test_a_planner_with_a_readonly_shell_can_run_but_not_write(tmp_path, monkeypatch):
+    """A plan step with `shell: readonly` gives the planner a `run` tool executed by a sandbox whose
+    worktree is read-only (`factory.sandbox.Bwrap(worktree_readonly=True)`): it runs commands, a
+    command that writes into the worktree fails without changing anything, and a denied command is
+    refused before the sandbox sees it, exactly as the builders' and verifiers' `run` behaves."""
+    (tmp_path / "README.md").write_text("base\n")
+    plays = {"PLANNER": [call("run", command="cat README.md"),
+                         call("run", command="touch leak.txt"),
+                         call("run", command="git push origin main"),
+                         AIMessage("the plan")],
+             "_calls": [], "_verdicts": []}
+    monkeypatch.setattr(agents, "build_model", lambda spec: ScriptedModel(plays=plays))
+    roles = _roles(tmp_path, 10)
+    events = []
+    ctx = _ctx(tmp_path, events, sandbox=Bwrap(tmp_path, tmp_path / "cache", worktree_readonly=True))
+    out = roles.step(Step("plan", "plan", shell="readonly"), ctx)
+
+    def tool(name):
+        return [e["content"] for e in events if e["type"] == "tool" and e["name"] == name]
+
+    assert out.text == "the plan" and out.steps == 4
+    reads = tool("run")
+    assert len(reads) == 3                                       # it ran: three commands, three answers
+    assert reads[0].startswith("exit 0") and "base" in reads[0]    # the read-only one works
+    assert reads[1].startswith("exit 1") and "Read-only" in reads[1]   # the write cannot happen
+    assert not (tmp_path / "leak.txt").exists()                   # so the worktree is unchanged
+    assert (tmp_path / "README.md").read_text() == "base\n"
+    assert reads[2].startswith("refused")                         # the same denied commands
+    assert [r for r in tool("run") if r.startswith("refused")] == [reads[2]]

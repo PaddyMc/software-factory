@@ -34,6 +34,7 @@ class Step:
     prove: bool = False                   # review only: CHANGES needs a reproduced failure or scope finding
     candidates: int = 1                   # build only: first-attempt candidates, built and gated in turn
     web: bool = False                     # plan/test/build only: the factory-run web_fetch tool
+    shell: str | None = None              # plan only: `readonly` adds a sandboxed, read-only run tool
 
 
 @dataclass(frozen=True)
@@ -70,7 +71,7 @@ def parse_step(flow: str, raw) -> Step:
         raise ConfigError(f"flows.{flow}: a step's `name` must be a string")
     where = f"flows.{flow}.{name}"
     extra = sorted(str(k) for k in set(raw) - {"kind", "name", "model", "max_steps", "loop", "prove",
-                                                "candidates", "web"})
+                                                "candidates", "web", "shell"})
     if extra:
         raise ConfigError(f"{where}: unknown key(s) {', '.join(extra)}")
     if kind == "gates":
@@ -109,7 +110,12 @@ def parse_step(flow: str, raw) -> Step:
         raise ConfigError(f"{where}: web must be a boolean")
     if "web" in raw and kind not in ("plan", "test", "build"):
         raise ConfigError(f"{where}: 'web' is only valid on plan, test and build steps")
-    return Step(name, kind, model, max_steps, tuple(loop or ()), prove, candidates, web)
+    shell = raw.get("shell")
+    if "shell" in raw and kind != "plan":
+        raise ConfigError(f"{where}: 'shell' is only valid on plan steps")
+    if "shell" in raw and shell != "readonly":
+        raise ConfigError(f"{where}: shell must be 'readonly'")
+    return Step(name, kind, model, max_steps, tuple(loop or ()), prove, candidates, web, shell)
 
 
 def validate(flow: str, steps: tuple[Step, ...]) -> None:
