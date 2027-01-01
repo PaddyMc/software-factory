@@ -45,7 +45,9 @@ session_log: docs/sessions
 # tests/, and each contract's verification names the new tests it adds.
 
 # Commands for the unit_tests gate (omit for none).
-unit_tests: ["uv run pytest -q"]
+# Six at a time where the tree has pytest-xdist; a PR built before it was added runs one test at a time.
+# COLUMNS: a parallel worker has a narrow terminal, which cuts off text some tests look for.
+unit_tests: ["COLUMNS=200 uv run pytest -q $(grep -qs 'name = \"pytest-xdist\"' uv.lock && echo '-n 6 --dist worksteal')"]
 
 # Models and step limits per role (plan, test, build, review, verify), over the shipped prompts' defaults.
 # A whole prompt can be replaced with .factory/agents/<planner|tester|builder|reviewer|verifier>.md.
