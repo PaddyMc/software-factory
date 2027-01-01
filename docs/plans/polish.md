@@ -772,7 +772,7 @@ This repository sets no `e2e`. The terminal tests run through `cli.main` and the
   - [thought-timeline](thought-timeline.md) `thought-timeline-t03`, which adds the thoughts page this plan redraws and edits the same files.
   - [land-handoffs](land-handoffs.md) (shipped through `t08`): the shared land records behind Needs you and Landing. This plan changes how they are shown, not what they say.
   - [compact-status](compact-status.md), [webui](webui.md), [plan-pages](plan-pages.md), [thoughts](thoughts.md) and [steer](steer.md) (shipped): the output and pages this plan redraws.
-- **Required by:** none yet.
+- **Required by:** [fleet](fleet.md). `fleet-t01` waits for `polish-t12`: it shows every factory in one view with this plan's board model, terminal renderer, page frame and stylesheet.
 - **Shares files with:** [security-review](security-review.md) (`views.py`, `cli.py`, the docs), [tag-gate](tag-gate.md) and [web-tools](web-tools.md) (`cli.py`, the docs), and [wiki](wiki.md) (`cli.py`). They change other functions. A flow step named `security` already has its words here.
 
 ## Notes / Out of Scope
