@@ -2130,7 +2130,13 @@ def cmd_wiki_check(a) -> int:
 
 def cmd_wiki_ingest(a) -> int:
     from .wiki_ingest import ingest
-    return ingest(repo_root(), factory_home(), a.paths, base=a.base, model=a.model, no_pr=a.no_pr)
+    return ingest(repo_root(), factory_home(), a.paths, base=a.base, model=a.model, no_pr=a.no_pr,
+                  limit=a.limit)
+
+
+def cmd_wiki_status(a) -> int:
+    from .wiki_ingest import status
+    return status(repo_root(), factory_home())
 
 
 def cmd_check_output(a) -> int:
@@ -2381,14 +2387,18 @@ def main(argv: list[str] | None = None) -> int:
     s = wiki_sub.add_parser("check", help="report wiki structure errors and stale pages")
     s.add_argument("--ref", default="HEAD", help="commit sources and freshness are checked against (default: HEAD)")
     s.set_defaults(fn=cmd_wiki_check)
-    s = wiki_sub.add_parser("ingest", help="ingest code paths and docs into the standing wiki PR")
+    s = wiki_sub.add_parser("ingest", help="ingest code paths, docs, and merged tasks into the standing wiki PR")
     s.add_argument("--base", help=("base branch or commit; a SHA targets the configured trunk for the PR "
                                    "(default: the configured trunk or current branch)"))
     s.add_argument("--model", help="ingester model override")
+    s.add_argument("--limit", type=int, default=10,
+                   help="maximum merged tasks for an ingest with no source (default: 10)")
     s.add_argument("--no-pr", action="store_true",
                    help="commit locally from the base tip without pushing or opening a PR")
-    s.add_argument("paths", nargs="+", metavar="PATH")
+    s.add_argument("paths", nargs="*", metavar="SOURCE", help="repository paths or task:<id> sources")
     s.set_defaults(fn=cmd_wiki_ingest)
+    s = wiki_sub.add_parser("status", help="show the standing PR, pending tasks, stale pages, and recent runs")
+    s.set_defaults(fn=cmd_wiki_status)
 
     s = sub.add_parser("deploy", help="provision the configured Hetzner devbox")
     action = s.add_mutually_exclusive_group()

@@ -14,6 +14,7 @@ import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
 import yaml
@@ -21,12 +22,17 @@ import yaml
 from . import contracts
 from .config import Config
 
+if TYPE_CHECKING:
+    from .db import DB
+
 KINDS = {"overview", "module", "concept", "decision", "role"}
 ROLE_PAGES = {"roles/planner.md", "roles/builder.md", "roles/reviewer.md", "roles/verifier.md"}
 SPECIAL_FILES = {"SCHEMA.md", "index.md", "log.md"}
 INDEX_LIMIT = 8000
 ROLE_LIMIT = 3000
 PAGE_LIMIT = 20000
+PATCH_LIMIT = 20_000
+BRIEF_LIMIT = 60_000
 
 _FRONTMATTER = re.compile(r"\A---[ \t]*\n(.*?)^---[ \t]*(?:\n|$)", re.S | re.M)
 _LINK = re.compile(r"!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+[^)]*)?\)")
@@ -293,3 +299,197 @@ def check(root: Path, cfg: Config, ref: str = "HEAD") -> Report:
                 if sha not in commits:
                     commits.append(sha)
     return report
+
+
+# ---------------------------------------------------------------------------
+# Task ingest sources
+
+_TASK_LOG_HEADING = re.compile(
+    r"^## \[[^\]\n]+\] ingest \| (task:\S+)[ \t]*$", re.M)
+
+
+class TaskBriefError(ValueError):
+    pass
+
+
+def log_at(root: Path, cfg: Config, ref: str) -> str:
+    """Read log.md at a commit without materializing that revision."""
+    p = _git(root, "show", f"{ref}:{cfg.wiki}/log.md")
+    if p.returncode != 0:
+        raise TaskBriefError(f"cannot read {cfg.wiki}/log.md at {ref}: {p.stderr.strip()}")
+    return p.stdout
+
+
+def ingested_task_sources(log_text: str) -> set[str]:
+    """Only ingest headings mark a task as ingested; page mentions do not."""
+    return set(_TASK_LOG_HEADING.findall(log_text))
+
+
+def _newest_first(runs: list) -> list:
+    return sorted(runs, key=lambda r: (r["ended_at"] or r["started_at"] or "", r["id"]), reverse=True)
+
+
+def pending_tasks(db: DB, log_text: str) -> list:
+    """Merged tasks absent from the log, oldest merge first."""
+    done = ingested_task_sources(log_text)
+    rows = [row for row in db.tasks() if row["status"] == "merged" and f"task:{row['id']}" not in done]
+
+    def merged_at(row) -> str:
+        merges = [r for r in db.runs(row["id"]) if r["role"] == "merge"]
+        if merges:
+            run = merges[-1]
+            return run["ended_at"] or run["started_at"] or row["updated_at"] or ""
+        return row["updated_at"] or ""
+
+    return sorted(rows, key=lambda row: (merged_at(row), row["id"]))
+
+
+def _run_heading(run) -> str:
+    when = run["ended_at"] or run["started_at"] or "unknown time"
+    return f"{run['role']} run #{run['id']} ({when})"
+
+
+def _failed_gate_rows(report: str) -> list[str]:
+    rows = []
+    for line in (report or "").splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = re.split(r"(?<!\\)\|", line.strip())
+        if len(cells) >= 4 and cells[2].strip().upper() == "FAIL":
+            rows.append(line)
+    return rows
+
+
+def _patch(root: Path, base_sha: str, candidate_sha: str) -> tuple[str, str]:
+    revision = f"{base_sha}..{candidate_sha}"
+    stat = _git(root, "diff", "--no-ext-diff", "--no-color", "--stat", revision)
+    patch = _git(root, "diff", "--no-ext-diff", "--no-color", revision)
+    for p in (stat, patch):
+        if p.returncode != 0:
+            raise TaskBriefError(f"cannot build change for {revision}: {p.stderr.strip()}")
+    text = patch.stdout
+    if len(text) > PATCH_LIMIT:
+        marker = "\n\n… [patch truncated at 20,000 characters]"
+        text = text[:PATCH_LIMIT - len(marker)] + marker
+    return stat.stdout.strip() or "(no changes)", text.strip() or "(empty patch)"
+
+
+def _omit_line(count: int) -> str:
+    noun = "item" if count == 1 else "items"
+    return f"{count} {noun} omitted from the end of the brief to stay within 60,000 characters."
+
+
+def _cap_brief(prefix: str, items: list[str]) -> str:
+    """Keep whole feedback items in order and reserve room for the omission count."""
+    full = "\n\n".join([prefix, *items]).strip()
+    if len(full) <= BRIEF_LIMIT:
+        return full
+
+    kept: list[str] = []
+    omitted = len(items)
+    for index, item in enumerate(items):
+        remaining = len(items) - index
+        candidate = "\n\n".join([prefix, *kept, item]).strip()
+        if len(candidate) + len("\n\n" + _omit_line(remaining)) <= BRIEF_LIMIT:
+            kept.append(item)
+        else:
+            omitted = remaining
+            break
+    text = "\n\n".join([prefix, *kept]).strip()
+    suffix = "\n\n" + _omit_line(omitted)
+    if len(text) + len(suffix) > BRIEF_LIMIT:
+        # A pathological contract or diff --stat can exceed the cap before feedback begins.
+        # The normal patch and item caps keep this defensive branch out of ordinary briefs.
+        text = text[:BRIEF_LIMIT - len(suffix)].rstrip()
+    return text + suffix
+
+
+def task_brief(root: Path, db: DB, task_id: str, *, wiki_base: str | None = None,
+               wiki_dir: str | None = None) -> str:
+    """Build an ingester brief entirely from factory.db and local git objects."""
+    row = db.task(task_id)
+    if row is None:
+        raise TaskBriefError(f"unknown task {task_id!r}: not on the factory board")
+    if row["status"] != "merged":
+        raise TaskBriefError(f"task:{task_id} is not merged (board status: {row['status']})")
+    if not row["base_sha"] or not row["candidate_sha"]:
+        raise TaskBriefError(f"task:{task_id} has no base/candidate merge record")
+
+    task = db.contract(task_id)
+    stat, patch = _patch(root, row["base_sha"], row["candidate_sha"])
+    header = [f"# Task brief: task:{task_id}"]
+    if wiki_base and wiki_dir:
+        header.append(
+            f"Ingest `task:{task_id}` into `{wiki_dir}/`. The wiki is checked at base tip "
+            f"`{wiki_base}`; set `verified` to that full commit on pages you write, and include "
+            f"`task:{task_id}` in every new page's `sources`. Add exactly one log heading "
+            f"`## [{dt.date.today().isoformat()}] ingest | task:{task_id}`.")
+    header.extend([
+        "## Contract",
+        f"**Plan file:** {row['plan']}\n\n**PR URL:** {row['pr_url'] or '(none recorded)'}",
+        f"**Goal:** {task.goal}",
+        "### Non-goals\n\n" + "\n".join(f"- {item}" for item in task.non_goals),
+        "### Acceptance criteria\n\n" + "\n".join(f"- {item}" for item in task.acceptance),
+        "## Change",
+        f"Base: `{row['base_sha']}`\nCandidate: `{row['candidate_sha']}`",
+        "### `git diff --stat`\n\n```text\n" + stat + "\n```",
+        f"### Patch: `{row['base_sha']}..{row['candidate_sha']}`\n\n```diff\n{patch}\n```",
+        "## Feedback",
+    ])
+
+    runs = list(db.runs(task_id))
+    feedback: list[str] = []
+
+    human_reviews = _newest_first([r for r in runs if r["role"] == "human_review"])
+    for run in human_reviews:
+        feedback.append(f"### Human review — {_run_heading(run)}\n\n{(run['report'] or '').strip()}")
+
+    edited_merges = _newest_first([
+        r for r in runs if r["role"] == "merge" and (r["outcome"] or "").lower() == "edited"])
+    for run in edited_merges:
+        feedback.append(f"### Human merge edit — {_run_heading(run)}\n\n{(run['report'] or '').strip()}")
+
+    reviews = _newest_first([
+        r for r in runs if r["role"] == "review" and (r["outcome"] or "").upper().startswith("CHANGES")])
+    for run in reviews:
+        feedback.append(
+            f"### Review requested changes — {_run_heading(run)}\n\n"
+            f"Outcome: {run['outcome']}\n\n{(run['report'] or '').strip()}")
+
+    failed_verifies = _newest_first([
+        r for r in runs if r["role"] == "verify" and (r["outcome"] or "").lower().startswith("fail")])
+    for run in failed_verifies:
+        rows = _failed_gate_rows(run["report"] or "")
+        if rows:
+            feedback.append(
+                f"### Failed verify gates — {_run_heading(run)}\n\n" + "\n".join(rows))
+
+    if row["note"] and row["note"].strip():
+        feedback.append(f"### Failure note\n\n{row['note'].strip()}")
+
+    stopped = _newest_first([
+        r for r in runs if re.search(r"step[- ]limit", r["outcome"] or "", re.I)])
+    for run in stopped:
+        body = f"Outcome: {run['outcome']}"
+        if run["report"] and run["report"].strip():
+            body += f"\n\n{run['report'].strip()}"
+        feedback.append(f"### Step-limit stop — {_run_heading(run)}\n\n{body}")
+
+    refused = _newest_first([r for r in runs if (r["refused"] or 0) > 0])
+    for run in refused:
+        count = run["refused"]
+        noun = "call" if count == 1 else "calls"
+        body = f"{count} refused tool {noun}."
+        if run["report"] and run["report"].strip():
+            body += f"\n\n{run['report'].strip()}"
+        feedback.append(f"### Refused tool calls — {_run_heading(run)}\n\n{body}")
+
+    verifiers = _newest_first([
+        r for r in runs if r["role"] == "verify" and r["step"] != "gates"
+        and (r["report"] or "").strip()])
+    if verifiers:
+        run = verifiers[0]
+        feedback.append(
+            f"## Last verifier report — {_run_heading(run)}\n\n{run['report'].strip()}")
+
+    return _cap_brief("\n\n".join(header), feedback)

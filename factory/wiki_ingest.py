@@ -198,7 +198,7 @@ def _create_pr(wt: Path, base: str, title: str, body: str) -> str:
 
 
 def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
-           model: str | None = None, no_pr: bool = False) -> int:
+           model: str | None = None, no_pr: bool = False, limit: int = 10) -> int:
     try:
         cfg = load(root)
     except ConfigError as e:
@@ -207,21 +207,74 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
     if not cfg.wiki:
         print("wiki ingest: no wiki is configured (set `wiki:` in .factory/config.yaml)", file=sys.stderr)
         return 2
+    if limit < 0:
+        print("wiki ingest: --limit must not be negative", file=sys.stderr)
+        return 2
 
+    automatic = not paths
+    briefs: dict[str, str] = {}
+    selection_db = DB(home / "factory.db")
     try:
+        # Refuse bad explicit task sources before creating a worktree or contacting GitHub.
+        for source in paths:
+            if not source.startswith("task:"):
+                continue
+            task_id = source.removeprefix("task:")
+            row = selection_db.task(task_id) if task_id else None
+            if row is None:
+                print(f"wiki ingest: unknown task source {source!r}", file=sys.stderr)
+                return 2
+            if row["status"] != "merged":
+                print(f"wiki ingest: {source} is not merged (board status: {row['status']})", file=sys.stderr)
+                return 2
+
         base = base or cfg.trunk or git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
         pr_base = base
         if not no_pr and re.fullmatch(r"[0-9a-fA-F]{40,64}", base):
             pr_base = cfg.trunk or git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
         base_sha = _base_tip(root, base)
-    except PipelineError as e:
+
+        if automatic:
+            # A complete base log needs no PR lookup, model, or worktree at all.
+            if not wiki.pending_tasks(selection_db, wiki.log_at(root, cfg, base_sha)) or limit == 0:
+                print("nothing to ingest")
+                return 0
+
+        missing = [source for source in paths if not source.startswith("task:")
+                   and not _source_exists(root, base_sha, source)]
+        if missing:
+            for source in missing:
+                print(f"wiki ingest: {source}: does not exist at {base} tip {base_sha}", file=sys.stderr)
+            return 2
+
+        open_pr = None if no_pr else _open_pr(root)
+        if automatic:
+            if open_pr:
+                standing = _remote_head(root) or open_pr.get("headRefOid")
+                if not standing:
+                    raise WikiIngestError(f"the standing PR is open but origin/{BRANCH} does not exist")
+                log_text = wiki.log_at(root, cfg, standing)
+            else:
+                log_text = wiki.log_at(root, cfg, base_sha)
+            pending = wiki.pending_tasks(selection_db, log_text)[:limit]
+            if not pending:
+                print("nothing to ingest")
+                return 0
+            paths = [f"task:{row['id']}" for row in pending]
+
+        for source in paths:
+            if source.startswith("task:"):
+                briefs[source] = wiki.task_brief(
+                    root, selection_db, source.removeprefix("task:"),
+                    wiki_base=base_sha, wiki_dir=cfg.wiki)
+    except wiki.TaskBriefError as e:
         print(f"wiki ingest: {e}", file=sys.stderr)
         return 2
-    missing = [source for source in paths if not _source_exists(root, base_sha, source)]
-    if missing:
-        for source in missing:
-            print(f"wiki ingest: {source}: does not exist at {base} tip {base_sha}", file=sys.stderr)
-        return 2
+    except (PipelineError, WikiIngestError, OSError) as e:
+        print(f"wiki ingest: {e}", file=sys.stderr)
+        return 1
+    finally:
+        selection_db.close()
 
     resolved_model = agents.role_model(root, "ingest", cfg, model)
     if keys := agents.missing_keys({"ingest": resolved_model}, os.environ):
@@ -233,7 +286,6 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
     run_ids: list[int] = []
     refused = False
     try:
-        open_pr = None if no_pr else _open_pr(root)
         wt, remote_head = _prepare(root, home, base_sha, open_pr, no_pr)
         roles = agents.LangChainRoles(root, cfg=cfg)
         committed = []
@@ -257,7 +309,7 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
                             stream.write(json.dumps(event, default=str) + "\n")
                         ctx = agents.Ctx(task=None, worktree=wt, base_sha=base_sha, attempt=attempt,
                                          sandbox=None, feedback=feedback, log=log, record=record)
-                        out = roles.ingest(ctx, source, model=resolved_model)
+                        out = roles.ingest(ctx, source, model=resolved_model, brief=briefs.get(source))
                     final_report = out.text
                     totals["steps"] += out.steps
                     totals["tokens_in"] += out.tokens_in
@@ -322,3 +374,52 @@ def ingest(root: Path, home: Path, paths: list[str], base: str | None = None,
         remove_worktree(wt, root)
         log.close()
     return 1 if refused else 0
+
+
+def status(root: Path, home: Path) -> int:
+    try:
+        cfg = load(root)
+    except ConfigError as e:
+        print(f"wiki status: {e}", file=sys.stderr)
+        return 2
+    if not cfg.wiki:
+        print("wiki status: no wiki is configured (set `wiki:` in .factory/config.yaml)", file=sys.stderr)
+        return 2
+
+    db = DB(home / "factory.db")
+    try:
+        base = cfg.trunk or git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+        base_sha = _base_tip(root, base)
+        open_pr = _open_pr(root)
+        if open_pr:
+            ref = _remote_head(root) or open_pr.get("headRefOid")
+            if not ref:
+                raise WikiIngestError(f"the standing PR is open but origin/{BRANCH} does not exist")
+            pr_text = f"{open_pr['url']} ({BRANCH} → {open_pr.get('baseRefName') or base})"
+        else:
+            ref = base_sha
+            pr_text = "none"
+        pending = wiki.pending_tasks(db, wiki.log_at(root, cfg, ref))
+        stale = len(wiki.check(root, cfg, base_sha).stale)
+        runs = list(reversed(db.wiki_runs()[-10:]))
+    except (PipelineError, WikiIngestError, wiki.TaskBriefError, OSError) as e:
+        print(f"wiki status: {e}", file=sys.stderr)
+        return 1
+    finally:
+        db.close()
+
+    print(f"standing PR: {pr_text}")
+    print(f"pending merged tasks ({len(pending)}):")
+    for row in pending:
+        print(f"- task:{row['id']}")
+    if not pending:
+        print("- none")
+    print(f"stale pages: {stale}")
+    print("wiki runs (last 10):")
+    if not runs:
+        print("- none")
+    for run in runs:
+        cost = "cost unknown" if run["cost_usd"] is None else f"${run['cost_usd']:.4f}"
+        outcome = run["outcome"] or "running"
+        print(f"- {run['started_at']} {run['op']} {run['source']}: {outcome} · {cost}")
+    return 0
