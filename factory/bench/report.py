@@ -290,7 +290,9 @@ def cell_lines(results: dict, run_dir: Path) -> list[str]:
             prefix + f"{cell['outcome']}, {attempts} attempt{'' if attempts == 1 else 's'}, "
             f"${float(cell.get('cost_usd') or 0.0):.2f}, "
             f"{float(cell.get('seconds') or 0.0) / 60:.1f} min{candidates}, {directory}, "
-            f"failure: {failure}, transcripts: {transcripts or '-'}"
+            f"failure: {failure}, transcripts: {transcripts or '-'}, "
+            f"web: {cell.get('web_searches', 0)} searches, {cell.get('web_fetches', 0)} fetches, "
+            f"{cell.get('web_refused', 0)} refused"
         )
     return lines
 
@@ -333,6 +335,12 @@ def _step_changes(a_id: str, a_variant: dict, b_id: str, b_variant: dict) -> lis
         a_candidates, b_candidates = a_step.get("candidates", 1), b_step.get("candidates", 1)
         if a_candidates != b_candidates:
             differences.append(f"candidates {a_candidates} → {b_candidates}")
+        a_web, b_web = a_step.get("web", False), b_step.get("web", False)
+        if a_web != b_web:
+            differences.append(f"web {a_web} → {b_web}")
+        a_shell, b_shell = a_step.get("shell"), b_step.get("shell")
+        if a_shell != b_shell:
+            differences.append(f"shell {a_shell} → {b_shell}")
         if differences:
             changes.append(f"{name}: {', '.join(differences)}")
     return changes

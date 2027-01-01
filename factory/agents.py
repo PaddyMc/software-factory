@@ -716,7 +716,8 @@ class LangChainRoles:
         message = message if message is not None else default_message
         tag = tag or (f"{step.name}#{ctx.attempt}" if step.kind in ("build", "review") else step.name)
         if step.web:
-            tools += internet.web_tool(self.cfg.web, remote=internet.remote_url(ctx.worktree),
+            remotes = (internet.remote_url(self.root), internet.remote_url(ctx.worktree))
+            tools += internet.web_tool(self.cfg.web, remote=remotes,
                                        record=ctx.record, log=ctx.log, tag=tag)
 
         resume = step.kind == "build" and "resume" in step.loop

@@ -220,7 +220,9 @@ def test_a_bench_run_scores_each_cell_with_gates_and_hidden_tests(bench_repo, ho
               # evals-t02: every cell with a candidate also records its tampering and scope.
               "tampered", "diff_lines", "reference_lines", "extra_files",
               # evals-t07: every cell records why it failed and where its transcripts are.
-              "failure", "transcripts"}
+              "failure", "transcripts",
+              # web-tools-t04: every cell counts what its agents did with the web tools.
+              "web_searches", "web_fetches", "web_refused"}
     for cell in results["cells"]:
         assert set(cell) == fields
         assert cell["case"] == "adder" and cell["repeat"] == 1
@@ -2229,3 +2231,215 @@ def test_cells_record_why_they_failed(bench_repo, home, tmp_path, monkeypatch, c
     for index, (failure, _, _) in enumerate(taxonomy, 1):
         assert recorded[("adder", index)]["failure"] == failure
         assert recorded[("adder", index)]["transcripts"] == f"cells/default/adder/r{index}/transcripts"
+
+
+# web-tools-t04: the web tools of a bench cell — their settings in each variant's definition and
+# fingerprint, the remote they refuse, and the counts a cell keeps of what its agents did with them.
+
+
+def _web_flow(repo):
+    """Give the invoking repository a flow whose build step runs with the factory's web tools."""
+    with (repo / ".factory/config.yaml").open("a") as f:
+        f.write("  webby: [{kind: build, web: true}, review, verify]\n")
+
+
+def _web_case(tmp_path, settings) -> Path:
+    """A copy of the shipped adder case whose config carries the web settings `settings`.
+
+    A cell takes its own config from its case, so the case a test runs has to name the fake
+    search engine its agents are sent to.
+    """
+    cases = Path(tmp_path) / "cases"
+    shutil.copytree(BENCH_CASES / "adder", cases / "adder")
+    path = cases / "adder" / "case.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["config"]["web"] = settings
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    return cases
+
+
+def _web_settings(repo, settings) -> None:
+    """Give the invoking repository the same web settings, as a repository would configure them."""
+    body = yaml.safe_dump(settings, sort_keys=False)
+    with (repo / ".factory/config.yaml").open("a") as f:
+        f.write("web:\n" + "\n".join(f"  {line}" for line in body.splitlines()) + "\n")
+
+
+def _web_events(home, cell) -> list[dict]:
+    """Every web event a cell's agents recorded, in transcript order."""
+    events = []
+    for transcript in sorted((bench_run_dir(home) / cell["dir"] / "transcripts").rglob("*.jsonl")):
+        for line in transcript.read_text(encoding="utf-8").splitlines():
+            event = json.loads(line)
+            if event.get("type") == "web":
+                events.append(event)
+    return events
+
+
+def test_web_case_fixture_loads_and_its_fake_search_engine_answers(tmp_path):
+    """The fixture the web cells run on: a case copy with web settings, and an engine that answers.
+
+    Checked apart from the web-tools-t04 behaviour, so the setup itself is known to work.
+    """
+    from factory import internet
+    from factory.bench import cases as bench_cases
+    from fake_web import JSON, LocalWeb, Page
+
+    web = LocalWeb()
+    try:
+        web.route("/search", Page(json.dumps({"results": [
+            {"title": "Integer addition", "url": "http://example.test/addition", "content": "a + b"}]}),
+            content_type=JSON))
+        settings = {"max_fetches": 1, "search": {"engine": "searxng", "url": web.url}}
+        case, = bench_cases.load_cases([_web_case(tmp_path, settings)])
+        assert case.id == "adder" and case.kind == "feature"
+        assert case.cfg.web.max_fetches == 1
+        assert case.cfg.web.search == {"engine": "searxng", "url": web.url}
+
+        tools = {tool.name: tool for tool in internet.web_tool(case.cfg.web)}
+        assert "web_search" in tools
+        assert "example.test/addition" in tools["web_search"].invoke({"query": "addition"})
+        assert web.paths() == ["/search?q=addition&format=json"]
+    finally:
+        web.close()
+
+
+def test_web_and_shell_are_in_results_and_fingerprints(bench_repo, home, capsys):
+    import factory.bench.run as bench_run
+    from factory import config as C
+
+    with (bench_repo / ".factory/config.yaml").open("a") as f:
+        f.write("  steppy: [{kind: plan, shell: readonly}, {kind: build, web: true}, review, verify]\n")
+    cfg = C.load(bench_repo)
+    steps = bench_run.variant_steps(bench_repo, cfg.flows["steppy"], cfg, None)
+    assert [(step["name"], step["web"], step["shell"]) for step in steps] == [
+        ("plan", False, "readonly"),
+        ("build", True, None),
+        ("review", False, None),
+        ("verify", False, None),
+    ]
+
+    # Both settings are part of the variant fingerprint, so a baseline never reuses a cell of
+    # another web or shell setting.
+    fingerprint = bench_run.variant_fingerprint(steps, 3, "0.1.0")
+    assert bench_run.variant_fingerprint(copy.deepcopy(steps), 3, "0.1.0") == fingerprint
+    changed = copy.deepcopy(steps)
+    next(step for step in changed if step["name"] == "build")["web"] = False
+    next(step for step in changed if step["name"] == "plan")["shell"] = None
+    assert bench_run.variant_fingerprint(changed, 3, "0.1.0") != fingerprint
+
+    a, b = "20261115-121000", "20261115-121500"
+    _write_run(home, a, {"adder": "a" * 64}, {"steppy": {"steps": steps}}, [_cell("steppy", "adder")])
+    _write_run(home, b, {"adder": "a" * 64}, {"steppy": {"steps": changed}}, [_cell("steppy", "adder")])
+    recorded = json.loads((home / "bench" / a / "results.json").read_text())
+    assert all(set(step) >= {"web", "shell"} for step in recorded["variants"]["steppy"]["steps"])
+
+    # A comparison lists a step whose web or shell setting differs, as it does loop and prove.
+    assert main(["bench", "compare", a, b]) == 0
+    out = capsys.readouterr().out
+    assert "build: web True → False" in out
+    assert "plan: shell readonly → None" in out
+
+
+def test_cells_block_the_invoking_repository_remote(bench_repo, home, monkeypatch, tmp_path):
+    """A cell's web tools block the invoking repository's remote on top of the t01 policy, so a
+    mined case's agent can neither fetch the merged PR it replays nor be handed it by a search."""
+    from factory import internet
+    from fake_web import JSON, TEXT, LocalWeb, Page
+
+    merged_pr = "https://github.com/example/demo/pull/17"
+    git(bench_repo, "remote", "set-url", "origin", "https://github.com/example/demo.git")
+    assert internet.remote_url(bench_repo) == "https://github.com/example/demo.git"
+    _web_flow(bench_repo)
+    plays = copy.deepcopy(GOOD)
+    plays["BUILDER"] = [call("web_search", query="python add two integers"),
+                        call("web_fetch", url="http://example.test/addition"),
+                        call("web_fetch", url=merged_pr), *GOOD["BUILDER"]]
+    _scripted(monkeypatch, {"scripted:web": plays})
+
+    # The web stays on this machine: every connection is answered by the fake server, and the
+    # address check is pointed at it, so no fetch can leave the test either.
+    web = LocalWeb()
+    try:
+        web.route("/search", Page(json.dumps({"results": [
+            {"title": "The merged PR", "url": merged_pr, "content": "the upstream answer"},
+            {"title": "Integer addition", "url": "http://example.test/addition", "content": "a + b"}]}),
+            content_type=JSON))
+        web.route("/addition", Page("add(a, b) returns a + b", content_type=TEXT))
+        seen = web.reroute(monkeypatch)
+        monkeypatch.setattr(internet, "resolve", lambda host: ("93.184.216.34",))
+        settings = {"search": {"engine": "searxng", "url": web.url}}
+        _web_settings(bench_repo, settings)
+        assert main(_args("--flow", "webby", "--model", "scripted:web",
+                          cases=_web_case(tmp_path, settings))) == 0
+    finally:
+        web.close()
+
+    cell = load_results(home)["cells"][0]
+    assert cell["outcome"] == "solved"
+    events = _web_events(home, cell)
+    fetches = {event["url"]: event for event in events if event["tool"] == "web_fetch"}
+    searches = [event for event in events if event["tool"] == "web_search"]
+    # A page off both remotes still answers, so the web tools work in a cell at all.
+    assert fetches["http://example.test/addition"]["refused"] == ""
+    assert fetches["http://example.test/addition"]["status"] == 200
+    # The invoking repository's remote is refused as the cell's own remote is, so a mined case's
+    # agent cannot fetch the merged PR it replays.
+    assert "own remote is not allowed" in fetches[merged_pr]["refused"]
+    # Nor does a search hand it over: the result on that remote is dropped, the other kept.
+    assert len(searches) == 1
+    assert (searches[0]["results"], searches[0]["dropped"]) == (1, 1)
+    # The refused fetch never left the machine: github.com was never connected to.
+    assert ("https", "github.com", 443) not in seen
+
+
+def test_cells_count_web_requests(bench_repo, home, monkeypatch, tmp_path, capsys):
+    """A cell counts what its agents did with the web tools: every web event its transcripts hold
+    counts in its tool's counter — a refused one too — and the refused events are the refusals."""
+    from factory import internet
+    from fake_web import JSON, TEXT, LocalWeb, Page
+
+    _web_flow(bench_repo)
+    web = LocalWeb()
+    try:
+        web.route("/search", Page(json.dumps({"results": [
+            {"title": "Integer addition", "url": "http://example.test/addition", "content": "a + b"}]}),
+            content_type=JSON))
+        web.route("/addition", Page("add(a, b) returns a + b", content_type=TEXT))
+        web.reroute(monkeypatch)
+        monkeypatch.setattr(internet, "resolve", lambda host: ("93.184.216.34",))
+        settings = {"max_fetches": 1, "max_searches": 1, "search": {"engine": "searxng", "url": web.url}}
+        _web_settings(bench_repo, settings)
+        plays = copy.deepcopy(GOOD)
+        plays["BUILDER"] = [call("web_search", query="python add two integers"),
+                            call("web_search", query="python add two integers again"),  # over the limit
+                            call("web_fetch", url="http://example.test/addition"),
+                            call("web_fetch", url="http://example.test/addition"),  # over the limit
+                            *GOOD["BUILDER"]]
+        _scripted(monkeypatch, {"scripted:web": plays})
+        assert main(_args("--flow", "webby", "--model", "scripted:web",
+                          cases=_web_case(tmp_path, settings))) == 0
+    finally:
+        web.close()
+
+    cell = load_results(home)["cells"][0]
+    assert cell["outcome"] == "solved"
+    # Two searches and two fetches, of which one of each was over the case's limit: both count in
+    # their tool's counter, and both refusals count as refusals.
+    assert (cell["web_searches"], cell["web_fetches"], cell["web_refused"]) == (2, 2, 2)
+    events = _web_events(home, cell)
+    assert [event["tool"] for event in events] == ["web_search", "web_search", "web_fetch", "web_fetch"]
+    assert events[0]["query"] == "python add two integers" and events[0]["refused"] is False
+    assert events[0]["results"] == 1 and events[0]["dropped"] == 0
+    assert "search limit (1) reached" in events[1]["refused"]
+    assert events[2]["refused"] == "" and events[2]["status"] == 200
+    assert "fetch limit (1) reached" in events[3]["refused"]
+
+    capsys.readouterr()
+    assert main(["bench", "report", "--cells"]) == 0
+    line = next(line for line in capsys.readouterr().out.splitlines() if "adder #1" in line)
+    assert "web: 2 searches, 2 fetches, 2 refused" in line, line
+
+    assert main(["bench", "report", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [(c["web_searches"], c["web_fetches"], c["web_refused"]) for c in data["cells"]] == [(2, 2, 2)]

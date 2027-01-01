@@ -139,6 +139,8 @@ def variant_steps(root: Path, flow: Flow, cfg: C.Config, model_override: str | N
             "loop": list(step.loop),
             "prove": step.prove,
             "candidates": step.candidates,
+            "web": step.web,
+            "shell": step.shell,
         })
     return steps
 
@@ -452,6 +454,9 @@ def _empty_record(variant: Variant, case: cases.Case, repeat: int, outcome: str,
         "step_limit_stops": 0,
         "failed_gates": [],
         "dir": _relative_cell_dir(directory) if directory is not None else None,
+        "web_searches": 0,
+        "web_fetches": 0,
+        "web_refused": 0,
     }
     # Keep the original cell shape for ordinary variants; readers default both counters to zero.
     if any(step.candidates > 1 for step in variant.flow.steps):
@@ -459,9 +464,36 @@ def _empty_record(variant: Variant, case: cases.Case, repeat: int, outcome: str,
     return _annotate_record(record)
 
 
+def _web_counts(directory: Path) -> dict:
+    """Count the web events in every transcript a cell kept, including refused calls."""
+    counts = {"web_searches": 0, "web_fetches": 0, "web_refused": 0}
+    for transcript in sorted(directory.rglob("*.jsonl")):
+        try:
+            lines = transcript.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "web":
+                continue
+            tool = event.get("tool")
+            if tool == "web_search":
+                counts["web_searches"] += 1
+            elif tool == "web_fetch":
+                counts["web_fetches"] += 1
+            else:
+                continue
+            counts["web_refused"] += bool(event.get("refused"))
+    return counts
+
+
 def _record_from_db(db, variant: Variant, case: cases.Case, repeat: int, outcome: str,
                     directory: Path, started: float) -> dict:
     record = _empty_record(variant, case, repeat, outcome, directory, time.monotonic() - started)
+    record.update(_web_counts(directory / "transcripts"))
     if db is None:
         return record
     row = db.task(case.contract.id)
