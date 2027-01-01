@@ -37,8 +37,7 @@ def _stalest_first(wt: Path, report: wiki.Report, base_sha: str, sources: list[s
 
     def key(path: str) -> tuple[int, str]:
         commits = report.stale[path]
-        oldest = commits[-1] if commits else ""
-        return rank.get(oldest, len(rank)), path
+        return min((rank.get(sha, len(rank)) for sha in commits), default=len(rank)), path
 
     return sorted(report.stale, key=key)
 
