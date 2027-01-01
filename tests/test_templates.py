@@ -2396,3 +2396,198 @@ def test_docs_describe_the_tag_gate():
     # ------------------------------------------------------------------ the session log
     assert sorted((repo / "docs/sessions").glob("*-tag-gate-t05.md")), \
         "docs/sessions/ has no entry for this task (docs/sessions/<today>-tag-gate-t05.md)"
+
+
+# The web tools (web-tools-t05): the docs describe what t01…t04 shipped — the architecture's agent
+# tools table and `### Web access` section, the reference's `web` configuration with its engines and
+# the `web` and `shell` step keys, `{root}` in `dependency_sources`, the SearXNG setup and its
+# troubleshooting rows, NEXT.md's item 22, the config template's commented `web:` block, the
+# factory-ops skill, and this task's session log entry.
+
+
+def test_the_docs_describe_the_web_tools():
+    """The factory's own docs describe the web tools. docs/architecture.md's agent tools table gains
+    `web_fetch` and `web_search` on plan, test and build steps and the read-only shell on plan
+    steps; its `### Web access` section explains that the factory, not the sandbox, makes the
+    requests, and lists the refusals (private addresses, the repository's remote, allow and block,
+    content types, sizes and limits), the untrusted framing, the web rules and the transcript
+    events, while the Sandbox section still says the sandbox has no network unless `--network`.
+    docs/reference.md's configuration table has `web` with each key and engine, its flows
+    documentation covers the step keys `web` and `shell`, `dependency_sources` documents `{root}`
+    and globs, a SearXNG setup section gives the container command and the settings that enable
+    the JSON format, and troubleshooting has a row for a refused fetch, a missing search key, an
+    unreachable SearXNG and a hit search or fetch limit. NEXT.md marks item 22 done, linking to
+    docs/architecture.md#web-access."""
+    repo = PACKAGE.parent
+
+    # ------------------------------------------- docs/architecture.md: the agent tools table
+    # `web_fetch` and `web_search` arrive with the steps that may have them; the read-only shell
+    # with the plan steps that may have it.
+    rows = [line for line in _doc("architecture.md").splitlines() if line.startswith("|")]
+    for tool in ("web_fetch", "web_search"):
+        named = [r for r in rows if tool in r]
+        assert named, f"the agent tools table has no `{tool}`"
+        for step in ("plan", "test", "build"):
+            assert any(step in r for r in named), f"no `{tool}` row says a {step} step may have it"
+    shells = [r for r in rows if "shell" in r and re.search(r"read-?only", r, re.I)]
+    assert shells, "the agent tools table has no read-only shell"
+    assert any("plan" in r for r in shells), "no read-only shell row says a plan step may have it"
+
+    # ------------------------------------------------ docs/architecture.md: `### Web access`
+    web = _section(_doc("architecture.md"), "### Web access")
+    assert re.search(r"factory[\s\S]{0,300}(?:not|never)[\s\S]{0,40}sandbox"
+                     r"|(?:not|never)[\s\S]{0,40}sandbox[\s\S]{0,300}factory"
+                     r"|sandbox[^\n]{0,60}(?:offline|no network|never makes|doesn.t make)", web, re.I), \
+        "`### Web access` doesn't say the factory, not the sandbox, makes the requests"
+    for what, pattern in (
+        ("private addresses", r"private|loopback|link-local|non-public"),
+        ("the repository's own remote", r"remote"),
+        ("the `web.allow` list", r"allow"),
+        ("the `web.block` list", r"block"),
+        ("content types", r"content[- ]types?|binary"),
+        ("the byte cap", r"bytes"),
+        ("the page cap", r"characters"),
+        ("the per-run limits", r"max_fetches|max_searches|(?:fetch|search) limits?|per-run limits?"),
+        ("the redirect cap", r"redirect"),
+    ):
+        assert re.search(pattern, web, re.I), f"`### Web access` doesn't cover the refusals: {what}"
+    assert re.search(r"untrusted web content", web, re.I), \
+        "`### Web access` doesn't give the untrusted framing's wrapper"
+    assert re.search(r"end of web content", web, re.I), \
+        "`### Web access` doesn't close the untrusted framing"
+    assert re.search(r"web rules", web, re.I), "`### Web access` doesn't cover the web rules"
+    assert re.search(r"never instructions|data, never|as data|not instructions", web, re.I), \
+        "`### Web access` doesn't give the rule that web content is data, never instructions"
+    assert re.search(r"task.s solution", web, re.I), \
+        "`### Web access` doesn't give the rule against looking for this task's solution"
+    assert re.search(r"transcript", web, re.I) and re.search(r"events?", web, re.I), \
+        "`### Web access` doesn't cover the transcript events"
+    assert re.search(r"`?web`? events?|events? of type|type `?web`?", web, re.I), \
+        "`### Web access` doesn't name the `web` transcript event type"
+
+    # The isolation section still says it, whatever the web tools do elsewhere.
+    sandbox = _section(_doc("architecture.md"), "## Sandbox")
+    assert re.search(r"[Nn]o network", sandbox), \
+        "the Sandbox section no longer says the sandbox has no network by default"
+    assert "--network" in sandbox, "the Sandbox section doesn't name `--network`"
+
+    # ------------------------------------------- docs/reference.md: the `web` configuration
+    ref = _doc("reference.md")
+    configure = _section(ref, "## Configure a project")
+    table = _table(configure)
+    web_rows = [r for r in table if r.startswith("| `web")]
+    assert web_rows, "the configuration table has no `web` row"
+    web_doc = " ".join(web_rows)
+    for key in ("allow", "block", "max_fetches", "max_searches", "search"):
+        assert key in web_doc, f"the `web` configuration doesn't document `{key}`"
+    for engine in ("searxng", "brave", "exa", "tavily"):
+        assert engine in web_doc, f"the `web` configuration doesn't list the `{engine}` engine"
+
+    # ------------------------------------------------- docs/reference.md: the step keys
+    lines = configure.splitlines()
+    web_keys = [l for l in lines if re.search(r"`web`|web: true", l)]
+    assert web_keys, "the flows documentation doesn't name the `web` step key"
+    assert any(re.search(r"plan", l) and re.search(r"test", l) and re.search(r"build", l)
+               for l in web_keys), \
+        "the `web` step key isn't documented on plan, test and build steps"
+    assert any(re.search(r"web_fetch|web_search|Web access", l) for l in web_keys), \
+        "the `web` step key isn't tied to the web tools or the architecture's Web access section"
+    shell_keys = [l for l in lines if re.search(r"`shell`|shell: readonly", l)]
+    assert shell_keys, "the flows documentation doesn't name the `shell` step key"
+    assert any("readonly" in l and "plan" in l for l in shell_keys), \
+        "the `shell` step key isn't documented as `readonly` on a plan step"
+    flows_row = _row(table, "flows")
+    for key in ("`web`", "`shell`"):
+        assert key in flows_row, f"the `flows` row doesn't list the {key} step key"
+
+    # ---------------------------------------- docs/reference.md: `dependency_sources` again
+    dependency = _row(table, "dependency_sources")
+    assert "{root}" in dependency, "the `dependency_sources` row doesn't document `{root}`"
+    assert re.search(r"globs?|\*", dependency), "the `dependency_sources` row doesn't document globs"
+
+    # ---------------------------------------------------- docs/reference.md: SearXNG setup
+    headings = [h for h in re.findall(r"^#{2,4} .+$", ref, re.M) if re.search(r"searxng", h, re.I)]
+    assert headings, "reference.md has no SearXNG setup section"
+    searxng = "\n\n".join(_section(ref, h) for h in headings)
+    assert re.search(r"docker run", searxng, re.I), \
+        "the SearXNG section doesn't give the container command"
+    assert re.search(r"settings", searxng, re.I), \
+        "the SearXNG section doesn't name the settings that enable the JSON format"
+    assert re.search(r"formats", searxng, re.I) and re.search(r"json", searxng, re.I), \
+        "the SearXNG section doesn't give the settings that enable the JSON format"
+
+    # ---------------------------------------------- docs/reference.md: troubleshooting rows
+    trouble = _table(_section(ref, "## Troubleshooting"))
+    assert any(re.search(r"refus", r, re.I)
+               and re.search(r"web_fetch|web fetch|private|non-public|remote|allow list"
+                             r"|block list|content type", r, re.I)
+               for r in trouble), \
+        "Troubleshooting has no row for a refused fetch"
+    assert any(re.search(r"web search uses|_API_KEY", r) for r in trouble), \
+        "Troubleshooting has no row for a missing search key"
+    assert any(re.search(r"searxng", r, re.I)
+               and re.search(r"answer|unreachable|running|reach", r, re.I) for r in trouble), \
+        "Troubleshooting has no row for an unreachable SearXNG"
+    assert any(re.search(r"fetch limit|search limit|max_fetches|max_searches", r) for r in trouble), \
+        "Troubleshooting has no row for a hit search or fetch limit"
+
+    # ------------------------------------------------------------------------- NEXT.md
+    nxt = (repo / "NEXT.md").read_text()
+    item_rows = [line for line in nxt.splitlines()
+                 if line.startswith("|") and ("look anything up" in line
+                                               or re.match(r"\| (?:✓ \| )?22[. |]", line))]
+    assert item_rows, "NEXT.md's table has no item 22 row (agents can't look anything up)"
+    assert item_rows[0].startswith("| ✓ |"), "NEXT.md's item 22 isn't marked done in its table"
+    assert "architecture.md#web-access" in item_rows[0], \
+        "the done item doesn't link docs/architecture.md#web-access"
+    item = _section(nxt, "## 22. Agents can't look anything up")
+    assert "**Done.**" in item or "Done:" in item, \
+        "NEXT.md's item 22 section doesn't say it is done"
+    assert "architecture.md#web-access" in item, \
+        "NEXT.md's item 22 section doesn't link docs/architecture.md#web-access"
+
+    # ------------------------------------------------------------------ the session log
+    assert sorted((repo / "docs/sessions").glob("*-web-tools-t05.md")), \
+        "docs/sessions/ has no entry for this task (docs/sessions/<today>-web-tools-t05.md)"
+
+
+def test_the_config_template_documents_web_access():
+    """`factory init` ships the `web:` block commented out, so a fresh repository keeps today's
+    offline behaviour: a prose comment explains it, and every `web` key has its own commented
+    example with a one-line explanation. This repository's .factory/config.yaml keeps the
+    template's comment lines."""
+    repo = PACKAGE.parent
+    template = (PACKAGE / "templates" / "config.yaml").read_text()
+    lines = template.splitlines()
+    assert not re.search(r"^web:", template, re.M), \
+        "the template ships `web:` commented out, never active"
+    assert any(re.match(r"#\s*web:", line) for line in lines), \
+        "the config template has no commented `web:` example"
+    for key in ("allow", "block", "max_fetches", "max_searches", "search"):
+        line = next((l for l in lines if re.match(rf"#\s*{key}:", l)), "")
+        assert line, f"the template's `web:` block has no commented `{key}`"
+        assert re.search(rf"#\s*{key}:[^#]*#\s+\S", line), \
+            f"the commented `{key}` line carries no one-line explanation"
+    prose = [l for l in lines if re.match(r"# [A-Z]", l) and re.search(r"web", l, re.I)]
+    assert prose, "the template has no prose comment explaining the `web:` block"
+    repo_config = (repo / ".factory/config.yaml").read_text().splitlines()
+    for line in prose:
+        assert line in repo_config, f".factory/config.yaml lacks the template's comment {line!r}"
+
+
+def test_the_factory_ops_skill_covers_web_access():
+    """The factory-ops skill answers the operator's two web questions: how to turn web on for a
+    flow, and how to read a task's web requests. The changed template is installed at
+    .claude/skills/factory-ops/ too."""
+    repo = PACKAGE.parent
+    skill = (PACKAGE / "templates/skills/factory-ops/SKILL.md").read_text()
+    slines = skill.splitlines()
+    assert any(re.search(r"web: true|`web`", l) and re.search(r"flows?|steps?", l, re.I)
+               for l in slines), \
+        "the factory-ops skill doesn't cover turning web on for a flow"
+    assert any(re.search(r"web", l, re.I)
+               and re.search(r"transcript|`factory show`|`factory trace`|requests?", l, re.I)
+               for l in slines), \
+        "the factory-ops skill doesn't cover reading a task's web requests"
+    assert (repo / ".claude/skills/factory-ops/SKILL.md").read_text() == skill, \
+        ".claude/skills/factory-ops/SKILL.md is not the shipped factory-ops template"
