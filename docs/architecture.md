@@ -343,6 +343,10 @@ Unsafe checkouts are left untouched. Once per distinct reason the worker logs `n
 
 `factory stop worker` sends SIGTERM (then SIGKILL after `--wait`, if necessary). On SIGTERM the worker terminates its task children, waits for them, exits 1 and removes `worker.json`. Ctrl-C is deliberately different: the worker exits 0 and leaves task runs alive so they can still finish and open their PRs. A crash can leave a stale file, but the next worker or stop command reclaims it.
 
+### One run per task
+
+`factory run TASK` holds a lock on `$FACTORY_HOME/locks/run-TASK` from start to finish (`runlock.py`). A second run of the task on this board stops at once with exit 75, before it touches the worktree, the board or GitHub. The board alone can't say this: a run stays `queued` there until its first agent starts. The worker, plan runs and land's fixes also check the lock before they start a task, and the worker checks it before it updates the checkout. The system releases the lock when the process ends, even when it is killed. Claims, below, do the same job between boards.
+
 ### Claims
 
 - **Which runs claim.** Before any agent runs, every fresh build claims its task, and every resolve, conflict, CI or review rework and `--force` rebuild claims its existing PR. `--no-pr` runs and bench runs never claim. A worker child follows these same rules.

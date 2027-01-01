@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from . import ci, config as C, contracts, gates as G, handoff, lander, landstate, prbody, sandbox as S, scheduler, stack
+from . import ci, config as C, contracts, gates as G, handoff, lander, landstate, prbody, runlock, sandbox as S, scheduler, stack
 from .db import ACTIVE, DB, pid_alive
 from .pipeline import PipelineError, Stopped, git, remove_worktree
 from .stack import PR_NUMBER, comment
@@ -368,8 +368,8 @@ class Fixes:
             child = self.children.get(task.id)
             if child is not None and child.poll() is None:
                 continue
-            if row["pid"] and pid_alive(row["pid"]):
-                continue
+            if row["pid"] and pid_alive(row["pid"]) or runlock.running(self.db.path.parent, task.id):
+                continue                # before the reservation: a refused child would still use up a fix
             running = sum(kid.poll() is None for kid in self.children.values())
             if running >= self.cfg.land.fix_parallel:
                 continue

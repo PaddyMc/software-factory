@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import agents, contracts, gates, prices, scheduler
+from . import agents, contracts, gates, prices, runlock, scheduler
 from . import config as C
 from .config import Config
 from .db import ACTIVE, DB, now, open_db, pid_alive
@@ -201,7 +201,7 @@ class _CheckoutUpdate:
 def _live_task_runs(db: DB, running: dict) -> set[str]:
     """Every task with a live child here or elsewhere, across the whole board."""
     live = {task_id for task_id, proc in running.items() if proc.poll() is None}
-    live.update(row["id"] for row in db.tasks() if row["status"] in ACTIVE and pid_alive(row["pid"]))
+    live.update(row["id"] for row in db.tasks() if _running_elsewhere(db, row, running))
     return live
 
 
@@ -229,9 +229,11 @@ def _tasks(db: DB, plans: list[Path]) -> list:
     return ordered
 
 
-def _running_elsewhere(row, running: dict) -> bool:
-    return (row["id"] not in running and row["status"] in ACTIVE
-            and row["pid"] is not None and pid_alive(row["pid"]))
+def _running_elsewhere(db: DB, row, running: dict) -> bool:
+    """A live run this worker didn't start, including one still `queued` before its first agent."""
+    return row["id"] not in running and (
+        row["status"] in ACTIVE and row["pid"] is not None and pid_alive(row["pid"])
+        or row["status"] in STARTABLE and runlock.running(db.path.parent, row["id"]))
 
 
 def _ran_today(db: DB, row) -> bool:
@@ -256,7 +258,7 @@ def _startable(db: DB, cfg: Config, row, refused: set[str], running: dict, claim
             and row["id"] not in refused and row["id"] not in running and row["id"] not in claim_lost
             and (row["status"] != "failed" or not _ran_today(db, row))
             and not gates.manual_reason(db.contract(row["id"]), cfg)
-            and not _running_elsewhere(row, running) and db.ready(row["id"]))
+            and not _running_elsewhere(db, row, running) and db.ready(row["id"]))
 
 
 def _waiting_detail(db: DB, rows: list, refused: set[str], running: dict, started: set[str]) -> tuple[str, bool]:
@@ -266,7 +268,7 @@ def _waiting_detail(db: DB, rows: list, refused: set[str], running: dict, starte
     suffix = f"; {retries} failed task(s) retry after 00:00 UTC" if retries else ""
     suffix += f"; {claimed} task(s) claimed by other boards" if claimed else ""
     for row in rows:
-        if _running_elsewhere(row, running):
+        if _running_elsewhere(db, row, running):
             return f"{row['id']} is running elsewhere (pid {row['pid']}){suffix}", True
 
     open_prs = [row for row in rows if row["status"] == "pr_open" and row["pr_url"]
@@ -279,7 +281,7 @@ def _waiting_detail(db: DB, rows: list, refused: set[str], running: dict, starte
         return f"PRs wait for a merge or a review: {detail}{suffix}", False
 
     for row in rows:
-        if row["status"] not in STARTABLE or row["id"] in refused or _running_elsewhere(row, running):
+        if row["status"] not in STARTABLE or row["id"] in refused or _running_elsewhere(db, row, running):
             continue
         unmet = db.deps(db.contract(row["id"]))[1]
         if unmet:

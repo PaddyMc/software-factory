@@ -214,6 +214,19 @@ def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
 
 
 def cmd_run_one(a) -> int:
+    """Run one task, unless a run of it is alive on this board: then nothing is touched, and the exit code is
+    the one of a run that lost its claim."""
+    from . import runlock
+
+    with runlock.hold(factory_home(), a.task_id) as holder:
+        if holder:
+            print(f"{a.task_id} is already running on this board ({holder}); "
+                  f"follow it with `factory logs {a.task_id} -f`", file=sys.stderr)
+            return 75
+        return _run_one(a)
+
+
+def _run_one(a) -> int:
     import os
 
     from .agents import LangChainRoles, flow_models, missing_keys, same_model_warning

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import claims
+from . import claims, runlock
 from .db import ACTIVE, DB, pid_alive
 from .observe import counts, human_secs, strip
 
@@ -85,13 +85,15 @@ def startable(db: DB, plan: Plan, tid: str, started: set[str]) -> bool:
     merged or with an open PR. A task that failed in an earlier run starts again; one that fails in this run does not."""
     row = db.task(tid)
     return (row is not None and live_claim(row) is None and tid not in started and tid not in plan.manual
-            and row["status"] in ("queued", "failed", "conflict", "ci_failed", "changes_requested") and db.ready(tid))
+            and row["status"] in ("queued", "failed", "conflict", "ci_failed", "changes_requested") and db.ready(tid)
+            and not runlock.running(db.path.parent, tid))
 
 
 def elsewhere(db: DB, plan: Plan, running: dict) -> list[str]:
     """Tasks of the plan being run by another `factory run`; their dependents wait for them."""
     return [t for t in plan.tasks if t not in running
-            and (r := db.task(t)) is not None and r["status"] in ACTIVE and pid_alive(r["pid"])]
+            and (r := db.task(t)) is not None
+            and (r["status"] in ACTIVE and pid_alive(r["pid"]) or runlock.running(db.path.parent, t))]
 
 
 def run(db: DB, plan: Plan, launch: Callable[[str, list[str]], subprocess.Popen],
