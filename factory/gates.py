@@ -137,6 +137,12 @@ def run_gates(task: Task, worktree: Path, base: str, sha: str, sandbox, cfg: Con
     plan_touched = task.plan in files
     add(Gate("plan_untouched", not plan_touched, f"{task.plan} edited" if plan_touched else "plan unchanged"))
 
+    if cfg.wiki:
+        wiki = cfg.wiki.rstrip("/")
+        edited = [f for f in files if f.startswith(f"{wiki}/")]
+        add(Gate("wiki_untouched", not edited,
+                 "wiki files edited: " + ", ".join(edited) if edited else "wiki unchanged"))
+
     if test_commit:
         present = set(git(worktree, "ls-tree", "--name-only", sha, "--", *test_files).splitlines())
         removed = []
