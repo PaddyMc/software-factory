@@ -312,7 +312,9 @@ Every step is idempotent, so `factory deploy` on an existing box only updates it
 - **Depends on:** [devbox](devbox.md). `deploy-t01` waits for `devbox-t06`, the last devbox task, so a deployed box runs the finished worker and its README section exists to extend.
 - **Required by:** none.
 - **Overlaps, with no ordering:** [security-review](security-review.md) `security-review-t02` changes `factory/config.py`, and `security-review-t06` changes `factory/cli.py`. The factory's conflict resolution handles them.
-- **Related:** NEXT.md item 6 ("Runs need this machine"). One deployed box runs the backlog; a shared board and hosted workspaces stay open there.
+- **Related:**
+  - NEXT.md item 6 ("Runs need this machine"). One deployed box runs the backlog; hosted workspaces stay open there.
+  - [fleet](fleet.md). `fleet-t07` shows a deployed box's factories beside the ones on your machine, read over SSH.
 
 ## Notes / Out of Scope
 

@@ -10,7 +10,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | Nothing measures the factory itself. Done: `factory stats` ([Measuring the factory](docs/architecture.md#measuring-the-factory)) and `factory bench` ([Evaluating flows](docs/architecture.md#evaluating-flows-factory-bench)) | — | — |
 | 4 | Learn from feedback. Planned as a knowledge crew: [wiki](docs/plans/wiki.md) | medium | 1, 3 |
 | ✓ | Steer a running agent. Done: [Steering a run](docs/architecture.md#steering-a-run) | — | — |
-| 6 | Runs need this machine. Several boxes can share one backlog through [claims](docs/architecture.md#claims); a **shared board** for one live view of every box stays open | large | — |
+| 6 | Runs need this machine. Several boxes can share one backlog through [claims](docs/architecture.md#claims); one live view of every box is planned in item 34, and a **shared board** with one budget across them stays open | large | — |
 | ✓ | Reshape the agent flow. Done: [Agent flows](docs/architecture.md#agent-flows) | — | — |
 | ✓ | Compare flows and setups. Done: [Evaluating flows (factory bench)](docs/architecture.md#evaluating-flows-factory-bench) | — | — |
 | ✓ | The steps of a flow are still the first version's. Done: [The strict flow](docs/architecture.md#the-strict-flow) | — | — |
@@ -38,6 +38,7 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | 31. [Nothing checks a release end to end with real models](docs/architecture.md#the-tag-gate) | Done: [The tag gate](docs/architecture.md#the-tag-gate) — real models build, land and promote the three-task notes project, then hidden checks run on the promoted head | — | — |
 | ✓ | 32 | Land doesn't say what it needs from you. Done: [Shared land state](docs/architecture.md#shared-land-state) records each handoff and its next step for the terminal, web page and every machine running land ([plan](docs/plans/land-handoffs.md)) | — | — |
 | 33 | `factory status` and `factory web` are hard to read, repeat themselves, and disagree about what needs you. Planned: [polish](docs/plans/polish.md) | medium | 20 (`thought-timeline-t03`), 32 (shipped) |
+| 34 | Several factories can't be seen together: each has its own board, terminal view and web page, and nothing lists them. Planned: [fleet](docs/plans/fleet.md) | medium | 33 |
 
 ## 1. Act on human PR review comments
 
@@ -131,7 +132,7 @@ Later, holdout tests could be written at plan time by `/plan-workstream` and kep
 
 **Sketch.** First, a shared board: state in a server database (Postgres, say) instead of the local SQLite file, so agents run on a cloud box while you watch from the laptop. Keep the offline bubblewrap sandbox. The box needs dependencies fetched ahead of time, since the sandbox is offline, and its own `gh` login. Lowest priority: local runs are a deliberate trade for the offline sandbox.
 
-[Item 18](#18-run-the-backlog-unattended) covers the part that needs neither a shared board nor hosted workspaces: long-running workers on one or more remote boxes, watched with `factory web` over `ssh -L`. Each run claims its task with a draft PR, so several boxes can share one backlog through claims. The shared board stays open for one live view of every box and one budget across them.
+[Item 18](#18-run-the-backlog-unattended) covers the part that needs neither a shared board nor hosted workspaces: long-running workers on one or more remote boxes, watched with `factory web` over `ssh -L`. Each run claims its task with a draft PR, so several boxes can share one backlog through claims. One live view of every box is planned in [item 34](#34-several-factories-cant-be-seen-together), which reads each box's board over SSH instead of sharing a database. One budget across boxes stays open.
 
 ## 7. Reshape the agent flow
 
@@ -414,3 +415,13 @@ The [compact-status plan](docs/plans/compact-status.md) builds on the shipped we
 - One board model decides what needs you, what is running, what is landing and what is next, for the terminal and the web page.
 - `factory status` and `factory top` share one layout: what needs you first, each with the command that fixes it, and one line per open plan.
 - The web page keeps its dark look and loses what repeats: two pages in the navigation, three lights in the header, errors in one sentence. The [mockups](docs/design/webui/README.md) and the stylesheet are done; the tasks move one page at a time.
+
+## 34. Several factories can't be seen together
+
+**Gap.** Each repository's factory has its own board, terminal view and web page. Nothing lists the factories on a machine, and a board can be anywhere its config's `home:` says. On 2026-12-31 one laptop had three in use, with agents running in two. A task in one had failed because the provider's credits ran out, and only that repository's board showed it. Today's spend, and what needs you, have to be added up by hand.
+
+**Plan.** [docs/plans/fleet.md](docs/plans/fleet.md) (planned 2027-01-01, tasks `fleet-t01`…`t09`, after [polish](docs/plans/polish.md)):
+- Running a factory puts it on the machine's list. `factory fleet` reads every board on the list, read-only, and shows each running agent, what needs you with a command to paste, and today's spend. `--watch` keeps it on screen.
+- `factory web` gets an All factories page, which links to each factory's own page.
+- `factory fleet add --ssh HOST` adds another machine, read by running one read-only command on it. There is no server.
+- It only watches. Acting on other factories, and one budget or agent limit across them, stay open.

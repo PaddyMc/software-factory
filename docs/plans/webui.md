@@ -621,7 +621,7 @@ None: the project sets no `e2e`. `test_web_serves_the_board_and_its_assets_over_
 - **Writing or editing plans and contracts.** Plans are written with `/plan-workstream` and live in git.
 - **Choosing models per role, `--no-pr`, `--network`, `--no-sandbox`, `--skip-gates` and `--force`** from the run form. They stay terminal-only, because each one weakens a safeguard.
 - **A light theme.** The page is dark, like the site.
-- **More than one project per page.** Each `factory web` shows the board of the repository it was started in. One page for every board under `~/.local/share/factory/` is deferred.
+- **More than one project per page.** Each `factory web` shows the board of the repository it was started in. One page for every board is planned in [fleet](fleet.md).
 - **Remote access and accounts.** There is no `--host` option and no login: tunnel over SSH. A shared board is NEXT.md item 6.
 - **A JSON API, search, filters and charts.** These are deferred until a page needs them.
 - **Notifications.** `factory run --notify` stays the way to be told a run ended.

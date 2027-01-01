@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3 need you · All factories</title>
+<link rel="stylesheet" href="../../../factory/web/static/style.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="board.html">software-factory</a>
+  <nav class="nav" aria-label="Pages"><a href="board.html">Board</a><a href="plans.html">Plans</a></nav>
+  <div class="lights">
+    <span title="Up 4 hours, process 4121"><i class="light"></i>Worker running</span>
+    <span title="Watching, last pass 2 minutes ago"><i class="light"></i>Landing on</span>
+    <span title="$368.49 since the first run">$0.33 of $100 today</span>
+  </div>
+  <details class="menu" id="menu"><summary aria-label="More">•••</summary><div>
+    <form method="post" action="#"><button class="item" title="factory sync">Load plans</button></form>
+    <form method="post" action="#"><button class="item" title="factory status --refresh">Check GitHub</button></form>
+    <a class="item" href="activity.html">Commands you ran</a>
+    <a class="item" href="fleet.html">All factories</a>
+  </div></details>
+</div></header>
+<div class="banner" role="alert" hidden>Can’t reach factory web. This page stopped updating.</div>
+<main class="wrap" data-refresh="5">
+<div class="head">
+  <h1>3 things need you.</h1>
+  <p class="sub">3 agents are running across 4 factories on 2 machines. $0.98 spent today, not counting devbox.</p>
+</div>
+
+<section class="block" aria-label="Needs you">
+<ul class="rows">
+  <li class="row">
+    <i class="mark s-failed"></i>
+    <div>
+      <h3>The trunk is red <span>software-factory, 3 minutes ago</span></h3>
+      <p class="why">dev is red at 3fa9c1d: tests. Fix dev, or re-run the failed checks if they are flaky. Land merges nothing until dev is green.</p>
+    </div>
+    <div class="acts"><a class="btn" href="#">Open the checks</a></div>
+  </li>
+  <li class="row">
+    <i class="mark s-attn"></i>
+    <div>
+      <h3><a href="task.html">web-tools-t04</a> <span>software-factory, 17 minutes ago</span></h3>
+      <p class="why">CI fails on its head: tests.</p>
+    </div>
+    <div class="acts"><span class="cmd"><code>cd ~/git/software-factory &amp;&amp; factory run web-tools-t04</code><button class="copy" type="button">Copy</button></span></div>
+  </li>
+  <li class="row">
+    <i class="mark s-failed"></i>
+    <div>
+      <h3>payment-provider-removal-t02 <span>storefront, 21 hours ago</span></h3>
+      <p class="why">This request would exceed your available credits given your current in-flight requests.</p>
+    </div>
+    <div class="acts"><span class="cmd"><code>cd ~/git/shop/storefront &amp;&amp; factory run payment-provider-removal-t02</code><button class="copy" type="button">Copy</button></span></div>
+  </li>
+</ul>
+</section>
+
+<section class="block" aria-labelledby="h-run">
+<h2 id="h-run">Running <span>3</span></h2>
+<ul class="rows">
+  <li class="row running">
+    <i class="mark s-live"></i>
+    <div><h3><a href="task-running.html">land-handoffs-t09</a> <span>software-factory, kimi-k3.1-pro</span></h3><p class="goal" title="Two landings on two boards share one repository’s records for a day">Two landings on two boards share one repository’s records for a day</p></div>
+    <div class="stage"><span>Building, quiet for 19m</span><span>17 of 170 steps</span><progress class="meter" value="17" max="170" aria-label="17 of 170 steps"></progress></div>
+    <span class="num">20m</span><span class="num">$1.58</span>
+    <div class="acts"></div>
+  </li>
+  <li class="row running">
+    <i class="mark s-live"></i>
+    <div><h3><a href="task-running.html">web-tools-t03</a> <span>software-factory</span></h3><p class="goal" title="Planners get a read-only shell">Planners get a read-only shell</p></div>
+    <div class="stage"><span>Running the gates</span></div>
+    <span class="num">3m</span><span class="num"></span>
+    <div class="acts"></div>
+  </li>
+  <li class="row running">
+    <i class="mark s-live"></i>
+    <div><h3>checkout-smoke-t01 <span>storefront, glm-5.3</span></h3><p class="goal" title="One test buys one item, from the home page to the receipt">One test buys one item, from the home page to the receipt</p></div>
+    <div class="stage"><span>Reviewing</span><span>38 of 60 steps</span><progress class="meter" value="38" max="60" aria-label="38 of 60 steps"></progress></div>
+    <span class="num">11m</span><span class="num">$2.48</span>
+    <div class="acts"></div>
+  </li>
+</ul>
+</section>
+
+<section class="block" aria-labelledby="h-factories">
+<h2 id="h-factories">Factories <span>4</span></h2>
+<ul class="rows">
+  <li class="row">
+    <i class="mark s-held"></i>
+    <div><h3>search-index <span>$0.00 today</span></h3><p>Worker off, landing off. 1 open plan, 1 task ready, none landing.</p></div>
+    <div class="acts"><span class="cmd"><code>cd ~/git/shop/search-index &amp;&amp; factory web</code><button class="copy" type="button">Copy</button></span></div>
+  </li>
+  <li class="row">
+    <i class="mark s-live"></i>
+    <div><h3>software-factory <span>$0.33 of $100 today</span></h3><p>Worker running, landing on. 9 open plans, 3 tasks ready, 9 landing.</p></div>
+    <div class="acts"><a class="btn" href="board.html">Open its board</a></div>
+  </li>
+  <li class="row">
+    <i class="mark s-failed"></i>
+    <div><h3>software-factory on devbox <span>12 minutes ago</span></h3><p class="why">devbox can’t be reached: Connection timed out.</p><p>It had its worker running, landing off, 9 open plans, 3 tasks ready and 9 landing.</p></div>
+    <div class="acts"></div>
+  </li>
+  <li class="row">
+    <i class="mark s-live"></i>
+    <div><h3>storefront <span>$0.65 today</span></h3><p>Worker off, landing on. 8 open plans, 2 tasks ready, 1 landing.</p></div>
+    <div class="acts"><span class="cmd"><code>cd ~/git/shop/storefront &amp;&amp; factory web</code><button class="copy" type="button">Copy</button></span></div>
+  </li>
+</ul>
+</section>
+
+<footer class="foot">factory 0.1.0, board in ~/.local/share/factory/software-factory</footer>
+</main>
+</body>
+</html>

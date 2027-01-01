@@ -16,6 +16,7 @@ Open them straight from a checkout: each one links the real stylesheet, `factory
 | [confirm.html](confirm.html) | The page before Stop or Remove worktree |
 | [activity.html](activity.html) | Commands you ran from the page, with their output |
 | [plans.html](plans.html) | Every plan doc: open ones, then the finished ones folded |
+| [fleet.html](fleet.html) | Every factory you run: what needs you, which agents are running, and each factory's state. Planned in [fleet](../../plans/fleet.md) |
 | [plan.html](plan.html) | One plan, rendered: its contents, its contracts as task lines, and its task ids linked |
 
 The data is made up. Links between the pages work, and the forms and buttons do nothing.
