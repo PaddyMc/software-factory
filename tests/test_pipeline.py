@@ -7,6 +7,7 @@ except the LLM (ScriptedModel) and GitHub (fake `gh` + a bare `origin`).
 import json
 import re
 import shutil
+import socket
 from pathlib import Path
 
 import pytest
@@ -3571,3 +3572,109 @@ def test_a_cut_run_output_is_kept_beside_the_transcript(factory_repo, home, fake
     result = next(e["content"] for e in events if e["type"] == "tool" and e["name"] == "run")
     assert "run-001.txt" in result            # the marker the agent read names the saved file
     assert [p.name for p in Path(build["transcript"]).parent.glob("*.out")] == [out.name]   # only this run's
+
+
+# ------------------------------------------------------- web search, before any work (web-tools-t02)
+
+
+def _closed_port() -> int:
+    """A loopback port nothing is listening on, so a probe of it cannot be answered."""
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        return held.getsockname()[1]
+
+
+def _web_flow(engine: str, url: str | None = None) -> str:
+    """Config whose flow has a web step, searching through the engine `web.search` names."""
+    search = f"{{engine: {engine}, url: '{url}'}}" if url else f"{{engine: {engine}}}"
+    return (f"flow: webby\n"
+            f"web:\n"
+            f"  search: {search}\n"
+            f"flows:\n"
+            f"  webby:\n"
+            f"    - plan\n"
+            f"    - {{kind: build, web: true}}\n"
+            f"    - review\n"
+            f"    - gates\n"
+            f"    - verify\n")
+
+
+def test_a_web_flow_without_its_search_key_is_refused_before_work(factory_repo, home, fake_gh,
+                                                                 monkeypatch, capsys):
+    """A run whose flow has a web step refuses before any work when the engine's key is missing
+    from the environment -- a task run or a plan run -- naming the engine and the key to set:
+    `web search uses ENGINE: set KEY`. With the key there, the same flow runs on and its web step's
+    agent gets `web_search` beside `web_fetch`; a flow with no web step asks for no key at all,
+    and neither does searxng, which has none."""
+    plays = scripts(review_verdicts=["APPROVE"])
+    calls = _use_model(monkeypatch, plays)
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    _flow_config(factory_repo, _web_flow("brave"))
+
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 1
+    said = capsys.readouterr()
+    assert "web search uses brave: set BRAVE_API_KEY" in said.out + said.err
+    assert calls == []                                      # no agent ran: refused before any work
+    assert not (home / "worktrees/demo-t01").exists()
+    assert open_db(home).runs("demo-t01") == []             # and nothing was run or built
+
+    monkeypatch.setattr("factory.scheduler.run", lambda db, plan, launch: {})   # nothing may start
+    assert main(["run", "demo", "--parallel", "1", *SANDBOX]) == 1              # a plan run too
+    said = capsys.readouterr()
+    assert "web search uses brave: set BRAVE_API_KEY" in said.out + said.err
+    assert open_db(home).runs("demo-t01") == [] and not (home / "worktrees/demo-t01").exists()
+
+    _flow_config(factory_repo, _web_flow("tavily"))          # each engine names its own key
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 1
+    said = capsys.readouterr()
+    assert "web search uses tavily: set TAVILY_API_KEY" in said.out + said.err
+    assert calls == [] and not (home / "worktrees/demo-t01").exists()
+
+    monkeypatch.setenv("BRAVE_API_KEY", "fixture-key")       # with the key, the same flow runs on
+    _flow_config(factory_repo, _web_flow("brave"))
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    assert open_db(home).task("demo-t01")["status"] == "pr_open"
+    said = capsys.readouterr()
+    assert "web search uses" not in said.out + said.err
+    bound = plays["_tools"]                                   # the agents the run created, in order
+    assert "web_search" in bound[1] and "web_fetch" in bound[1]    # the web step's agent can search
+    assert "web_search" not in bound[0] and "web_fetch" not in bound[0]   # the plan step's cannot
+
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)       # a flow with no web step needs no key
+    _flow_config(factory_repo, "web:\n  search: {engine: brave}\n")
+    scheduled = []
+    monkeypatch.setattr("factory.scheduler.run",
+                        lambda db, plan, launch: scheduled.append(plan) or {})
+    assert main(["run", "demo", "--parallel", "1", *SANDBOX]) == 0
+    said = capsys.readouterr()
+    assert "web search uses" not in said.out + said.err
+    assert scheduled                                       # it went on to the work, key or no key
+
+
+def test_an_unreachable_searxng_only_warns(factory_repo, home, fake_gh, monkeypatch, capsys):
+    """searxng has no key to ask for, so a run with a web step checks its URL instead, and an
+    instance that does not answer is warned about, on the run's terminal, without refusing: the
+    run goes on, the agent still gets `web_search`, and its failing search comes back to it as
+    `error: …`, recorded like any search, so it can carry on and the run ends in a pull request."""
+    plays = scripts(review_verdicts=["APPROVE"])
+    plays["BUILDER"].insert(0, call("web_search", query="how to greet someone"))
+    _use_model(monkeypatch, plays)
+    _flow_config(factory_repo, _web_flow("searxng", url=f"http://127.0.0.1:{_closed_port()}"))
+
+    assert main(["run", "demo-t01", "--skip-gates", SKIP, *SANDBOX]) == 0
+    assert open_db(home).task("demo-t01")["status"] == "pr_open"     # warned, and not refused
+
+    said = capsys.readouterr()
+    run_log = (home / "logs/demo-t01.log").read_text()
+    warned = [line for line in (said.out + said.err + run_log).splitlines() if "searxng" in line]
+    assert warned, said.out + said.err + run_log          # the warning names the engine
+    assert any(word in line.lower() for line in warned
+               for word in ("warn", "answer", "unreach", "reach", "respond", "down")), warned
+
+    build = next(r for r in open_db(home).runs("demo-t01") if r["role"] == "build")
+    events = [json.loads(line) for line in open(build["transcript"])]
+    assert any(e["type"] == "web" and e["tool"] == "web_search" for e in events)   # the search, recorded
+    answer = next(e["content"] for e in events if e["type"] == "tool" and e["name"] == "web_search")
+    assert answer.startswith("error:"), answer                # it comes back to the agent, who goes on
+    assert "web_search" in plays["_tools"][1]                 # the web step's agent really can search

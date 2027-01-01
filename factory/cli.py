@@ -131,6 +131,29 @@ def _security_warnings(flow: F.Flow, cfg: C.Config, models: dict[str, str]) -> l
     return warnings
 
 
+def _web_search_preflight(flow: F.Flow, cfg: C.Config) -> bool:
+    """Check search configuration before a task or plan creates a run or worktree."""
+    if not any(step.web for step in flow.steps) or not cfg.web.search:
+        return True
+    import http.client
+
+    from . import internet
+
+    engine = cfg.web.search.get("engine", "")
+    key = internet.SEARCH_KEYS.get(engine)
+    if key and not os.environ.get(key):
+        print(f"web search uses {engine}: set {key}", file=sys.stderr, flush=True)
+        return False
+    if engine == "searxng":
+        url = cfg.web.search.get("url", "")
+        try:
+            internet.probe_searxng(url)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            print(f"warning: web search uses searxng at {url}, but it did not answer: {e}",
+                  file=sys.stderr, flush=True)
+    return True
+
+
 def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
     """Every task of one plan: one PR each, dependents stacked on their dependencies' open PRs."""
     import os
@@ -162,6 +185,8 @@ def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
         print(e, file=sys.stderr)
         return 1
     if _refuse_test_step_without_paths(flow, cfg):
+        return 1
+    if not _web_search_preflight(flow, cfg):
         return 1
     if a.flow is None and name in cfg.plan_flows:
         a.flow = flow.name                         # children resolve the same flow as this plan run
@@ -207,6 +232,8 @@ def cmd_run_one(a) -> int:
         return 1
     fix_flow = flow.name == "fix"
     if _refuse_test_step_without_paths(flow, cfg):
+        return 1
+    if not _web_search_preflight(flow, cfg):
         return 1
     errs = contracts.validate_tasks([task], contracts.load_all(root))
     if errs:
