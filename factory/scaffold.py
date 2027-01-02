@@ -12,6 +12,8 @@ import json
 from importlib import resources
 from pathlib import Path
 
+import yaml
+
 from . import config as C
 from .contracts import discover_plans
 
@@ -33,13 +35,33 @@ def unit_test_preset(root: Path) -> list[str]:
     return []
 
 
-def config_text(root: Path, session_log: str | None) -> str:
+def _wiki_config(wiki: str) -> str:
+    return yaml.safe_dump({"wiki": wiki}, default_flow_style=False, sort_keys=False)
+
+
+def config_text(root: Path, session_log: str | None, wiki: str | None = None) -> str:
     text = (templates() / "config.yaml").read_text().replace("name: my-project", f"name: {json.dumps(root.name)}", 1)
     if session_log:
         text = text.replace("# session_log: docs/sessions", f"session_log: {session_log}", 1)
+    if wiki is not None:
+        text = text.replace("# wiki: docs/wiki", _wiki_config(wiki).strip(), 1)
     if unit := unit_test_preset(root):
         text = text.replace('# unit_tests: ["pytest -q tests/unit"]', f"unit_tests: {json.dumps(unit)}", 1)
-    return text
+    # A newly initialised repository keeps the familiar default flow, with strict available too. The
+    # other examples stay commented; an existing or hand-written config without `flows:` uses FALLBACK.
+    lines, in_default_or_strict = [], False
+    for line in text.splitlines():
+        if line in ("# flow: default", "# flows:"):
+            line = line[2:]
+        elif line.startswith(("#   default:", "#   strict:")):
+            in_default_or_strict = True
+            line = line[2:]
+        elif in_default_or_strict and line.startswith("#     -"):
+            line = line[2:]
+        elif line.startswith("#   "):
+            in_default_or_strict = False
+        lines.append(line)
+    return "\n".join(lines) + "\n"
 
 
 def _files(node, prefix: str = ""):
@@ -80,7 +102,7 @@ def guidance_section(root: Path, cfg: C.Config) -> tuple[str, str, str]:
 
 
 def init(root: Path, *, force: bool = False, skills: bool = True,
-         session_log: str | None = DEFAULT_SESSION_LOG) -> list[tuple[str, str, str]]:
+         session_log: str | None = DEFAULT_SESSION_LOG, wiki: str | None = None) -> list[tuple[str, str, str]]:
     """Scaffold `root`; returns (action, path, note) for every file considered."""
     done: list[tuple[str, str, str]] = []
 
@@ -110,7 +132,17 @@ def init(root: Path, *, force: bool = False, skills: bool = True,
         dest.symlink_to(target, target_is_directory=True)
         done.append(("linked", rel, f"-> {target}"))
 
-    write(C.CONFIG_PATH, config_text(root, session_log))
+    write(C.CONFIG_PATH, config_text(root, session_log, wiki))
+    config_path = root / C.CONFIG_PATH
+    if wiki is not None and not force:
+        text = config_path.read_text()
+        data = yaml.safe_load(text)
+        if data is None or isinstance(data, dict) and "wiki" not in data:
+            with config_path.open("a") as f:
+                if text and not text.endswith("\n"):
+                    f.write("\n")
+                f.write(_wiki_config(wiki))
+            done[-1] = ("wrote", C.CONFIG_PATH, "appended wiki setting")
     cfg = C.load(root)          # what the repository now has, which may be an existing config
     if skills:
         for name in SKILLS:
@@ -127,5 +159,8 @@ def init(root: Path, *, force: bool = False, skills: bool = True,
             write(f"{cfg.session_log.rstrip('/')}/README.md", (templates() / "session-log.md").read_text())
     if not discover_plans(root, cfg):
         write(f"{plans_dir(cfg)}/example.md", (templates() / "example-plan.md").read_text())
+    if wiki is not None:
+        for name in ("SCHEMA.md", "index.md", "log.md"):
+            write((Path(wiki) / name).as_posix(), (templates() / "wiki" / name).read_text())
     done.append(guidance_section(root, cfg))
     return done

@@ -1,11 +1,11 @@
 """Named agent flows: the ordered list of steps a task goes through.
 
-A repository defines flows under `flows:` in `.factory/config.yaml` and picks one with `flow:`;
-without either, the built-in `default` flow runs, which is today's plan -> build -> review ->
-gates -> verify pipeline. Each step has a kind, which fixes the agent's tools and how its output
-is used, plus an optional name, model, step limit and loop behaviours. An optional test step writes
-acceptance tests directly before the builds. A flow without a `gates` step gets one
-inserted after its last review step (or its last build step), so gates always decide the PR.
+A repository defines flows under `flows:` in `.factory/config.yaml` and must pick one with `flow:`.
+Without `flows:`, the FALLBACK flow runs: build, review and gates. `default` and `strict` are
+ordinary configured names, not built-ins. Each step has a kind, which fixes the agent's tools and
+how its output is used, plus an optional name, model, step limit and loop behaviours. An optional
+test step writes acceptance tests directly before the builds. A flow without a `gates` step gets
+one inserted after its last review or security step (or its last build step), so gates always decide the PR.
 This module only parses and validates the config; running a flow lives in the pipeline.
 """
 
@@ -16,23 +16,25 @@ from dataclasses import dataclass
 
 from .config import ConfigError
 
-KINDS = ("plan", "test", "build", "review", "verify", "gates")
+KINDS = ("plan", "test", "build", "review", "security", "verify", "gates")
 LOOP = ("trim", "map", "nudge", "resume")
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 RESERVED = ("resolve", "ci", "pr", "human_review", "planner", "tester", "builder", "reviewer", "verifier",
-            "select", "selector", "land", "lander")
+            "select", "selector", "land", "lander", "release", "releaser", "fixer", "fix-review")
 
 
 @dataclass(frozen=True)
 class Step:
     """One step of a flow. The kind fixes its tools and output; the rest may stay unset."""
     name: str
-    kind: str                             # plan | test | build | review | verify | gates
+    kind: str                             # plan | test | build | review | security | verify | gates
     model: str | None = None              # `provider:model`; None = the kind's model
     max_steps: int | None = None          # model calls allowed; None = the kind's limit
     loop: tuple[str, ...] = ()            # loop behaviours, e.g. ("trim",)
     prove: bool = False                   # review only: CHANGES needs a reproduced failure or scope finding
     candidates: int = 1                   # build only: first-attempt candidates, built and gated in turn
+    web: bool = False                     # plan/test/build only: the factory-run web_fetch tool
+    shell: str | None = None              # plan only: `readonly` adds a sandboxed, read-only run tool
 
 
 @dataclass(frozen=True)
@@ -41,18 +43,14 @@ class Flow:
     steps: tuple[Step, ...]
 
 
-# Today's pipeline: plan, build, review, gates, verify, each step named after its kind.
-DEFAULT = Flow("default", (Step("plan", "plan"), Step("build", "build"), Step("review", "review"),
-                           Step("gates", "gates"), Step("verify", "verify")))
+# The smallest useful task flow when a repository has no `flows:` map.
+FALLBACK = Flow("default", (Step("build", "build"), Step("review", "review"), Step("gates", "gates")))
 
-# Every stricter behaviour together: independently written tests, bounded and resumed builds,
-# gates before a proving review, and the verifier's report. No planner: the builder plans.
-STRICT = Flow("strict", (
-    Step("test", "test", loop=("map", "trim", "nudge")),
-    Step("build", "build", loop=("map", "trim", "nudge", "resume")),
+# A rework of an existing PR: one small fix, the gates, then a review of that fix. No verifier.
+FIX = Flow("fix", (
+    Step("fixer", "build", max_steps=60, loop=("map", "trim", "nudge")),
     Step("gates", "gates"),
-    Step("review", "review", prove=True, loop=("trim",)),
-    Step("verify", "verify"),
+    Step("fix-review", "review", max_steps=40, loop=("trim",)),
 ))
 
 
@@ -72,7 +70,8 @@ def parse_step(flow: str, raw) -> Step:
     if not isinstance(name, str):
         raise ConfigError(f"flows.{flow}: a step's `name` must be a string")
     where = f"flows.{flow}.{name}"
-    extra = sorted(str(k) for k in set(raw) - {"kind", "name", "model", "max_steps", "loop", "prove", "candidates"})
+    extra = sorted(str(k) for k in set(raw) - {"kind", "name", "model", "max_steps", "loop", "prove",
+                                                "candidates", "web", "shell"})
     if extra:
         raise ConfigError(f"{where}: unknown key(s) {', '.join(extra)}")
     if kind == "gates":
@@ -106,15 +105,23 @@ def parse_step(flow: str, raw) -> Step:
         raise ConfigError(f"{where}: candidates must be an integer from 2 to 5")
     if "candidates" in raw and kind != "build":
         raise ConfigError(f"{where}: 'candidates' is only valid on build steps")
-    return Step(name, kind, model, max_steps, tuple(loop or ()), prove, candidates)
+    web = raw.get("web", False)
+    if not isinstance(web, bool):
+        raise ConfigError(f"{where}: web must be a boolean")
+    if "web" in raw and kind not in ("plan", "test", "build"):
+        raise ConfigError(f"{where}: 'web' is only valid on plan, test and build steps")
+    shell = raw.get("shell")
+    if "shell" in raw and kind != "plan":
+        raise ConfigError(f"{where}: 'shell' is only valid on plan steps")
+    if "shell" in raw and shell != "readonly":
+        raise ConfigError(f"{where}: shell must be 'readonly'")
+    return Step(name, kind, model, max_steps, tuple(loop or ()), prove, candidates, web, shell)
 
 
 def validate(flow: str, steps: tuple[Step, ...]) -> None:
     """The rules a flow's steps must satisfy; every error names the flow and the offending step."""
     if not NAME_RE.match(flow):
         raise ConfigError(f"flows.{flow}: flow names must match {NAME_RE.pattern}")
-    if flow in ("default", "strict"):
-        raise ConfigError(f"flows.{flow}: the built-in `{flow}` flow cannot be redefined")
     seen: set[str] = set()
     for s in steps:
         where = f"flows.{flow}.{s.name}"
@@ -133,7 +140,7 @@ def validate(flow: str, steps: tuple[Step, ...]) -> None:
 
 
 def _order(flow: str, steps: tuple[Step, ...]) -> None:
-    """[plan]? [test]? build+ (review | gates)* [verify]? — with at most one gates step."""
+    """[plan]? [test]? build+ (review | security | gates)* [verify]? — with at most one gates step."""
     kinds = [s.kind for s in steps]
     plans = [s for s in steps if s.kind == "plan"]
     if len(plans) > 1:
@@ -179,16 +186,18 @@ def parse_flow(name: str, raw) -> Flow:
     steps = tuple(parse_step(name, s) for s in raw)
     validate(name, steps)
     if all(s.kind != "gates" for s in steps):
-        # Validated order puts reviews after builds, so the last build-or-review is the last
-        # review when there is one, else the last build. There is always at least one build.
-        after = max(i for i, s in enumerate(steps) if s.kind in ("build", "review"))
+        # Validated order puts reviews after builds, so the last build-or-review/security is the
+        # last review or security step when there is one, else the last build. A build always exists.
+        after = max(i for i, s in enumerate(steps) if s.kind in ("build", "review", "security"))
         steps = steps[:after + 1] + (Step("gates", "gates"),) + steps[after + 1:]
     _candidates(name, steps)
     return Flow(name, steps)
 
 
 def parse_flows(raw) -> dict[str, Flow]:
-    """The `flows:` mapping: name -> Flow."""
+    """The `flows:` mapping: name -> Flow, or the fallback when there are none."""
     if not isinstance(raw, dict):
         raise ConfigError("flows must be a mapping of flow names to lists of steps")
+    if not raw:
+        return {"default": FALLBACK}
     return {str(name): parse_flow(str(name), steps) for name, steps in raw.items()}

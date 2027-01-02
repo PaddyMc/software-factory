@@ -1,0 +1,1330 @@
+"""`factory` CLI."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import webbrowser
+from pathlib import Path
+
+from . import config as C
+from . import contracts, factory_home, github, repo_root, version
+from . import gates as G
+from . import sandbox as S
+from . import observe
+from .db import ACTIVE, open_db, pid_alive
+from .log import RunLog, log_path
+from .verification import PASS, classify, tests_run
+
+
+def _db():
+    return open_db(factory_home())
+
+
+def cmd_validate_plan(a) -> int:
+    root = repo_root()
+    try:
+        cfg = C.load(root)
+    except C.ConfigError as e:
+        print(f"FAIL {C.CONFIG_PATH}: {e}")
+        return 1
+    plans = [root / p for p in a.plans] if a.plans else contracts.discover_plans(root, cfg)
+    try:
+        known = contracts.load_all(root)
+    except contracts.ContractError as e:
+        print(f"FAIL {e}")
+        return 1
+    bad = 0
+    for p in plans:
+        if a.plans or contracts.parse_plan(p, root):
+            tasks, errs = contracts.validate_plan(p, root)
+            if tasks:  # resolve depends_on against every plan: cross-plan dependencies are allowed
+                errs = contracts.validate_tasks(tasks, known)
+            print(f"{'FAIL' if errs else 'ok  '} {p.relative_to(root)} ({len(tasks)} tasks)")
+            for e in errs:
+                print(f"     {e}")
+            for t in tasks:
+                if why := G.manual_reason(t, cfg):
+                    print(f"     warn: {t.id} is not factory-runnable: {why}")
+            bad += bool(errs)
+    return 1 if bad else 0
+
+
+def cmd_run(a) -> int:
+    root = repo_root()
+    try:
+        tasks = contracts.load_all(root)
+        plan = None if a.target in tasks else contracts.find_plan(root, a.target)
+    except contracts.ContractError as e:
+        print(f"FAIL {e}", file=sys.stderr)
+        return 1
+    if a.target in tasks:
+        a.task_id = a.target
+        return cmd_run_one(a)
+    if plan is None:
+        print(f"{a.target} is neither a task id nor a plan (a path, or a plan's file name without .md)",
+              file=sys.stderr)
+        return 2
+    return cmd_run_plan(a, plan, tasks)
+
+
+def _child_args(a) -> list[str]:
+    """Flags each task's child `factory run` inherits from the plan run's command line."""
+    out = []
+    for flag, value in (("--base", a.base), ("--model", a.model), ("--skip-gates", a.skip_gates or None),
+                        ("--max-cost", a.max_cost), ("--flow", a.flow)):
+        if value is not None:
+            out += [flag, str(value)]
+    out += ["--max-attempts", str(a.max_attempts)]
+    for flag, on in (("--network", a.network), ("--no-sandbox", a.no_sandbox), ("--no-pr", a.no_pr),
+                     ("--full-e2e", a.full_e2e), ("--notify", a.notify)):
+        if on:
+            out.append(flag)
+    return out
+
+
+def _refuse_test_step_without_paths(flow, cfg: C.Config) -> bool:
+    if any(s.kind == "test" for s in flow.steps) and not cfg.test_paths:
+        print(f"flow {flow.name} has a test step: set test_paths in .factory/config.yaml", file=sys.stderr)
+        return True
+    return False
+
+
+def cmd_run_plan(a, plan: Path, tasks: dict) -> int:
+    """Every task of one plan: one PR each, dependents stacked on their dependencies' open PRs."""
+    import os
+
+    from . import scheduler
+    from .agents import flow_models, missing_keys
+
+    root = repo_root()
+    rel = str(plan.relative_to(root))
+    try:
+        mine = contracts.plan_order([t for t in tasks.values() if t.plan == rel])
+    except contracts.ContractError as e:
+        print(f"FAIL {e}", file=sys.stderr)
+        return 1
+    if not mine:
+        print(f"{rel} has no task contracts", file=sys.stderr)
+        return 1
+    errs = contracts.validate_tasks(mine, tasks)
+    if errs:
+        print("contracts invalid:\n  " + "\n  ".join(errs), file=sys.stderr)
+        return 1
+    cfg = C.load(root)
+    flow = cfg.flows.get(a.flow or cfg.flow)
+    if flow is None:
+        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+        return 1
+    if _refuse_test_step_without_paths(flow, cfg):
+        return 1
+    models = flow_models(root, flow, cfg, a.model)
+    missing = missing_keys(models, os.environ)
+    if missing:
+        print(f"set {', '.join(missing)} first", file=sys.stderr)
+        return 1
+    db = _db()
+    db.sync(tasks)       # the run works from the db; make sure it has the current contracts
+    _refresh(db)         # merged dependencies, dead runs, stacked PRs to move
+    skip = tuple(x for x in a.skip_gates.split(",") if x)
+    manual = {t.id: why for t in mine if (why := G.manual_reason(t, cfg)) and "verification" not in skip}
+    p = scheduler.Plan(name=contracts.plan_name(rel), tasks=[t.id for t in mine], parallel=a.parallel,
+                       network_for=tuple(x for x in (a.network_for or "").split(",") if x),
+                       child_args=_child_args(a), manual=manual)
+    from .pipeline import Stopped
+    try:
+        results = scheduler.run(db, p, scheduler.default_launch(root))
+    except Stopped:
+        print(scheduler.summary(db, p))
+        return 1
+    print(scheduler.summary(db, p))
+    return 0 if all(s in ("pr_open", "merged") for s in results.values()) else 1
+
+
+def cmd_run_one(a) -> int:
+    import os
+
+    from .agents import LangChainRoles, flow_models, missing_keys, same_model_warning
+    from .pipeline import KINDS, Options, Pipeline, PipelineError, Stopped, create_worktree, git
+
+    root = repo_root()
+    home = factory_home()
+    cfg = C.load(root)
+    flow = cfg.flows.get(a.flow or cfg.flow)
+    if flow is None:
+        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+        return 1
+    if _refuse_test_step_without_paths(flow, cfg):
+        return 1
+    task = contracts.find_task(root, a.task_id)
+    errs = contracts.validate_tasks([task], contracts.load_all(root))
+    if errs:
+        print("contract invalid:\n  " + "\n  ".join(errs), file=sys.stderr)
+        return 1
+    if (why := G.manual_reason(task, cfg)) and "verification" not in a.skip_gates:
+        print(f"{task.id}: {why}", file=sys.stderr)
+        return 1
+    models = flow_models(root, flow, cfg, a.model)
+    warn = same_model_warning(flow, models)
+    missing = missing_keys(models, os.environ)
+    if missing:
+        print(f"set {', '.join(missing)} first (models: {', '.join(f'{r}={m}' for r, m in models.items())})",
+              file=sys.stderr)
+        return 1
+    db = _db()
+    db.upsert_task(task)
+    row = db.task(task.id)
+    if row["status"] in ACTIVE + ("pr_open", "merged") and not a.force:
+        print(f"{task.id} is {row['status']}; use --force to run again", file=sys.stderr)
+        return 1
+    stacked, unmet = db.deps(task)
+    if unmet and not a.force:
+        print(f"{task.id} waits for {', '.join(unmet)}: each dependency needs a merged or an open PR "
+              f"(use --force to override)", file=sys.stderr)
+        return 1
+    old_wt = home / "worktrees" / task.id
+    if old_wt.exists() and not (row["status"] in ACTIVE and pid_alive(row["pid"])):
+        git(root, "worktree", "remove", "--force", str(old_wt))      # a finished run's leftovers
+    resolution = rework = None
+    try:
+        if row["status"] == "conflict" and not a.force:    # resolve the open PR's conflicts; --force rebuilds it
+            wt, base_sha, pr_base, trunk, stacked, resolution = _replay(db, root, home, row)
+        elif row["status"] == "ci_failed" and not a.force:  # fix the open PR's failing CI; --force rebuilds it
+            from .stack import restack
+            if (moved := restack(db, root, home, task.id)) and (now := db.task(task.id)["status"]) != "ci_failed":
+                # The failure may have been its dependency's: CI judges the new head first.
+                print(moved + ("; nothing to fix until CI runs on the new head" if now == "pr_open" else ""))
+                return 0
+            row = db.task(task.id)                          # a restack may have retargeted the PR
+            fix = _ci_fix(root, home, row)
+            if fix is None:
+                db.update(task.id, status="pr_open", note=None)
+                print(f"{task.id}: CI no longer fails on {row['pr_url']}; nothing to fix")
+                return 0
+            wt, rework = fix
+            base_sha, pr_base = row["base_sha"], row["base_ref"]
+            stacked = [d for d in (row["stacked_on"] or "").split(",") if d and db.task(d)["status"] != "merged"]
+        elif row["status"] == "changes_requested" and not a.force:  # address the reviews; --force rebuilds it
+            from .stack import restack
+            if (moved := restack(db, root, home, task.id)) and (now := db.task(task.id)["status"]) != "changes_requested":
+                # A dependency merged or moved; if that ended in a conflict, resolve it instead of reworking.
+                print(moved)
+                return 0
+            row = db.task(task.id)                          # a restack may have retargeted the PR
+            fix = _review_fix(root, home, row)
+            if fix is None:
+                db.update(task.id, status="pr_open", note=None)
+                print(f"{task.id}: no review requests changes on {row['pr_url']}; nothing to address")
+                return 0
+            wt, rework = fix
+            base_sha, pr_base = row["base_sha"], row["base_ref"]
+            stacked = [d for d in (row["stacked_on"] or "").split(",") if d and db.task(d)["status"] != "merged"]
+        else:
+            deps = [db.task(d) for d in stacked]
+            if deps:   # build on the open PRs: start from the first, merge the others in; the PR targets the first
+                trunk = deps[0]["trunk"] or deps[0]["base_ref"]
+                pr_base, start = f"factory/{stacked[0]}", deps[0]["candidate_sha"]
+                merge = tuple((d["id"], d["candidate_sha"]) for d in deps[1:])
+            else:
+                trunk = a.base or git(root, "rev-parse", "--abbrev-ref", "HEAD")
+                pr_base, start, merge = trunk, _tip_or_local(root, trunk), ()
+            wt, base_sha = create_worktree(root, home, task.id, start, merge)
+    except PipelineError as e:
+        print(e, file=sys.stderr)
+        return 1
+    if resolution:      # the open PR and its candidate stay until the resolution replaces them
+        deps = [db.task(d) for d in stacked]
+        db.update(task.id, status="queued", base_ref=pr_base, base_sha=base_sha, trunk=trunk,
+                  stacked_on=",".join(stacked) or None, attempts=0, note=None, progress=None)
+    elif rework:        # likewise; the PR keeps its base and stack, only its head moves
+        deps = [db.task(d) for d in stacked]
+        db.update(task.id, status="queued", attempts=0, note=None, progress=None)
+    else:
+        db.update(task.id, status="queued", branch=f"factory/{task.id}", base_ref=pr_base, base_sha=base_sha,
+                  trunk=trunk, stacked_on=",".join(stacked) or None,
+                  candidate_sha=None, pr_url=None, attempts=0, note=None, progress=None)
+    db.claim(task.id, os.getpid())
+
+    def _stopped(signum, frame):
+        raise Stopped("stopped by factory stop")
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _stopped)
+    sbx = S.make(wt, home / "cache", sandbox=not a.no_sandbox, network=a.network, cfg=cfg.sandbox)
+    opts = Options(base_ref=pr_base, max_attempts=a.max_attempts, open_pr=not a.no_pr,
+                   skip_gates=tuple(x for x in a.skip_gates.split(",") if x), full_e2e=a.full_e2e,
+                   max_cost=a.max_cost, config=cfg, stacked_on=tuple(f"{d['id']} ({d['pr_url']})" for d in deps),
+                   resolution=resolution, rework=rework, flow=flow)
+    log = RunLog(log_path(home, task.id), echo=not a.quiet)
+    log("run", f"=== {task.id}: worktree {wt} on factory/{task.id} from {pr_base} ({base_sha[:12]})"
+               + (f", stacked on {', '.join(stacked)}" if stacked else "")
+               + (f", resolving conflicts in {', '.join(resolution.conflicts) or 'nothing (replays cleanly)'}"
+                  if resolution else "")
+               + (f", {KINDS[rework.kind].log(rework)}" if rework else "")
+               + f"; models {', '.join(f'{r}={m}' for r, m in models.items())}")
+    if warn:
+        log("run", warn)
+        print(warn, file=sys.stderr)
+    print(f"log: {log.path}  (follow elsewhere: factory logs {task.id} -f)", flush=True)
+    try:
+        result = Pipeline(db, LangChainRoles(root, a.model, cfg=cfg), task, wt, base_sha, sbx, opts, log=log,
+                          transcript_dir=home / "transcripts" / task.id).run()
+    except Stopped:
+        result = {"outcome": "stopped"}
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        log.close()
+    row = db.task(task.id)
+    if resolution and row["status"] == "failed":
+        db.update(task.id, note=f"{row['note']}\n\nThe PR still holds {resolution.old_candidate[:12]}, which conflicts "
+                                f"with {resolution.onto}. Running the task again rebuilds it from scratch.")
+        row = db.task(task.id)
+    if rework and row["status"] == "failed":
+        db.update(task.id, note=f"{row['note']}\n\n" + KINDS[rework.kind].failure_note(rework))
+        row = db.task(task.id)
+    summary = (f"{task.id}: {row['status']} after {row['attempts']} build(s)"
+               + (f" — {row['pr_url']}" if row["pr_url"] else "")
+               + (f" — ${row['cost_usd']:.2f}" if row["cost_usd"] is not None else ""))
+    print(summary + (f"\n{row['note']}" if row["note"] else ""))
+    if a.notify:
+        _notify(f"factory: {task.id} {row['status']}", row["pr_url"] or observe.failing_summary(row["note"]))
+    return 0 if result.get("outcome") in ("pr_open", "verified") else 1
+
+
+def _tip_or_local(root: Path, trunk: str) -> str:
+    """Start from the trunk as origin has it; the local branch only when origin cannot be reached."""
+    from .pipeline import PipelineError, trunk_tip
+    try:
+        return trunk_tip(root, trunk)
+    except PipelineError as e:
+        print(f"warning: building on the local {trunk}, which may be behind origin: {e}", file=sys.stderr)
+        return trunk
+
+
+def _replay(db, root: Path, home: Path, row):
+    """A conflicting PR's change replayed onto where it now belongs: its one open dependency's candidate, or
+    the trunk as origin has it. Returns (worktree, base sha, PR base, trunk, still-open dependencies, Resolution)."""
+    from .pipeline import PipelineError, branch_name, replay_worktree, trunk_tip
+    from .stack import retarget
+    deps = [d for d in (row["stacked_on"] or "").split(",") if d and db.task(d)["status"] != "merged"]
+    trunk = row["trunk"] or row["base_ref"]
+    if len(deps) > 1:
+        raise PipelineError(f"{row['id']} is stacked on several open PRs ({', '.join(deps)}); merge them, "
+                            f"`factory status --refresh`, then run it again")
+    if deps:
+        onto, label = db.task(deps[0])["candidate_sha"], branch_name(deps[0])
+    else:
+        onto, label = trunk_tip(root, trunk), trunk
+    wt, resolution = replay_worktree(root, home, row["id"], row["base_sha"], row["candidate_sha"], onto, label)
+    if row["base_ref"] != label:        # its dependency merged while it waited: the PR moves to the trunk
+        retarget(root, row["pr_url"], label)
+    return wt, onto, label, trunk, deps, resolution
+
+
+def _ci_fix(root: Path, home: Path, row):
+    """The open PR's branch at the candidate its CI failed on, and what failed: (worktree, Rework). None when CI
+    no longer fails there (a job was re-run, or is running again)."""
+    from . import ci
+    from .pipeline import PipelineError, Rework, branch_name, create_worktree, git
+    pr = _pr_state(row["pr_url"])
+    if not pr:
+        raise PipelineError(f"can't read the checks of {row['pr_url']} from GitHub")
+    red = ci.red(pr, row["candidate_sha"])
+    if red is None:
+        raise PipelineError(f"{row['pr_url']} has head {(pr.get('headRefOid') or '?')[:12]}, not the factory's candidate "
+                            f"{row['candidate_sha'][:12]}: someone pushed to it. Fix CI there, or --force to rebuild")
+    if not red:
+        return None
+    git(root, "fetch", "-q", "origin", branch_name(row["id"]), check=False)   # a PR taken up from another board
+    wt, _ = create_worktree(root, home, row["id"], row["candidate_sha"])
+    return wt, Rework(kind="ci", old_candidate=row["candidate_sha"], what=tuple(c.name for c in red),
+                     brief=ci.brief(root, row["pr_url"], row["candidate_sha"], red))
+
+
+def _review_fix(root: Path, home: Path, row):
+    """The open PR's branch at the candidate its reviews request changes on: (worktree, Rework). None when
+    no unaddressed review requests changes there (they were approved or dismissed meanwhile)."""
+    from . import reviews
+    from .pipeline import PipelineError, Rework, create_worktree, branch_name, git
+    pr = _pr_state(row["pr_url"])
+    if not pr:
+        raise PipelineError(f"can't read the reviews of {row['pr_url']} from GitHub")
+    if pr.get("headRefOid") and pr["headRefOid"] != row["candidate_sha"]:
+        raise PipelineError(f"{row['pr_url']} has head {(pr.get('headRefOid') or '?')[:12]}, not the factory's "
+                            f"candidate {row['candidate_sha'][:12]}: someone pushed to it. Address the reviews "
+                            f"there, or --force to rebuild")
+    snap = reviews.fetch(root, row["pr_url"])
+    if snap is None:
+        raise PipelineError(f"can't read the reviews of {row['pr_url']} from GitHub")
+    reqs = reviews.requests(snap, row["reviews_addressed"])
+    if not reqs:
+        return None
+    through = max((r.get("id") or 0 for r in reviews.covered(snap, row["reviews_addressed"])), default=0)
+    what = tuple(dict.fromkeys(reviews._login(r) for r in reqs))
+    git(root, "fetch", "-q", "origin", branch_name(row["id"]), check=False)   # a PR taken up from another board
+    wt, _ = create_worktree(root, home, row["id"], row["candidate_sha"])
+    return wt, Rework(kind="human_review", old_candidate=row["candidate_sha"], what=what,
+                      brief=reviews.brief(root, row["pr_url"], snap, row["reviews_addressed"]), through=through)
+
+
+def _notify(title: str, body: str) -> None:
+    import shutil
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", title, body or ""], capture_output=True)
+
+
+def _pr_state(url: str) -> dict:
+    """GitHub's view of a PR: {"state": OPEN|MERGED|CLOSED, "mergeable": MERGEABLE|CONFLICTING|UNKNOWN,
+    "headRefOid": its head sha, "statusCheckRollup": [the checks on that head]}, or {} when gh fails. GitHub
+    computes `mergeable` lazily: UNKNOWN now is usually known by the next refresh."""
+    # The head comes from `commits`: older gh (2.4, Ubuntu's) has no `headRefOid` field and rejects the call.
+    p = subprocess.run(["gh", "pr", "view", url, "--json", "state,mergeable,commits,statusCheckRollup"],
+                       capture_output=True, text=True)
+    try:
+        pr = json.loads(p.stdout) if p.returncode == 0 else {}
+    except json.JSONDecodeError:
+        return {}
+    if commits := pr.pop("commits", None):
+        pr["headRefOid"] = commits[-1].get("oid")
+    return pr
+
+
+def _factory_pr_list(root: Path) -> list[dict] | None:
+    """Every factory PR on GitHub, closed ones too: {"headRefName", "url", "state", "baseRefName", "mergedAt"}.
+    None when gh fails."""
+    p = subprocess.run(["gh", "pr", "list", "--state", "all", "--limit", "1000", "--json",
+                        "headRefName,url,state,baseRefName,mergedAt"], cwd=root, capture_output=True, text=True)
+    try:
+        prs = json.loads(p.stdout) if p.returncode == 0 else None
+    except json.JSONDecodeError:
+        return None
+    return None if prs is None else [pr for pr in prs if pr["headRefName"].startswith("factory/")]
+
+
+def _factory_prs(prs: list[dict] | None) -> dict[str, dict]:
+    """The factory PRs by task id, an open one ahead of a merged one. Closed PRs are left out (a board reset
+    leaves old ones behind)."""
+    found: dict[str, dict] = {}
+    for pr in prs or []:
+        task_id = pr["headRefName"].removeprefix("factory/")
+        if task_id != pr["headRefName"] and pr["state"] in ("OPEN", "MERGED") and \
+                found.get(task_id, {}).get("state") != "OPEN":
+            found[task_id] = pr
+    return found
+
+
+def _adopt(db, root: Path, remote: str = "origin") -> None:
+    """Take up factory PRs this board didn't open: another maintainer's runs, or this board's before a reset.
+    A queued or failed task with an open or merged PR on factory/<task> becomes pr_open or merged, so everyone
+    working from the same GitHub repo sees the same board. Holds (abandoned) and running tasks are left alone."""
+    from . import reviews
+    from .pipeline import PipelineError, branch_name, git
+    from .stack import landing
+    waiting = [r for r in db.tasks() if r["status"] in ("queued", "failed") and not r["pr_url"]]
+    listed = _factory_pr_list(root) if waiting else None
+    prs = _factory_prs(listed)
+    for row in waiting:
+        pr = prs.get(row["id"])
+        if pr is None:
+            continue
+        branch = branch_name(row["id"])
+        if pr["state"] == "MERGED":
+            # Another board's merge is history this board can't judge: a PR merged into a factory branch
+            # may still have reached the trunk some other way. It is taken up, with a warning.
+            where = landing(listed, pr)
+            then = "has yet to merge" if where == "waiting" else "had merged or closed first"
+            note = None if where == "trunk" else \
+                f"{pr['url']} merged into {pr['baseRefName']}, which {then}: check its changes reached the trunk"
+            db.update(row["id"], status="merged", branch=branch, pr_url=pr["url"], note=note, progress=None)
+            print(f"{row['id']}: merged in {pr['url']} (taken up from GitHub)" + (f"; but {note}" if note else ""),
+                  file=sys.stderr)
+            continue
+        base = pr["baseRefName"]
+        try:            # the task's own changes are those after where its branch left its base
+            git(root, "fetch", "-q", remote, branch, base)
+            candidate = git(root, "rev-parse", f"{remote}/{branch}")
+            base_sha = git(root, "merge-base", candidate, f"{remote}/{base}")
+        except PipelineError as e:
+            print(f"{row['id']}: can't take up {pr['url']}: {e}", file=sys.stderr)
+            continue
+        dep = base.removeprefix("factory/") if base.startswith("factory/") else None
+        trunk, hops = base, 0
+        while trunk.startswith("factory/") and (up := prs.get(trunk.removeprefix("factory/"))) and hops < 20:
+            trunk, hops = up["baseRefName"], hops + 1       # a stack ends on the trunk
+        addressed = {}
+        snap = reviews.fetch(root, pr["url"])
+        if snap is not None:
+            addressed["reviews_addressed"] = max((r.get("id") or 0 for r in snap.reviews), default=0)
+        db.update(row["id"], status="pr_open", branch=branch, pr_url=pr["url"], base_ref=base, base_sha=base_sha,
+                  candidate_sha=candidate, trunk=None if trunk.startswith("factory/") else trunk, stacked_on=dep,
+                  note="PR opened outside this board; taken up from GitHub", progress=None, **addressed)
+        print(f"{row['id']}: PR open at {pr['url']}" + (f", stacked on {dep}" if dep else "")
+              + " (taken up from GitHub)", file=sys.stderr)
+
+
+def _merged(db, row, prs: list[dict] | None) -> None:
+    """The task's PR merged. The task is merged once the PR's changes reached the trunk: a stacked PR merged
+    before refresh retargeted it lands in its dependency's branch, and only that branch's own PR, merged
+    later, carries it on. Merged after that PR, its changes are stranded: the task becomes `conflict`, and
+    running it replays them onto the trunk in a new PR. Changes on the trunk by other means count."""
+    from .pipeline import PipelineError, git
+    from .stack import landing, on_trunk
+    tid, url = row["id"], row["pr_url"]
+    pr = next((p for p in prs or [] if p["url"] == url), None)
+    if pr is None:          # gh can't list the PRs now: a PR on the trunk is merged, a stacked one waits
+        if not (row["base_ref"] or "").startswith("factory/"):
+            db.update(tid, status="merged")
+        return
+    where = landing(prs, pr)
+    if where == "trunk":
+        db.update(tid, status="merged")
+        return
+    root, base, trunk = repo_root(), pr["baseRefName"], row["trunk"] or "main"
+    try:
+        git(root, "fetch", "-q", "origin", trunk)
+    except PipelineError:
+        pass                # judge against the trunk as last fetched; the next refresh looks again
+    if row["base_sha"] and row["candidate_sha"] and \
+            on_trunk(root, row["base_sha"], row["candidate_sha"], f"origin/{trunk}"):
+        db.update(tid, status="merged", note=f"{url} merged into {base}, not {trunk}, but its changes are on {trunk}")
+        print(f"{tid}: merged ({url} merged into {base}, and its changes are on {trunk})", file=sys.stderr)
+        return
+    if where == "waiting":
+        note = f"{url} merged into {base}: it reaches {trunk} when the PR of {base} merges"
+        if row["note"] != note:
+            db.update(tid, note=note)
+            print(f"{tid}: {note}", file=sys.stderr)
+        return
+    note = (f"{url} merged into {base} after the PR of {base} had merged or closed, so its changes never "
+            f"reached {trunk}: `factory run {tid}` replays them onto {trunk} in a new PR")
+    if row["status"] != "conflict" or row["note"] != note:
+        db.update(tid, status="conflict", base_ref=trunk, note=note)
+        print(f"{tid}: not merged: {note}", file=sys.stderr)
+
+
+def _refresh(db) -> None:
+    from . import ci
+    from . import reviews
+    _adopt(db, repo_root())
+    prs: list[dict] | None = None
+    listed = False
+    for row in db.tasks():
+        if row["status"] in ACTIVE and row["pid"] and not pid_alive(row["pid"]):
+            db.update(row["id"], status="failed", progress=None,
+                      note=f"process {row['pid']} exited mid-run (killed or crashed); `factory clean` then rerun")
+        if row["status"] in ("pr_open", "conflict", "ci_failed", "changes_requested") and row["pr_url"]:
+            pr = _pr_state(row["pr_url"])
+            is_open = row["status"] in ("pr_open", "ci_failed", "changes_requested")
+            status_now = row["status"]
+            if pr.get("state") == "MERGED":
+                if not listed:      # once per refresh, and only when something merged
+                    prs, listed = _factory_pr_list(repo_root()), True
+                _merged(db, row, prs)
+                if row["candidate_sha"] and db.task(row["id"])["status"] == "merged":
+                    from . import merges
+                    merges.record(db, repo_root(), row, pr.get("headRefOid"))
+            elif pr.get("state") == "CLOSED":
+                db.update(row["id"], status="abandoned", note="PR closed without merge")
+            # A stacked PR is checked against its dependency by restack below, not by GitHub.
+            elif pr.get("mergeable") == "CONFLICTING" and is_open and not row["stacked_on"]:
+                db.update(row["id"], status="conflict",
+                          note=f"its PR conflicts with {row['base_ref']}: `factory run {row['id']}` resolves it")
+                print(f"{row['id']}: conflicts with {row['base_ref']} (`factory run {row['id']}` resolves them)",
+                      file=sys.stderr)
+            elif is_open and pr.get("headRefOid"):
+                if pr["headRefOid"] != row["candidate_sha"]:
+                    # Someone else pushed to the branch: not ours to fix or review.
+                    if row["status"] == "ci_failed":
+                        db.update(row["id"], status="pr_open",
+                                  note=f"its head {pr['headRefOid'][:12]} isn't the factory's candidate; its CI is left "
+                                       f"to whoever pushed it")
+                        print(f"{row['id']}: someone pushed to its PR; its CI is theirs now", file=sys.stderr)
+                        status_now = "pr_open"
+                    if row["status"] == "changes_requested":
+                        db.update(row["id"], status="pr_open",
+                                  note=f"its head {pr['headRefOid'][:12]} isn't the factory's candidate; its reviews "
+                                       f"are left to whoever pushed it")
+                        print(f"{row['id']}: someone pushed to its PR; its reviews are theirs now", file=sys.stderr)
+                        status_now = "pr_open"
+                else:
+                    snap = reviews.fetch(repo_root(), row["pr_url"])
+                    reqs = reviews.requests(snap, row["reviews_addressed"]) if snap else None
+                    if reqs is not None:
+                        logins = ", ".join("@" + l for l in dict.fromkeys(reviews._login(r) for r in reqs))
+                        if reqs and status_now != "changes_requested":
+                            db.update(row["id"], status="changes_requested",
+                                      note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
+                            print(f"{row['id']}: changes requested by {logins} (`factory run {row['id']}` addresses them)",
+                                  file=sys.stderr)
+                            status_now = "changes_requested"
+                        elif reqs and status_now == "changes_requested":
+                            db.update(row["id"],
+                                      note=f"a review requests changes ({logins}): `factory run {row['id']}` addresses them")
+                        elif reqs == [] and status_now == "changes_requested":
+                            db.update(row["id"], status="pr_open", note=None)
+                            print(f"{row['id']}: no review requests changes now", file=sys.stderr)
+                            status_now = "pr_open"
+                    red = ci.red(pr, row["candidate_sha"])
+                    if red and status_now == "pr_open":
+                        db.update(row["id"], status="ci_failed",
+                                  note=f"CI fails on its head: {ci.names(red)}: `factory run {row['id']}` fixes it")
+                        print(f"{row['id']}: CI fails ({ci.names(red)}) (`factory run {row['id']}` fixes it)",
+                              file=sys.stderr)
+                    elif red == [] and status_now == "ci_failed":
+                        db.update(row["id"], status="pr_open", note=None)
+                        print(f"{row['id']}: CI no longer fails", file=sys.stderr)
+    from .stack import restack
+    for row in db.tasks():          # by id, so a plan's stack moves bottom-up
+        if row["status"] in ("pr_open", "ci_failed", "changes_requested") and row["stacked_on"]:
+            msg = restack(db, repo_root(), factory_home(), row["id"])
+            if msg:
+                print(msg, file=sys.stderr)
+
+
+def _detail(db, r) -> str:
+    return observe.detail(db, r)
+
+
+def cmd_status(a) -> int:
+    db = _db()
+    if a.refresh:
+        _refresh(db)
+    rows = observe.in_plan(db.tasks(), a.plan)
+    if a.json:
+        print(json.dumps([dict(r) | {"detail": _detail(db, r)} for r in rows], indent=2))
+        return 0
+    if not rows:
+        print(f"no tasks in {a.plan}" if a.plan else "no tasks yet — `factory sync` loads every contract from the plans")
+    for name, rs in observe.plan_groups(db, rows):
+        print(f"{name}  {observe.strip(db, rs)}  {observe.counts(db, rs)}")
+        for r in rs:
+            cost = f"${r['cost_usd']:.2f}" if r["cost_usd"] is not None else ""
+            status = "DEAD" if observe.liveness(r) else r["status"]
+            print(f"  {r['id']:<32} {status:<10} builds={r['attempts']:<2} {cost:>6} {_detail(db, r)}")
+    return 0
+
+
+def cmd_top(a) -> int:
+    import time
+    home = factory_home()
+    db = _db()
+    try:
+        while True:
+            screen = observe.render_top(db, home, events=a.events, plan=a.plan)
+            if a.once:
+                print(screen)
+                return 0
+            sys.stdout.write("\033[H\033[2J" + screen + f"\n\n(refreshing every {a.interval}s · Ctrl-C to exit)\n")
+            sys.stdout.flush()
+            time.sleep(a.interval)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_web(a) -> int:
+    from .web.server import App, make_server
+
+    home = factory_home()
+    root = repo_root()
+    open_db(home).close()       # migrate once; requests use their own read-only connections
+    app = App(home, root)
+    explicit_port = a.port is not None
+    try:
+        srv = make_server(app, a.port if explicit_port else 8765)
+    except OSError:
+        if explicit_port:
+            print(f"port {a.port} is in use; pick another with --port", file=sys.stderr)
+            return 1
+        srv = make_server(app, 0)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    print(f"factory web: {url} (Ctrl-C to stop)", flush=True)
+    if not a.no_open:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+def cmd_trace(a) -> int:
+    db = _db()
+    runs = [r for r in db.runs(a.task_id) if r["transcript"]
+            and (not a.role or r["role"] == a.role) and (a.attempt is None or r["attempt"] == a.attempt)
+            and (not a.step or r["step"] == a.step)]
+    if not runs:
+        print(f"no transcripts for {a.task_id}" + (f" role={a.role}" if a.role else ""), file=sys.stderr)
+        return 1
+    for r in (runs if a.all else runs[-1:]):
+        print(f"=== {a.task_id} · {r['role']} #{r['attempt']} — {r['outcome'] or 'running'} ===")
+        if Path(r["transcript"]).is_file():
+            print(observe.render_trace(Path(r["transcript"])))
+        print()
+    return 0
+
+
+def cmd_transcript(a) -> int:
+    db = _db()
+    runs = [r for r in db.runs(a.task_id) if r["transcript"]
+            and (not a.role or r["role"] == a.role) and (a.attempt is None or r["attempt"] == a.attempt)
+            and (not a.step or r["step"] == a.step)]
+    if not runs:
+        print(f"no transcripts for {a.task_id}" + (f" role={a.role}" if a.role else ""), file=sys.stderr)
+        return 1
+    if not a.all:
+        runs = runs[-1:]
+    for r in runs:
+        path = Path(r["transcript"])
+        cost = f", ${r['cost_usd']:.4f}" if r["cost_usd"] is not None else ""
+        print(f"=== {r['role']} #{r['attempt']} — {r['outcome'] or 'running'} ({r['model'] or '-'}, "
+              f"{r['steps']} steps, {r['tokens_in']} in / {r['tokens_out']} out{cost}, {r['refused']} refused) ===")
+        print(f"    {path}")
+        if path.is_file():
+            print(observe.render_transcript(path, full=a.full))
+        print()
+    return 0
+
+
+def cmd_sync(a) -> int:
+    root = repo_root()
+    try:
+        tasks = contracts.load_all(root)
+    except contracts.ContractError as e:
+        print(f"FAIL {e}", file=sys.stderr)
+        return 1
+    errs = contracts.validate_tasks(list(tasks.values()))
+    if errs:
+        print("contracts invalid (fix, then sync):\n  " + "\n  ".join(errs), file=sys.stderr)
+        return 1
+    db = _db()
+    try:
+        added, updated, orphaned = db.sync(tasks)
+        print(f"synced {len(tasks)} tasks from the plans: {len(added)} added, {len(updated)} updated")
+        for t in orphaned:
+            print(f"  note: {t} is in the db but no longer in any plan")
+        ready = [r["id"] for r in db.tasks() if r["status"] == "queued" and db.ready(r["id"])]
+        print("ready to run: " + (", ".join(ready) if ready else "none"))
+        print("run a whole plan: factory run <plan>   (e.g. factory run "
+              + contracts.plan_name(next(iter(tasks.values())).plan) + ")" if tasks else "")
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_logs(a) -> int:
+    import time
+
+    if a.all or not a.task_id:
+        try:
+            observe.follow_all(factory_home(), a.lines, a.follow)
+        except KeyboardInterrupt:
+            pass
+        return 0
+    path = log_path(factory_home(), a.task_id)
+    if not path.exists():
+        print(f"no log yet for {a.task_id} ({path})", file=sys.stderr)
+        return 1
+    db = _db()
+    with path.open() as f:
+        lines = f.readlines()
+        sys.stdout.writelines(lines[-a.lines:] if a.lines else lines)
+        sys.stdout.flush()
+        if not a.follow:
+            return 0
+        idle = 0.0
+        while True:
+            line = f.readline()
+            if line:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                idle = 0.0
+                continue
+            time.sleep(0.5)
+            idle += 0.5
+            row = db.task(a.task_id)
+            if idle >= 2 and (row is None or row["status"] not in ACTIVE + ("queued",)):
+                print(f"-- {a.task_id} is {row['status'] if row else 'gone'}; stopped following --")
+                return 0
+
+
+def cmd_show(a) -> int:
+    db = _db()
+    row = db.task(a.task_id)
+    if row is None:
+        print(f"{a.task_id} is not in the factory", file=sys.stderr)
+        return 1
+    print(f"# {row['id']} — {row['status']}\n")
+    for k in ("plan", "branch", "base_ref", "base_sha", "candidate_sha", "pr_url", "attempts", "note"):
+        print(f"- {k}: {row[k]}")
+    if row["cost_usd"] is not None:
+        print(f"- cost: ${row['cost_usd']:.4f}")
+    if row["status"] in ACTIVE:
+        print(f"- process: {row['pid']} ({'alive' if pid_alive(row['pid']) else 'GONE'}), now: {row['activity']}")
+    for r in db.runs(a.task_id):
+        if a.role and r["role"] != a.role:
+            continue
+        if a.step and r["step"] != a.step:
+            continue
+        stats = f"{r['steps']} steps, {r['tokens_in']} in / {r['tokens_out']} out"
+        stats += f", ${r['cost_usd']:.4f}" if r["cost_usd"] is not None else ""
+        stats += f", {r['refused']} tool calls refused" if r["refused"] else ""
+        print(f"\n## {r['role']} #{r['attempt']} — {r['outcome']} (flow {r['flow'] or '-'}, "
+              f"step {r['step'] or r['role']}, {r['model'] or '-'}, prompt {r['prompt_version'] or '-'}, "
+              f"{r['started_at']}; {stats})")
+        if r["transcript"]:
+            hint = f"factory transcript {a.task_id} --role {r['role']} --attempt {r['attempt']}"
+            if r["step"]:
+                hint += f" --step {r['step']}"
+            print(f"transcript: {hint}")
+        print()
+        print(r["report"] or "")
+    return 0
+
+
+def cmd_stats(a) -> int:
+    from . import stats
+    try:
+        data = stats.collect(_db(), a.since, a.until, a.plan)
+    except ValueError as e:
+        print(f"FAIL {e}", file=sys.stderr)
+        return 2
+    if data is None:
+        print("no runs in the window")
+        return 0
+    print(json.dumps(data, indent=2) if a.json else stats.render(data))
+    return 0
+
+
+def cmd_gates(a) -> int:
+    """Gates for a ref, in a throwaway detached worktree (for reviewing hand-written work)."""
+    from .pipeline import git
+
+    root = repo_root()
+    home = factory_home()
+    cfg = C.load(root)
+    task = contracts.find_task(root, a.task_id)
+    sha = git(root, "rev-parse", "--verify", f"{a.ref}^{{commit}}")
+    row = _db().task(task.id)
+    stacked = a.base is None and row is not None and row["stacked_on"] and row["base_sha"]
+    a.base = row["base_sha"] if stacked else (a.base or "main")   # a stacked PR is reviewed against its dependency
+    base = git(root, "merge-base", a.base, sha)
+    wt = home / "review" / f"{task.id}-{sha[:12]}"
+    if not wt.exists():
+        git(root, "worktree", "add", "-q", "--detach", str(wt), sha)
+    try:
+        sbx = S.make(wt, home / "cache", sandbox=not a.no_sandbox, cfg=cfg.sandbox)
+        gs = G.run_gates(task, wt, base, sha, sbx, cfg, skip=tuple(x for x in a.skip.split(",") if x),
+                         full_e2e=a.full_e2e)
+    finally:
+        git(root, "worktree", "remove", "--force", str(wt), check=False)
+    print(f"# Gates · {task.id} · {a.ref} ({sha[:12]}) vs {a.base} (merge-base {base[:12]})\n")
+    print(G.table(gs))
+    print(f"\n{'PASS' if G.passed(gs) else 'FAIL'}")
+    return 0 if G.passed(gs) else 1
+
+
+def _stop_pid(pid: int, wait: float) -> bool:
+    """SIGTERM a process, then SIGKILL it after `wait` seconds. Return whether the kill was needed."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    deadline = time.monotonic() + max(0.0, wait)
+    while pid_alive(pid):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.1, remaining))
+    if not pid_alive(pid):
+        return False
+    try:
+        pgid = os.getpgid(pid)
+        if pgid == pid:
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    return True
+
+
+def _stop_task(db, row, wait: float) -> int:
+    tid, pid = row["id"], row["pid"]
+    if row["status"] not in ACTIVE or not pid_alive(pid):
+        print(f"{tid} is {row['status']}; nothing to stop", file=sys.stderr)
+        return 1
+    killed = _stop_pid(pid, wait)
+    current = db.task(tid)
+    if current is not None and current["status"] in ACTIVE:
+        from .pipeline import stopped_note
+        db.update(tid, status="failed", progress=None, note=stopped_note())
+    print(f"stopped {tid} (pid {pid})" + (" (killed)" if killed else ""))
+    return 0
+
+
+def _stop_plan(db, home: Path, root: Path, plan: Path, wait: float) -> int:
+    from .scheduler import plan_pid_file
+
+    rel = str(plan.relative_to(root))
+    name = contracts.plan_name(rel)
+    stopped = 0
+    pid_file = plan_pid_file(home, name)
+    if pid_file.exists():
+        try:
+            pid = int(pid_file.read_text().strip())
+            if pid <= 0:
+                raise ValueError("not a process id")
+        except ValueError:
+            pid = None
+        if pid is not None and pid_alive(pid):
+            killed = _stop_pid(pid, wait)
+            print(f"stopped plan run {name} (pid {pid})" + (" (killed)" if killed else ""))
+            stopped += 1
+        pid_file.unlink(missing_ok=True)
+    for row in db.tasks():
+        if row["plan"] == rel and row["status"] in ACTIVE and pid_alive(row["pid"]):
+            stopped += _stop_task(db, row, wait) == 0
+    if not stopped:
+        print(f"nothing to stop: {name} has no running plan run or task")
+    return 0
+
+
+def cmd_stop(a) -> int:
+    db = _db()
+    row = db.task(a.target)
+    if row is not None:
+        return _stop_task(db, row, a.wait)
+    root = repo_root()
+    try:
+        plan = contracts.find_plan(root, a.target)
+    except contracts.ContractError as e:
+        print(f"FAIL {e}", file=sys.stderr)
+        return 1
+    if plan is None:
+        print(f"{a.target} is neither a task on the board nor a plan "
+              "(a path, or a plan's file name without .md)", file=sys.stderr)
+        return 1
+    return _stop_plan(db, factory_home(), root, plan, a.wait)
+
+
+def cmd_clean(a) -> int:
+    from .pipeline import git
+
+    root = repo_root()
+    wt = factory_home() / "worktrees" / a.task_id
+    if wt.exists():
+        git(root, "worktree", "remove", "--force", str(wt))
+        print(f"removed {wt}")
+    db = _db()
+    if db.task(a.task_id) and db.task(a.task_id)["status"] in ACTIVE + ("queued",):
+        db.update(a.task_id, status="failed", note="cleaned while in progress")
+    return 0
+
+
+def cmd_abandon(a) -> int:
+    _db().update(a.task_id, status="abandoned", note=a.note)
+    return 0
+
+
+def cmd_requeue(a) -> int:
+    """Put failed or abandoned tasks back to `queued`, so the next plan run picks them up. Running tasks,
+    open PRs and merged tasks are left alone; the next run replaces any leftover worktree itself."""
+    db = _db()
+    rc = 0
+    for tid in a.task_ids:
+        row = db.task(tid)
+        if row is None:
+            print(f"{tid}: not on the board (run `factory sync` first)")
+            rc = 1
+        elif row["status"] in ACTIVE and pid_alive(row["pid"]):
+            print(f"{tid}: running ({row['status']}, pid {row['pid']}); leaving it")
+            rc = 1
+        elif row["status"] in ("pr_open", "conflict", "ci_failed", "changes_requested", "merged"):
+            print(f"{tid}: {row['status']}; nothing to requeue")
+            rc = 1
+        elif row["status"] == "queued":
+            print(f"{tid}: already queued")
+        else:
+            db.update(tid, status="queued", note=None, progress=None)
+            print(f"{tid}: {row['status']} -> queued")
+    return rc
+
+
+def cmd_init(a) -> int:
+    """Set this repository up for the factory: .factory/config.yaml, the workflow skills, a starter plan,
+    the session-log directory and a section in the agent guidance. Existing files are kept unless --force."""
+    from . import scaffold
+
+    root = repo_root()
+    try:
+        done = scaffold.init(root, force=a.force, skills=not a.no_skills,
+                             session_log=None if a.no_session_log else a.session_log)
+    except C.ConfigError as e:
+        print(f"{C.CONFIG_PATH}: {e}", file=sys.stderr)
+        return 1
+    for action, rel, note in done:
+        print(f"{action:<6} {rel}" + (f" ({note})" if note else ""))
+    print("\nnext:\n"
+          "  1. review .factory/config.yaml (`factory config` prints the effective settings)\n"
+          "  2. plan work with /plan-workstream (Codex: $plan-workstream), or replace the example plan\n"
+          "  3. factory validate-plan && factory sync\n"
+          "  4. export OPENROUTER_API_KEY=… and `factory run <plan>`")
+    return 0
+
+
+def cmd_prompt(a) -> int:
+    """A role's or a flow step's prompt as the agents get it: the repository's override, else the shipped one."""
+    from .agents import (ROLE_FILES, flow_models, load_step, prompt_source, role_model, same_model_warning,
+                         step_limit, step_model, step_prompt_source)
+
+    root = repo_root()
+    cfg = C.load(root)
+    flow = cfg.flows.get(a.flow or cfg.flow)
+    if flow is None:
+        print(f"unknown flow {a.flow} (flows: {', '.join(sorted(cfg.flows))})", file=sys.stderr)
+        return 2
+    if warn := same_model_warning(flow, flow_models(root, flow, cfg)):
+        print(warn, file=sys.stderr)
+    role = next((r for r, f in ROLE_FILES.items() if a.role in (r, f)), None)
+    if role is not None:
+        src = prompt_source(root, role)
+        print(f"# {src} · model {role_model(root, role, cfg)}\n")
+        print(src.read_text().rstrip())
+        return 0
+    step = next((s for s in flow.steps if s.name == a.role and s.kind != "gates"), None)
+    if step is None:
+        print(f"unknown role {a.role}; one of {', '.join(ROLE_FILES)}", file=sys.stderr)
+        return 2
+    src = step_prompt_source(root, step)
+    meta, instructions = load_step(root, step)
+    print(f"# {src} · model {step_model(root, step, cfg)} · max {step_limit(step, cfg, meta)} steps\n")
+    print(src.read_text().rstrip())
+    if step.kind == "review" and "VERDICT:" not in instructions:
+        print(f"⚠ {step.name}'s prompt has no VERDICT: line; every review will count as CHANGES", file=sys.stderr)
+    return 0
+
+
+def cmd_config(a) -> int:
+    """The effective project settings (defaults filled in)."""
+    import dataclasses
+
+    import yaml
+    root = repo_root()
+    try:
+        cfg = C.load(root)
+    except C.ConfigError as e:
+        print(f"{C.CONFIG_PATH}: {e}", file=sys.stderr)
+        return 1
+
+    def plain(v):
+        if dataclasses.is_dataclass(v):
+            return {k: plain(x) for k, x in dataclasses.asdict(v).items()}
+        if isinstance(v, (list, tuple)):
+            return [plain(x) for x in v]
+        if isinstance(v, dict):
+            return {k: plain(x) for k, x in v.items()}
+        return v
+
+    source = C.CONFIG_PATH if (root / C.CONFIG_PATH).is_file() else "defaults (no config file)"
+    print(f"# {source}; state in {factory_home()}; GitHub: {github.describe(os.environ)}")
+    print(yaml.safe_dump(plain(cfg), sort_keys=False).rstrip())
+    return 0
+
+
+def cmd_check_output(a) -> int:
+    out = Path(a.log).read_text(errors="replace")
+    outcome = classify(a.cmd, a.exit, out)
+    print(f"{outcome}: {a.cmd} (tests run: {tests_run(out)})")
+    return 0 if outcome == PASS else 1
+
+
+def cmd_version(a) -> int:
+    print(version.line())
+    return 0
+
+
+class _VersionAction(argparse.Action):
+    """Compute the version only when --version is used, not while building the parser."""
+
+    def __init__(self, option_strings, dest="==SUPPRESS==", default="==SUPPRESS==", help=None):
+        super().__init__(option_strings=option_strings, dest=dest, nargs=0, default=default, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(version.line())
+        parser.exit()
+
+
+def cmd_bench_run(a) -> int:
+    from .bench.run import BenchError, run_bench
+
+    try:
+        root = repo_root()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        print("factory bench run must be invoked in a git repository", file=sys.stderr)
+        return 1
+    try:
+        return run_bench(root, cases_dir=a.cases, case_ids=a.case_ids, flow_names=a.flow_names,
+                         models=a.models, repeat=a.repeat, max_cost=a.max_cost,
+                         max_attempts=a.max_attempts, dry_run=a.dry_run, no_sandbox=a.no_sandbox,
+                         parallel=a.parallel)
+    except BenchError as e:
+        print(e, file=sys.stderr)
+        return 1
+
+
+def cmd_bench_report(a) -> int:
+    from .bench import report as R
+
+    try:
+        run_dir = R.resolve(factory_home(), a.run)
+        results = R.load(run_dir)
+    except R.ReportError as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(R.header(results))
+    print()
+    print(R.summary(results))
+    if a.cells:
+        print()
+        lines = R.cell_lines(results, run_dir)
+        if lines:
+            print("\n".join(lines))
+    return 0
+
+
+def cmd_bench_compare(a) -> int:
+    from .bench import report as R
+
+    try:
+        a_dir = R.resolve(factory_home(), a.run_a)
+        a_results = R.load(a_dir)
+        b_dir = R.resolve(factory_home(), a.run_b)
+        b_results = R.load(b_dir)
+    except R.ReportError as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(R.compare(a.run_a, a_results, a.run_b, b_results))
+    return 0
+
+
+def cmd_bench_list(a) -> int:
+    from .bench import report as R
+
+    rows = []
+    for run_dir in reversed(R.runs(factory_home())):
+        try:
+            results = R.load(run_dir)
+        except R.ReportError as e:
+            print(e, file=sys.stderr)
+            continue
+        rows.append(R.list_row(run_dir.name, results))
+    print("\n".join(rows) if rows else "no bench runs yet")
+    return 0
+
+
+def cmd_bench_cases(a) -> int:
+    from .bench import cases
+
+    try:
+        loaded = cases.load_cases([a.cases] if a.cases else None)
+    except cases.CaseError as e:
+        print(e, file=sys.stderr)
+        return 1
+    for case in loaded:
+        print(f"{case.id:<18} {case.kind:<12} {case.title}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="factory", description="plan -> build -> review -> verify -> PR, per task; "
+                                                         "`factory run <plan>` runs a whole plan")
+    p.add_argument("--version", action=_VersionAction, help="print the factory's version and exit")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="set this repository up: config, skills, starter plan, session log, guidance")
+    s.add_argument("--force", action="store_true", help="overwrite existing files")
+    s.add_argument("--no-skills", action="store_true", help="skip workflow skills in .claude/skills and Codex links in .agents/skills")
+    s.add_argument("--session-log", default="docs/sessions", metavar="DIR",
+                   help="require a session log entry per task in DIR (default docs/sessions)")
+    s.add_argument("--no-session-log", action="store_true", help="don't require session logs")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("prompt", help="print a role's or flow step's prompt (the repository's override, else the shipped one)")
+    s.add_argument("role", help="plan | build | review | verify (or planner, builder, …), or a step of --flow")
+    s.add_argument("--flow", help="the flow a step name belongs to (default: the config's `flow`)")
+    s.set_defaults(fn=cmd_prompt)
+
+    s = sub.add_parser("config", help="print the effective project settings")
+    s.set_defaults(fn=cmd_config)
+
+    s = sub.add_parser("validate-plan", help="validate task contracts (never edits the plan)")
+    s.add_argument("plans", nargs="*")
+    s.set_defaults(fn=cmd_validate_plan)
+
+    s = sub.add_parser("run", help="run every task of a plan (one PR each) or a single task")
+    s.add_argument("target", help="a plan (path, or file name without .md) or a task id")
+    s.add_argument("--parallel", type=int, default=3, help="plan run: max tasks running at once")
+    s.add_argument("--network-for", help="plan run: comma list of task ids that get --network")
+    s.add_argument("--max-cost", type=float, help="abort a task once it has cost this many USD")
+    s.add_argument("--base", help="base branch for the worktree and PR (default: current branch)")
+    s.add_argument("--model", help="override every role's model, e.g. openrouter:z-ai/glm-5.3")
+    s.add_argument("--max-attempts", type=int, default=3, help="max build attempts (review/gate loops)")
+    s.add_argument("--network", action="store_true", help="allow network inside the sandbox")
+    s.add_argument("--no-sandbox", action="store_true", help="run commands without bubblewrap (unsafe)")
+    s.add_argument("--no-pr", action="store_true", help="stop after gates pass; do not push or open a PR")
+    s.add_argument("--skip-gates", default="", help="comma list, e.g. e2e_tests (recorded in the PR body)")
+    s.add_argument("--full-e2e", action="store_true", help="run the whole e2e suite (e2e.run_all)")
+    s.add_argument("--force", action="store_true", help="run despite its status or dependencies without PRs")
+    s.add_argument("--quiet", action="store_true", help="log to file only (no terminal echo)")
+    s.add_argument("--notify", action="store_true", help="desktop notification (notify-send) when the run ends")
+    s.add_argument("--flow", help="the agent flow to run (a key of `flows`; default: the config's `flow`)")
+    s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("bench", help="evaluate agent flows and models on fixture cases")
+    bench_sub = s.add_subparsers(dest="bench_cmd", required=True)
+    s = bench_sub.add_parser("run", help="run every selected case under every variant")
+    s.add_argument("--case", dest="case_ids", action="append", metavar="ID",
+                   help="case to run (repeatable; default: every case)")
+    s.add_argument("--cases", metavar="DIR", help="load cases from DIR instead of the shipped suite")
+    s.add_argument("--flow", dest="flow_names", action="append", metavar="NAME",
+                   help="flow to run (repeatable; default: the config's flow)")
+    s.add_argument("--model", dest="models", action="append", metavar="SPEC",
+                   help="override every agent step's model (repeatable)")
+    s.add_argument("--repeat", type=int, default=1, metavar="N", help="repeat each variant and case N times")
+    s.add_argument("--max-cost", type=float, metavar="USD", help="required total budget in USD")
+    s.add_argument("--max-attempts", type=int, default=3, metavar="N", help="max build attempts per cell")
+    s.add_argument("--parallel", type=int, default=1, metavar="N",
+                   help="max cells running at once, each a child process (default 1: sequential)")
+    s.add_argument("--dry-run", action="store_true", help="print variants, keys and cells without running anything")
+    s.add_argument("--no-sandbox", action="store_true", help="run commands without bubblewrap (unsafe)")
+    s.set_defaults(fn=cmd_bench_run)
+
+    s = bench_sub.add_parser("report", help="one run's scores per variant and case (default: the newest run)")
+    s.add_argument("run", nargs="?", metavar="RUN")
+    s.add_argument("--cells", action="store_true", help="list every cell and its directory")
+    s.set_defaults(fn=cmd_bench_report)
+
+    s = bench_sub.add_parser("compare", help="compare two runs' scores and setups")
+    s.add_argument("run_a", metavar="RUN_A")
+    s.add_argument("run_b", metavar="RUN_B")
+    s.set_defaults(fn=cmd_bench_compare)
+
+    s = bench_sub.add_parser("list", help="list past runs, newest first")
+    s.set_defaults(fn=cmd_bench_list)
+
+    s = bench_sub.add_parser("cases", help="list the available bench cases")
+    s.add_argument("--cases", metavar="DIR", help="load cases from DIR instead of the shipped suite")
+    s.set_defaults(fn=cmd_bench_cases)
+
+    s = sub.add_parser("stop", help="stop a running task, or a plan run and every task it started")
+    s.add_argument("target", help="a task on the board, or a plan (path, or file name without .md)")
+    s.add_argument("--wait", type=float, default=10.0, metavar="SECONDS",
+                   help="seconds to wait for each process before SIGKILL (default: 10)")
+    s.set_defaults(fn=cmd_stop)
+
+    s = sub.add_parser("top", help="live dashboard: plans with their task counters, running tasks, recent events")
+    s.add_argument("plan", nargs="?", help="only this plan (name or path)")
+    s.add_argument("--interval", type=float, default=2.0)
+    s.add_argument("--events", type=int, default=12, help="recent log lines to show (0 = none)")
+    s.add_argument("--once", action="store_true", help="print one frame and exit")
+    s.set_defaults(fn=cmd_top)
+
+    s = sub.add_parser("web", help="serve the live board on this machine and open it in a browser")
+    s.add_argument("--port", type=int, default=None, metavar="N", help="loopback port (default: 8765, or a free port)")
+    s.add_argument("--no-open", action="store_true", help="don't open the board in a browser")
+    s.set_defaults(fn=cmd_web)
+
+    s = sub.add_parser("trace", help="per-step timing, context size, tokens, cost and tool calls of an agent loop")
+    s.add_argument("task_id")
+    s.add_argument("--role", choices=("plan", "build", "review", "verify"))
+    s.add_argument("--attempt", type=int)
+    s.add_argument("--step", help="only runs of this flow step")
+    s.add_argument("--all", action="store_true", help="every matching run, not just the latest")
+    s.set_defaults(fn=cmd_trace)
+
+    s = sub.add_parser("transcript", help="full agent transcript (every message, tool call and result)")
+    s.add_argument("task_id")
+    s.add_argument("--role", choices=("plan", "build", "review", "verify"))
+    s.add_argument("--attempt", type=int)
+    s.add_argument("--step", help="only runs of this flow step")
+    s.add_argument("--all", action="store_true", help="every matching run, not just the latest")
+    s.add_argument("--full", action="store_true", help="do not truncate long messages / tool output")
+    s.set_defaults(fn=cmd_transcript)
+
+    s = sub.add_parser("sync", help="load every contract from the plans into the db (status kept)")
+    s.set_defaults(fn=cmd_sync)
+
+    s = sub.add_parser("logs", help="a task's live log, or every task's merged (--all)")
+    s.add_argument("task_id", nargs="?")
+    s.add_argument("--all", action="store_true", help="merge every task's log, prefixed with the task id")
+    s.add_argument("-f", "--follow", action="store_true", help="keep printing until the run ends")
+    s.add_argument("-n", "--lines", type=int, default=0, help="only the last N lines first")
+    s.set_defaults(fn=cmd_logs)
+
+    s = sub.add_parser("status", help="task board, grouped by plan")
+    s.add_argument("plan", nargs="?", help="only this plan (name or path)")
+    s.add_argument("--refresh", action="store_true",
+                   help="pick up merged/closed PRs and PRs opened elsewhere from GitHub, move stacked PRs "
+                        "whose dependencies merged, and mark PRs that conflict or fail CI")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("show", help="a task's runs and reports")
+    s.add_argument("task_id")
+    s.add_argument("--role", choices=("plan", "build", "resolve", "ci", "human_review", "review", "verify", "pr", "merge"))
+    s.add_argument("--step", help="only runs of this flow step")
+    s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("stats", help="how the factory is doing over a window: outcomes, attempts, cost per PR, "
+                                     "gate failures, reworks, per-step runs")
+    s.add_argument("--since", metavar="DATE")
+    s.add_argument("--until", metavar="DATE")
+    s.add_argument("--plan", metavar="PLAN")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_stats)
+
+    s = sub.add_parser("gates", help="run the deterministic gates for a ref (no agents)")
+    s.add_argument("task_id")
+    s.add_argument("--ref", default="HEAD")
+    s.add_argument("--base", help="default: the PR a stacked task is built on, else main")
+    s.add_argument("--skip", default="")
+    s.add_argument("--full-e2e", action="store_true")
+    s.add_argument("--no-sandbox", action="store_true")
+    s.set_defaults(fn=cmd_gates)
+
+    s = sub.add_parser("clean", help="remove a task's worktree")
+    s.add_argument("task_id")
+    s.set_defaults(fn=cmd_clean)
+
+    s = sub.add_parser("abandon", help="mark a task abandoned")
+    s.add_argument("task_id")
+    s.add_argument("--note", default="")
+    s.set_defaults(fn=cmd_abandon)
+
+    s = sub.add_parser("requeue", help="put failed or abandoned tasks back to queued for the next plan run")
+    s.add_argument("task_ids", nargs="+", metavar="TASK")
+    s.set_defaults(fn=cmd_requeue)
+
+    s = sub.add_parser("check-output", help="classify a test log; zero tests is not a pass")
+    s.add_argument("--cmd", required=True)
+    s.add_argument("--exit", type=int, required=True)
+    s.add_argument("log")
+    s.set_defaults(fn=cmd_check_output)
+
+    s = sub.add_parser("version", help="print the factory's version (plus its checkout's git describe when installed editable)")
+    s.set_defaults(fn=cmd_version)
+
+    a = p.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,378 @@
+/* factory web — the whole look. The mockups in docs/design/webui/ are this file applied to static pages.
+   Change a page by changing its mockup and this file together.
+   Colours and typefaces follow fractal-dev.xyz. Four muted hues are for status only.
+   Instrument Serif sets one sentence per page: what is going on. Hanken Grotesk sets everything you read.
+   DM Mono is for text a machine wrote or will run: commands, code, errors and logs. */
+
+@font-face { font-family: "Instrument Serif"; font-style: normal; font-weight: 400; font-display: swap;
+  src: url("fonts/instrument-serif-400.woff2") format("woff2"); }
+@font-face { font-family: "Hanken Grotesk"; font-style: normal; font-weight: 400 600; font-display: swap;
+  src: url("fonts/hanken-grotesk-variable.woff2") format("woff2"); }
+@font-face { font-family: "DM Mono"; font-style: normal; font-weight: 400; font-display: swap;
+  src: url("fonts/dm-mono-400.woff2") format("woff2"); }
+
+:root {
+  --bg: #0a0a0a;
+  --raised: #131313;
+  --hover: #181818;
+  --line: #222;            /* between rows: felt, not seen */
+  --line-strong: #3a3a3a;  /* around things you can press or type in */
+  --bright: #f2f2f2;
+  --text: #d8d8d8;
+  --soft: #9a9a9a;         /* 7:1 on --bg */
+  --faint: #6f6f6f;        /* marks and rules only, never words */
+
+  --ok: #8fbf9f;           /* merged, a run that ended well */
+  --live: #8ab4d8;         /* an agent is working */
+  --you: #d4b06a;          /* a pull request, or a pull request that needs a rerun */
+  --bad: #d98a80;          /* failed, stopped, or its process is gone */
+
+  --serif: "Instrument Serif", Georgia, serif;
+  --sans: "Hanken Grotesk", -apple-system, "Segoe UI", sans-serif;
+  --mono: "DM Mono", ui-monospace, "Courier New", monospace;
+  --gutter: 2.5rem;
+  --measure: 66rem;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { font-size: 16px; -webkit-text-size-adjust: 100%; }
+body { display: flex; flex-direction: column; margin: 0; background: var(--bg); color: var(--text);
+  font: 400 0.9375rem/1.5 var(--sans); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
+h1, h2, h3, p, ul, ol, dl, dd, pre { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+a { color: var(--bright); text-decoration-color: var(--line-strong); text-underline-offset: 0.2em; }
+a:hover { text-decoration-color: currentColor; }
+:focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; border-radius: 2px; }
+code, pre { font: 400 0.8125rem/1.55 var(--mono); }
+summary { cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+::selection { background: var(--bright); color: var(--bg); }
+.wrap { max-width: calc(var(--measure) + 2 * var(--gutter)); margin: 0 auto; padding: 0 var(--gutter); }
+.soft { color: var(--soft); }
+.num { text-align: right; white-space: nowrap; color: var(--soft); }
+
+/* ------------------------------------------------------------ top bar */
+
+.top { order: -2; border-bottom: 1px solid var(--line); }
+.top .wrap { display: flex; align-items: center; gap: 1.75rem; min-height: 3.25rem; }
+.brand { font-weight: 600; color: var(--bright); text-decoration: none; }
+.nav { display: flex; gap: 1.25rem; }
+.nav a { color: var(--soft); text-decoration: none; }
+.nav a:hover, .nav a[aria-current] { color: var(--bright); }
+.nav a[aria-current] { font-weight: 600; }
+/* what keeps the factory going: the worker, landing, today's spend */
+.lights { margin-left: auto; display: flex; flex-wrap: wrap; gap: 0.25rem 1.5rem; color: var(--soft); font-size: 0.875rem; }
+.lights > * { display: inline-flex; align-items: center; gap: 0.5rem; white-space: nowrap; }
+.lights a { color: inherit; text-decoration: none; }
+.lights a:hover { color: var(--bright); }
+.light { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+.light.off { background: none; border: 1px solid var(--faint); }
+.light.bad { background: var(--bad); border-radius: 0; transform: rotate(45deg); }
+
+.menu { position: relative; }
+.menu > summary { padding: 0.3rem 0.55rem; border: 1px solid transparent; border-radius: 6px; color: var(--soft); line-height: 1.2; }
+.menu > summary:hover, .menu[open] > summary { color: var(--bright); background: var(--hover); }
+.menu > div { position: absolute; right: 0; top: calc(100% + 0.35rem); z-index: 5; min-width: 13rem; padding: 0.35rem;
+  background: var(--raised); border: 1px solid var(--line-strong); border-radius: 8px; box-shadow: 0 12px 32px #000a; }
+.menu form { display: block; }
+.menu .item { display: block; width: 100%; padding: 0.45rem 0.65rem; border: 0; border-radius: 5px; background: none; cursor: pointer;
+  font: inherit; font-size: 0.875rem; text-align: left; color: var(--text); text-decoration: none; }
+.menu .item:hover { background: var(--hover); color: var(--bright); }
+.menu .item.bad { color: var(--bad); }
+
+/* ------------------------------------------------------------ headline */
+
+.head { padding: 3.5rem 0 2rem; }
+.head h1 { font: 400 clamp(2.125rem, 5vw, 2.875rem)/1.1 var(--serif); letter-spacing: -.01em; color: var(--bright); text-wrap: balance; }
+.head .sub { margin-top: 0.6rem; color: var(--soft); max-width: 68ch; }
+.head > .btn, .head > .acts { margin: 1.4rem 0 0; }
+.crumb { margin-bottom: 0.75rem; font-size: 0.875rem; }
+.crumb a { color: var(--soft); text-decoration: none; }
+.crumb a:hover { color: var(--bright); }
+
+/* ------------------------------------------------------------ sections and rows */
+
+.block { margin-bottom: 3rem; }
+.block > h2 { display: flex; align-items: baseline; gap: 0.6rem; margin-bottom: 0.35rem; font: 600 0.9375rem var(--sans); color: var(--bright); }
+.block > h2 span { font-weight: 400; color: var(--soft); }
+.block > h2 a { margin-left: auto; font-weight: 400; font-size: 0.875rem; color: var(--soft); }
+.rows > li { border-top: 1px solid var(--line); }
+.rows > li:last-child { border-bottom: 1px solid var(--line); }
+.row { display: grid; grid-template-columns: 1.5rem minmax(0, 1fr) auto; align-items: start; padding: 0.85rem 0; }
+.row > .mark { margin-top: 0.42rem; }
+.row h3 { font: 600 0.9375rem/1.5 var(--sans); color: var(--bright); }
+.row h3 a { text-decoration: none; }
+.row h3 a:hover { text-decoration: underline; }
+.row h3 span { font-weight: 400; color: var(--soft); }
+.row p { color: var(--soft); max-width: 74ch; overflow-wrap: anywhere; }
+.row .why { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.row .goal { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: none; }
+.acts { display: flex; align-items: center; gap: 0.35rem; margin-left: 1.5rem; }
+
+/* an error is one sentence; what the machine said is one click away */
+.more { margin-top: 0.3rem; }
+.more > summary { display: inline-block; font-size: 0.875rem; color: var(--soft); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 0.2em; }
+.more > summary:hover { color: var(--bright); }
+.output { margin-top: 0.6rem; padding: 0.75rem 0.9rem; max-height: 18rem; overflow: auto; background: var(--raised); border-radius: 6px;
+  color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* a running task: what it is, and how far this agent is through its steps */
+.running { grid-template-columns: 1.5rem minmax(0, 1fr) 17rem 3.25rem 3.75rem auto; column-gap: 0; align-items: center; }
+.running > .mark { margin-top: 0; }
+.stage { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.35rem 0.75rem; padding-left: 2rem; font-size: 0.875rem; }
+.stage span:nth-child(2) { color: var(--soft); }
+.meter { grid-column: 1 / -1; width: 100%; height: 3px; appearance: none; -webkit-appearance: none; border: 0; border-radius: 2px;
+  overflow: hidden; background: var(--line-strong); color: var(--live); }
+.meter::-webkit-progress-bar { background: var(--line-strong); }
+.meter::-webkit-progress-value { background: var(--live); }
+.meter::-moz-progress-bar { background: var(--live); }
+
+.chips { display: flex; flex-wrap: wrap; gap: 0.35rem 1.5rem; padding: 0.7rem 0; border-block: 1px solid var(--line); }
+.chips a { display: inline-flex; align-items: center; gap: 0.6rem; text-decoration: none; }
+.chips a:hover { text-decoration: underline; }
+
+/* ------------------------------------------------------------ status marks: shape and fill differ as well as hue */
+
+.mark { flex: none; display: inline-block; width: 10px; height: 10px; border: 1px solid currentColor; }
+.s-merged { color: var(--ok); background: currentColor; }
+.s-live { color: var(--live); background: currentColor; animation: breathe 2.4s ease-in-out infinite; }
+.s-pr { color: var(--you); background: currentColor; transform: rotate(45deg) scale(.86); }
+.s-attn { color: var(--you); transform: rotate(45deg) scale(.86); }
+.s-failed { color: var(--bad); background: linear-gradient(45deg, transparent 41%, currentColor 41% 59%, transparent 59%), linear-gradient(-45deg, transparent 41%, currentColor 41% 59%, transparent 59%); }
+.s-ready { color: var(--bright); }
+.s-waiting { color: var(--line-strong); }
+.s-held { color: var(--faint); border-style: dashed; }
+
+/* ------------------------------------------------------------ plans: one line each, one mark per task, all on one grid */
+
+.plans > li, .plans > details { border-top: 1px solid var(--line); }
+.plans { border-bottom: 1px solid var(--line); }
+.plan { display: grid; grid-template-columns: 1.5rem 11rem minmax(0, 1fr) 5rem 4.5rem 3.5rem; align-items: center; min-height: 2.75rem; }
+.plan::before { content: ""; width: 5px; height: 5px; border: solid var(--faint); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+details[open] > .plan::before { transform: rotate(45deg); }
+.plan:hover { background: var(--hover); }
+.plan b { font-weight: 600; color: var(--bright); }
+.strip { display: flex; flex-wrap: wrap; gap: 5px; }
+.strip i { width: 13px; height: 13px; }
+.plan .go { justify-self: end; font-size: 0.875rem; }
+.tasks { padding: 0 0 1rem 1.5rem; }
+.task { display: grid; grid-template-columns: 1.5rem 11rem minmax(0, 1fr) 6.5rem 4.5rem; align-items: center; padding: 0.4rem 0; }
+.task .goal { color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ------------------------------------------------------------ buttons, commands, fields */
+
+.btn { display: inline-flex; align-items: center; padding: 0.42rem 0.8rem; border: 1px solid var(--line-strong); border-radius: 6px; background: none;
+  font: 500 0.875rem/1.25 var(--sans); color: var(--text); text-decoration: none; white-space: nowrap; cursor: pointer; }
+.btn:hover { border-color: var(--soft); color: var(--bright); background: var(--hover); }
+.btn-main { background: var(--bright); border-color: var(--bright); color: var(--bg); }
+.btn-main:hover { background: #fff; color: #000; }
+.btn-quiet { border-color: transparent; color: var(--soft); }
+form { margin: 0; }
+.cmd { display: inline-flex; align-items: center; gap: 0.75rem; padding: 0.35rem 0.4rem 0.35rem 0.75rem; border-radius: 6px; background: var(--raised); color: var(--bright); }
+.copy { padding: 0.15rem 0.45rem; border: 0; border-radius: 4px; background: none; font: 400 0.8125rem var(--sans); color: var(--soft); cursor: pointer; }
+.copy:hover { background: var(--line-strong); color: var(--bright); }
+
+.search { display: flex; gap: 0.5rem; margin-bottom: 2rem; }
+.search input, textarea { width: 100%; padding: 0.55rem 0.8rem; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--raised);
+  font: 400 0.9375rem/1.5 var(--sans); color: var(--bright); }
+.search input:focus, textarea:focus { outline: none; border-color: var(--bright); }
+::placeholder { color: var(--soft); opacity: 1; }
+
+/* ------------------------------------------------------------ task page */
+
+/* what to do about this task: the one raised surface on the page */
+.do { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem 2rem; align-items: start; margin-bottom: 3rem;
+  padding: 1.25rem 1.4rem; border-radius: 10px; background: var(--raised); }
+.do .acts { margin: 0; }
+.do .output { grid-column: 1 / -1; margin: 0; background: var(--bg); }
+.do p { max-width: 68ch; }
+.do .stage { grid-column: 1 / -1; padding: 0; }
+.say { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem; align-items: end; }
+.say label { grid-column: 1 / -1; font-size: 0.875rem; color: var(--soft); }
+.say textarea { min-height: 2.6rem; resize: vertical; background: var(--bg); }
+
+.facts { display: flex; flex-wrap: wrap; gap: 0.25rem 1.75rem; margin-top: 1.1rem; font-size: 0.875rem; }
+.facts dt { display: inline; color: var(--soft); }
+.facts dd { display: inline; color: var(--text); }
+.facts .strip { display: inline-flex; vertical-align: -2px; }
+
+/* one attempt: its steps in the order they ran. A row opens to its report */
+.attempt { margin-bottom: 1.25rem; }
+.attempt > h3 { padding: 0.5rem 0; font: 400 0.875rem var(--sans); color: var(--soft); }
+.run { border-top: 1px solid var(--line); }
+.run:last-child { border-bottom: 1px solid var(--line); }
+.run > summary, .run > .line { display: grid; grid-template-columns: 1.5rem 8rem minmax(0, 1fr) 9rem 5rem 4.5rem; align-items: center; min-height: 2.5rem; }
+.run > summary:hover { background: var(--hover); }
+/* a command you ran: what it was, how it ended, when */
+.run.job > summary { grid-template-columns: 1.5rem minmax(0, 1fr) 11rem 8rem; }
+.job code { color: var(--bright); overflow-wrap: anywhere; }
+.run b { font-weight: 600; color: var(--bright); }
+.run .output { margin: 0 0 0.9rem 1.5rem; }
+.run .links { display: flex; gap: 1.25rem; margin: 0 0 0.6rem 1.5rem; font-size: 0.875rem; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.dot.ok { background: var(--ok); } .dot.live { background: var(--live); animation: breathe 2.4s ease-in-out infinite; }
+.dot.bad { background: var(--bad); border-radius: 0; transform: rotate(45deg); }
+.t-bad { color: var(--bad); } .t-live { color: var(--live); }
+
+/* reference material: closed until you want it */
+.fold { border-top: 1px solid var(--line); }
+.fold:last-of-type { border-bottom: 1px solid var(--line); }
+.fold > summary { display: grid; grid-template-columns: 1.5rem auto minmax(0, 1fr); align-items: center; min-height: 3rem; }
+.fold > summary::before { content: ""; width: 5px; height: 5px; border: solid var(--faint); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.fold[open] > summary::before { transform: rotate(45deg); }
+.fold > summary b { font-weight: 600; color: var(--bright); margin-right: 0.75rem; }
+.fold > div { padding: 0 0 1.5rem 1.5rem; }
+.fold h3 { margin: 1rem 0 0.35rem; font: 600 0.875rem var(--sans); color: var(--soft); }
+.points li { position: relative; max-width: 76ch; padding: 0.25rem 0 0.25rem 1.1rem; }
+.points li::before { content: ""; position: absolute; left: 0; top: 0.95em; width: 5px; height: 1px; background: var(--faint); }
+
+/* ------------------------------------------------------------ notices: the result of the last thing you pressed */
+
+.notice, .notice-ok { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 1rem; margin-top: 1.5rem; padding: 0.7rem 1rem; border-radius: 8px; background: var(--raised); }
+.notice .mark { width: 8px; height: 8px; }
+.notice .mark + span { flex: 0 1 auto; max-width: calc(100% - 1.75rem); }
+.notice > :last-child:not(:first-child) { margin-left: auto; }
+.notice + .head { padding-top: 2.25rem; }
+.head + .notice { margin: 0 0 2.5rem; }
+/* shown by app.js while factory web can't be reached */
+.banner { position: sticky; top: 0; order: -1; z-index: 4; padding: 0.6rem var(--gutter); background: var(--bad); color: var(--bg); text-align: center; font-weight: 500; }
+.banner[hidden], .copy[hidden] { display: none; }
+
+/* ------------------------------------------------------------ forms: starting a run, filtering thoughts */
+
+.block > h2 + .fields { margin-top: 0.9rem; }
+.fields > .acts { align-self: end; margin: 0; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 1.5rem; align-items: start; }
+.field { display: grid; gap: 0.35rem; }
+.field label { font-size: 0.875rem; color: var(--soft); }
+.field input, .field select { width: 100%; padding: 0.5rem 0.75rem; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--raised);
+  font: 400 0.9375rem/1.4 var(--sans); font-variant-numeric: tabular-nums; color: var(--bright); }
+.field input:focus, .field select:focus { outline: none; border-color: var(--bright); }
+.field .hint { font-size: 0.8125rem; color: var(--soft); }
+.field .error { font-size: 0.8125rem; color: var(--bad); }
+.cmd[data-preview] { display: flex; justify-content: space-between; padding: 0.7rem 0.6rem 0.7rem 0.9rem; }
+.cmd code { overflow-wrap: anywhere; }
+.cmd + p { margin: 0.8rem 0 1.4rem; max-width: 68ch; color: var(--soft); }
+.btn:disabled { border-color: var(--line-strong); background: none; color: var(--soft); cursor: not-allowed; }
+.btn-stop { border-color: var(--bad); color: var(--bad); }
+.btn-stop:hover { border-color: var(--bad); background: var(--bad); color: var(--bg); }
+
+/* ------------------------------------------------------------ transcript and thoughts: what an agent did, in order */
+
+.step { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); padding: 1.25rem 0; border-top: 1px solid var(--line); scroll-margin-top: 1rem; }
+.step:last-of-type { border-bottom: 1px solid var(--line); }
+.step:target { background: var(--raised); box-shadow: -1rem 0 var(--raised), 1rem 0 var(--raised); }
+.step > div:first-child { font-size: 0.875rem; color: var(--soft); }
+.step > div:first-child b, .step > div:first-child a { display: block; font-weight: 600; color: var(--bright); text-decoration: none; }
+.step > div:first-child a:hover { text-decoration: underline; }
+.step > div:last-child > * + * { margin-top: 0.85rem; }
+.thought { max-width: 72ch; color: var(--soft); white-space: pre-wrap; overflow-wrap: anywhere; }
+.says { max-width: 72ch; color: var(--bright); white-space: pre-wrap; overflow-wrap: anywhere; }
+.call { display: flex; align-items: baseline; gap: 0.6rem; color: var(--text); }
+.call code { overflow-wrap: anywhere; }
+.call b { flex: none; min-width: 4.5rem; font-weight: 600; }
+.call + .more, .call + .output { margin-top: 0.35rem; margin-left: 5.1rem; }
+.output.refused { color: var(--bad); }
+/* a message you sent, where the agent received it */
+.step.you > div:last-child { padding-left: 1rem; border-left: 2px solid var(--bright); }
+
+/* messages you sent to the running agent, under the box you sent them from */
+.messages { grid-column: 1 / -1; display: grid; gap: 0.6rem; }
+.messages li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 1.5rem; }
+.messages .fate { font-size: 0.875rem; color: var(--soft); }
+.messages .fate.waiting { color: var(--you); }
+
+/* ------------------------------------------------------------ a plan document: its contents beside its prose */
+
+.doc { display: grid; grid-template-columns: 12rem minmax(0, 1fr); gap: 3.5rem; padding-bottom: 3rem; }
+.toc { position: sticky; top: 1.5rem; align-self: start; max-height: calc(100vh - 3rem); overflow: auto; font-size: 0.875rem; }
+.toc a { display: block; padding: 0.2rem 0; color: var(--soft); text-decoration: none; }
+.toc a:hover { color: var(--bright); }
+.toc ol ol a { padding-left: 0.9rem; }
+.prose { min-width: 0; line-height: 1.6; }
+.prose > * + * { margin-top: 1rem; }
+.prose h2 { margin-top: 3.25rem; font: 400 1.75rem/1.2 var(--serif); letter-spacing: -.01em; color: var(--bright); scroll-margin-top: 1.5rem; }
+.prose > h2:first-child { margin-top: 0; }
+.prose h3 { margin-top: 2.25rem; font: 600 1.0625rem/1.4 var(--sans); color: var(--bright); scroll-margin-top: 1.5rem; }
+.prose h4, .prose h5, .prose h6 { margin-top: 1.75rem; font: 600 0.9375rem/1.4 var(--sans); color: var(--text); }
+.prose h2 + *, .prose h3 + *, .prose h4 + * { margin-top: 0.6rem; }
+.prose p, .prose li { max-width: 72ch; }
+.prose strong { font-weight: 600; color: var(--bright); }
+.prose ul:not(.plans) > li { position: relative; padding-left: 1.1rem; }
+.prose ul:not(.plans) > li::before { content: ""; position: absolute; left: 0; top: 0.8em; width: 5px; height: 1px; background: var(--soft); }
+.prose ol { padding-left: 1.5rem; list-style: decimal; }
+.prose ol > li::marker { color: var(--soft); }
+.prose li + li, .prose li > ul, .prose li > ol { margin-top: 0.35rem; }
+.prose :not(pre) > code { padding: 0.05rem 0.3rem; border-radius: 4px; background: var(--raised); color: var(--bright); overflow-wrap: anywhere; }
+.prose pre { padding: 0.85rem 1rem; border-radius: 6px; background: var(--raised); overflow: auto; }
+.prose blockquote { margin: 0; padding-left: 1rem; border-left: 2px solid var(--line-strong); color: var(--soft); }
+.prose hr { margin: 2.5rem 0; border: 0; border-top: 1px solid var(--line); }
+.prose hr + h2 { margin-top: 0; }
+.table-wrap { overflow-x: auto; }
+.prose table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+.prose th { padding: 0.45rem 1.25rem 0.45rem 0; border-bottom: 1px solid var(--line-strong); font-weight: 600; text-align: left; vertical-align: bottom; color: var(--soft); }
+.prose td { padding: 0.55rem 1.25rem 0.55rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+/* a repository file this page can't open; its path is in the title */
+.ref { text-decoration: underline dotted var(--soft); text-underline-offset: 0.2em; }
+/* a task named in the text: its mark, then its id */
+.task-ref { white-space: nowrap; text-decoration: none; }
+.task-ref:hover { text-decoration: underline; }
+.task-ref .mark { width: 8px; height: 8px; margin-right: 0.4em; }
+.s-new { color: var(--soft); border-style: dotted; }
+
+/* a plan's contracts: the board's task line with its goal in full, since here the goal is what you read */
+.prose .cards > li { max-width: none; margin: 0; }
+.cards .task { grid-template-columns: 1.5rem minmax(0, 1fr) auto 4.5rem; padding: 0.8rem 0; border-top: 1px solid var(--line); scroll-margin-top: 1rem; }
+.cards .task:target { background: var(--raised); }
+.cards .task .goal { grid-column: 2 / -1; white-space: normal; max-width: 72ch; color: var(--text); }
+.cards .task .waits { grid-column: 2 / -1; font-size: 0.875rem; color: var(--soft); }
+
+/* the plans page: the board's plan line, with the plan's title under its name */
+.plan.with-title { grid-template-columns: minmax(0, 1fr) minmax(0, auto) 5rem 4.5rem; column-gap: 1.25rem; padding: 0.7rem 0; }
+.plan.with-title::before { content: none; }
+.plan.with-title a { text-decoration: none; }
+.plan.with-title a:hover b { text-decoration: underline; }
+.plan.with-title .title { display: block; color: var(--soft); }
+.plan.with-title .strip { max-width: 18rem; justify-content: flex-end; }
+
+.foot { padding: 1rem 0 3rem; font-size: 0.8125rem; color: var(--soft); }
+
+@keyframes breathe { 50% { opacity: .4; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+@media (max-width: 52rem) {
+  :root { --gutter: 1.25rem; }
+  .top .wrap { flex-wrap: wrap; gap: 0.35rem 1.25rem; padding-block: 0.6rem; }
+  .lights { order: 5; flex-basis: 100%; margin: 0; }
+  .top .menu { margin-left: auto; }
+  .head { padding: 2.25rem 0 1.5rem; }
+  .row { grid-template-columns: 1.5rem minmax(0, 1fr); }
+  .row > .acts { grid-column: 2; margin: 0.6rem 0 0; flex-wrap: wrap; }
+  .running { grid-template-columns: 0.75rem minmax(0, 1fr) auto auto; row-gap: 0.5rem; column-gap: 0.75rem; }
+  .running > :nth-child(2) { grid-column: 2 / -1; }
+  .running > .stage { grid-column: 2 / -1; padding: 0; }
+  .running > .num:nth-child(4) { grid-column: 2; text-align: left; }
+  .running > .acts { grid-column: 4; margin: 0; }
+  .plan { grid-template-columns: 1.5rem minmax(0, 1fr) auto; padding: 0.6rem 0; row-gap: 0.45rem; }
+  .plan > .strip { grid-column: 2 / -1; grid-row: 2; }
+  .plan > .cost, .plan > .go { display: none; }
+  .task { grid-template-columns: 1.5rem minmax(0, 1fr) auto; }
+  .task > .goal { grid-column: 2 / -1; grid-row: 2; white-space: normal; }
+  .task > .cost { display: none; }
+  .do { grid-template-columns: minmax(0, 1fr); }
+  .step { grid-template-columns: minmax(0, 1fr); row-gap: 0.6rem; }
+  .step > div:first-child { display: flex; gap: 0.75rem; }
+  .doc { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
+  .toc { position: static; max-height: none; }
+  .messages li { grid-template-columns: minmax(0, 1fr); }
+  .plan.with-title { grid-template-columns: minmax(0, 1fr) auto; }
+  .plan.with-title > .strip { grid-column: 1 / -1; justify-content: flex-start; max-width: none; }
+  .cards .task { grid-template-columns: 1.5rem minmax(0, 1fr) auto; }
+  .cards .task > .goal { grid-row: auto; }
+  .run > summary, .run > .line { grid-template-columns: 1.5rem 6rem minmax(0, 1fr) auto; }
+  .run.job > summary { grid-template-columns: 1.5rem minmax(0, 1fr) auto; padding: 0.6rem 0; }
+  .job > summary > code { grid-column: 2 / -1; }
+  .job > summary > code + span { grid-column: 2; }
+  .run .model, .run .cost { display: none; }
+}

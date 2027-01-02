@@ -27,9 +27,10 @@ Read before proposing anything:
   - `plans`: where plan docs live;
   - `e2e`: whether every task must add a new test, where, and in which language;
   - `session_log`: whether every task must add a session entry;
-  - `unit_tests`: what the unit gate runs.
+  - `unit_tests`: what the unit gate runs;
+  - `trunk`: the branch factory PRs build on and target, such as `dev`. When it is unset, it is the branch the checkout is on.
 
-  Contracts must satisfy all of these.
+  Contracts must satisfy the first four. The plan PR targets the trunk (Phase 4).
 - **Roadmap.** The project's priority or roadmap doc, if any. Look for it from `README.md`, `CLAUDE.md` or `AGENTS.md`.
 - **Specs** that govern the area being planned.
 - **Existing plans**, open and done. Cross-link dependencies, and reuse their structure.
@@ -84,8 +85,8 @@ Use a fenced YAML list whose items contain exactly these keys and no others: `id
 - Slot the workstream into the project's roadmap or priority doc, if there is one. Give it a number, plus its dependencies and what depends on it.
 - Cross-link related plans in their own "Cross-Workstream Coordination" sections so dependencies are bidirectional.
 - Validate the proposed contracts with `factory validate-plan <plan>`. The CLI reads the repository’s main checkout. If you prepared the branch in a linked worktree, validate its commit in a standalone clone checked out at that commit. Resolve errors and explain any expected manual-task warnings.
-- For every new plan, commit the plan, roadmap and coordination edits on a dedicated branch, push it, and open a pull request against the intended integration branch. If a PR already exists for this plan, update it. Give the reviewer the locked decisions, task boundaries and validation results, and return the PR link.
-- Leave the plan PR open for human review. If publication fails or the PR closes without merging, keep the tasks off the board. After the PR merges, run `factory sync` from an up-to-date checkout of the target branch containing the reviewed contracts. If handing off at review time, report that sync is pending merge.
+- For every new plan, `git fetch`, then commit the plan, roadmap and coordination edits on a dedicated branch cut from `origin/<trunk>`, push it, and open a pull request against the trunk (`gh pr create --base <trunk>`). The trunk is the branch factory PRs target: `trunk` in `factory config`, or the checkout's branch when it is unset. When a trunk such as `dev` is set, never target the release branch (`land.release`, usually `main`): factory runs build from the trunk, and the release branch gets the plan through the trunk's promotion PR. If a PR already exists for this plan, update it, and retarget it to the trunk if it targets another branch. Give the reviewer the locked decisions, task boundaries and validation results, and return the PR link.
+- Leave the plan PR open for human review. If publication fails or the PR closes without merging, keep the tasks off the board. After the PR merges, run `factory sync` from an up-to-date checkout of the trunk containing the reviewed contracts. If handing off at review time, report that sync is pending merge.
 
 ### Phase 5: Hand off (on request)
 

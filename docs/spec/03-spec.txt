@@ -12,26 +12,38 @@ steps and whatever post-build steps the routing rules allow it to reach. This
 chapter specifies the flow and attempt mechanisms at the stated edition; it
 does not make any later flow option normative.
 
-1. The built-in order
-=====================
+1. Configured order and fallback
+================================
 
-The built-in `default` flow is exactly:
+This repository and the config template define `default` as:
 
     plan -> build -> review -> gates -> verify
 
-It is equivalent to these validated steps:
+That configured flow is equivalent to these validated steps:
 
     [Step(plan), Step(build), Step(review), Step(gates), Step(verify)]
 
 `plan` runs once, at attempt 0. Each numbered attempt starts with `build`.
-With the default order, the reviewer must approve before the gates run, all
-gates must pass before the verifier runs, and the PR step follows the
-verifier. The PR step is the only step that pushes the candidate and opens or
-updates GitHub. The scripted review sequence `CHANGES`, then `APPROVE`, in
+With this order, the reviewer must approve before the gates run, all gates
+must pass before the verifier runs, and the PR step follows the verifier. The
+PR step is the only step that pushes the candidate and opens or updates
+GitHub. The scripted review sequence `CHANGES`, then `APPROVE`, in
 `tests/test_pipeline.py::test_run_ends_in_a_working_pr` exercises this order
 and its review retry.
-[Source: `factory/flows.py::DEFAULT`;
-`factory/pipeline.py::Pipeline.graph`, `Pipeline.pr`.]
+
+A config without `flows:` instead gets exactly one flow, named `default`:
+
+    build -> review -> gates
+
+This FALLBACK is also the pipeline Options default and the only task Flow the
+code defines. It has no planner or verifier. `Config()` without a file has the
+same flow. When `factory run` uses it, the run log says that no flows are
+configured and that the fallback runs build, review and gates.
+[Source: `factory/flows.py::FALLBACK`, `parse_flows`;
+`factory/config.py::Config`, `parse`;
+`factory/pipeline.py::Options`, `Pipeline.graph`, `Pipeline.pr`;
+tests: `tests/test_flows.py::test_without_flows_the_fallback_is_build_then_review`,
+`tests/test_pipeline.py::test_a_repository_without_flows_runs_build_review_and_gates`.]
 
 The configurable kinds are `plan`, `build`, `review`, `gates`, and `verify`.
 `gates` is a pipeline operation, not a fifth model-driven agent role: it runs
@@ -44,15 +56,23 @@ The four agent kinds and their tools are enumerated by
 2. Selecting and configuring a flow
 ===================================
 
-`.factory/config.yaml` selects a flow with `flow: NAME` and defines additional
-flows under `flows`. `factory run TASK --flow NAME` overrides that selection;
-a plan-level `--flow` is passed to each selected task. The selected name must
-be `default` or a key of `flows`. A flow name starts with a lowercase ASCII
-letter, followed by zero or more lowercase ASCII letters, digits, or hyphens.
-The built-in `default` cannot be redefined.
+`.factory/config.yaml` selects a flow with `flow: NAME` and defines flows under
+`flows`. `flow:` is required whenever `flows:` is set. The command
+`factory run TASK --flow NAME` overrides that selection; a plan-level `--flow`
+is passed to each
+selected task. The selected name must be a key of the configured `flows`, or
+`default` when the fallback is in effect; the separate `fix` flow remains
+available for open-PR rework when `flows.fix` does not replace it. A flow name
+starts with a lowercase ASCII letter, followed by zero or more lowercase ASCII
+letters, digits, or hyphens. No task-flow name is reserved: `default` and
+`strict` are ordinary names that may be defined, changed or omitted. A config
+with `flows:` adds no other flows, and an unknown selection or `plan_flows`
+entry is refused with only the configured names.
 [Source: `factory/flows.py::parse_flows`, `parse_flow`;
+`factory/config.py::Config.flow_for`, `parse`;
 `factory/cli.py::cmd_run_one`, `_child_args`;
-tests: `tests/test_flows.py::test_default_cannot_be_redefined_and_flow_must_name_a_flow`,
+tests: `tests/test_flows.py::test_default_and_strict_are_ordinary_flow_names`,
+`tests/test_flows.py::test_flows_without_flow_are_refused`,
 `tests/test_pipeline.py::test_the_flow_flag_overrides_the_configured_flow`,
 `tests/test_scheduler.py::test_a_plan_run_passes_its_flow_to_each_task`.]
 
@@ -84,8 +104,7 @@ all build steps must be contiguous immediately after the optional planner.
 Multiple reviews are allowed. A flow without an explicit gates step is still
 valid because insertion, described below, supplies it.
 [Source: `factory/flows.py::_order`, `parse_flow`;
-tests: `tests/test_flows.py::test_flow_order_rules_are_enforced`,
-`tests/test_flows.py::test_default_cannot_be_redefined_and_flow_must_name_a_flow`.]
+test: `tests/test_flows.py::test_flow_order_rules_are_enforced`.]
 
 For agent steps, the resolved model precedence is:
 

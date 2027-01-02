@@ -3,117 +3,82 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bench-t04 · software-factory</title>
-<link rel="stylesheet" href="../../../factory/web/static/app.css">
+<title>security-review-t05 is building · software-factory</title>
+<link rel="stylesheet" href="../../../factory/web/static/style.css">
 </head>
 <body>
-
-<header class="top">
-  <div class="wrap">
-    <a class="brand" href="board.html">factory <span>/ software-factory</span></a>
-    <nav class="nav" aria-label="Pages">
-      <a href="board.html">Board</a>
-      <a href="activity.html">Activity</a>
-    </nav>
-    <div class="top-end">
-      <span class="live-dot" data-state="live">Live, updated 21:40:12</span>
-    </div>
+<header class="top"><div class="wrap">
+  <a class="brand" href="board.html">software-factory</a>
+  <nav class="nav" aria-label="Pages"><a href="board.html">Board</a><a href="plans.html">Plans</a></nav>
+  <div class="lights">
+    <span title="Up 7 minutes, process 2603186"><i class="light"></i>Worker running</span>
+    <span title="Stopped at 21:07 UTC on ghost"><i class="light bad"></i>Landing stopped</span>
+    <span title="$368.49 since the first run">$9.42 of $100 today</span>
   </div>
-</header>
-
-<!-- The same task as task.html, while its second run is building. Only a running task has the message box. -->
+  <details class="menu" id="menu"><summary aria-label="More">•••</summary><div>
+    <form method="post" action="#"><button class="item" title="factory sync">Load plans</button></form>
+    <form method="post" action="#"><button class="item" title="factory status --refresh">Check GitHub</button></form>
+    <a class="item" href="activity.html">Commands you ran</a>
+    <a class="item" href="#">Open promotion #138</a>
+  </div></details>
+</div></header>
+<div class="banner" role="alert" hidden>Can’t reach factory web. This page stopped updating.</div>
 <main class="wrap" data-refresh="2">
+<div class="head">
+  <p class="crumb"><a href="plan.html">security-review</a></p>
+  <h1>security-review-t05 is building.</h1>
+  <p class="sub">A flow can have security steps, which run among its review steps and gates. A blocking finding sends the build back with only the blocking findings as feedback, and findings below the threshold reach a visible Security section in the PR.</p>
+  <dl class="facts"><div><dt>Cost</dt> <dd>$6.14</dd></div><div><dt>Risk</dt> <dd>high</dd></div><div><dt>Branch</dt> <dd>factory/security-review-t05</dd></div><div><dt>Built on</dt> <dd>dev at 32c95de</dd></div></dl>
+</div>
 
-  <div class="page-head">
-    <ol class="crumbs">
-      <li><a href="board.html">Board</a></li>
-      <li><a href="board.html#plan-bench">bench</a></li>
-      <li>bench-t04</li>
-    </ol>
-    <div class="task-id">
-      <span>bench-t04</span>
-      <span class="status s-live"><i class="mark"></i>Building</span>
-    </div>
-    <h1 class="task-goal">`factory bench report`, `compare`, `list` and `cases` read bench results: one run's scores per variant and case, two runs side by side, past runs, and the available cases.</h1>
-    <dl class="facts">
-      <div><dt>risk</dt><dd>low</dd></div>
-      <div><dt>builds</dt><dd>1</dd></div>
-      <div><dt>cost</dt><dd>$0.21</dd></div>
-      <div><dt>branch</dt><dd>factory/bench-t04</dd></div>
-      <div><dt>built on</dt><dd>factory/bench-t03 at 55d7f91</dd></div>
-    </dl>
-  </div>
+<section class="do" aria-label="Now">
+  <div class="stage"><span>Reading factory/flows.py</span><span>6 of 170 steps, 3 minutes</span><progress class="meter" value="6" max="170" aria-label="6 of 170 steps"></progress></div>
+  <form class="say" method="post" action="#">
+    <label for="say-security-review-t05">Tell the builder something. It reads this before its next step.</label>
+    <textarea id="say-security-review-t05" name="message" rows="1" maxlength="4000" required></textarea>
+    <div class="acts"><button class="btn btn-main" title="factory say security-review-t05 MESSAGE">Send</button><a class="btn btn-quiet" href="confirm.html" title="factory stop security-review-t05">Stop</a></div>
+  </form>
+  <ol class="messages" aria-label="Your messages to this run">
+    <li><span>Keep the finding format the lander already reads.</span><span class="fate">The builder read it before step 4</span></li>
+    <li><span>Don’t touch the gates: only the order of the steps changes.</span><span class="fate waiting">Waiting for the next step</span></li>
+  </ol>
+</section>
 
-  <section class="next-step" aria-labelledby="h-next">
-    <div>
-      <h2 id="h-next">Running: build 1, step 14 of 120.</h2>
-      <p>run(command=uv run pytest -q tests/test_bench.py) · quiet 8s</p>
-    </div>
-    <div class="acts">
-      <a class="btn btn-danger" href="#" title="factory stop bench-t04">Stop</a>
-    </div>
-    <form class="say" method="post" action="#">
-      <input type="hidden" name="token" value="…">
-      <input type="hidden" name="target" value="bench-t04">
-      <input type="hidden" name="next" value="/tasks/bench-t04">
-      <label for="say-bench-t04">Tell the builder</label>
-      <textarea id="say-bench-t04" name="message" rows="3" maxlength="4000" required></textarea>
-      <div class="say-end">
-        <span class="hint">It gets this before its next model call, and every later agent in this run sees it too. It is guidance: the contract still decides what's in scope.</span>
-        <button class="btn btn-primary" title="factory say bench-t04 MESSAGE">Send</button>
-      </div>
-    </form>
-    <ol class="messages" aria-label="Your messages to this run">
-      <li>
-        <time datetime="2026-11-13T21:38:31Z">21:38:31</time>
-        <span class="text">Don't commit: the factory commits for you. Fix the compare header first, then count the cells that never ran.</span>
-        <span class="fate">build 1 got it before step 9</span>
-      </li>
-      <li>
-        <time datetime="2026-11-13T21:40:05Z">21:40:05</time>
-        <span class="text">The interrupted-run test only needs cells without an outcome counted as not run; don't change how cells are scored.</span>
-        <span class="fate is-waiting">waiting for the next model call</span>
-      </li>
-    </ol>
-  </section>
+<section class="block" aria-labelledby="h-runs">
+<h2 id="h-runs">What happened <a href="thoughts.html">Read its thoughts</a></h2>
+<div class="attempt">
+  <h3>Build 2, now</h3>
+  <div class="run"><div class="line"><i class="dot live"></i><b>Build</b><span class="t-live">Running</span><span class="soft model">kimi-k3.1-pro</span><span class="num">3m</span><span class="num cost">$0.07</span></div></div>
+</div>
+<div class="attempt">
+  <h3>Build 1, 2 hours ago</h3>
+  <details class="run" id="run-265"><summary><i class="dot ok"></i><b>Tests</b><span>Wrote the tests</span><span class="soft model">glm-5.3</span><span class="num">28m</span><span class="num cost">$1.35</span></summary><div class="links"><a href="transcript.html">Read the transcript</a></div></details>
+  <details class="run" id="run-266"><summary><i class="dot ok"></i><b>Build</b><span>Committed, at its step limit</span><span class="soft model">kimi-k3.1-pro</span><span class="num">41m</span><span class="num cost">$4.72</span></summary><div class="links"><a href="transcript.html">Read the transcript</a></div></details>
+  <details class="run" id="run-267"><summary><i class="dot bad"></i><b>Gates</b><span class="t-bad">unit_tests failed</span><span class="soft model"></span><span class="num">14m</span><span class="num cost"></span></summary><pre class="output">unit_tests FAIL
+tests/test_flows.py::test_security_steps_run_among_reviews</pre></details>
+</div>
+</section>
 
-  <div class="cols">
+<section class="block" aria-label="Reference">
+  <details class="fold" id="contract"><summary><b>Contract</b><span class="soft">8 conditions, 4 exclusions, 3 checks</span></summary><div>
+    <h3>Done when</h3>
+    <ul class="points">
+      <li>The stand-in answers every <code>gh</code> call the factory makes, and exits 2 on any other call.</li>
+      <li>A pull request’s head follows its branch in the local origin, and merging it changes the origin.</li>
+      <li>Each commit’s checks come from running the project’s unit tests at that commit.</li>
+    </ul>
+    <h3>Not part of this</h3>
+    <ul class="points"><li>No network, and no changes to how the factory calls <code>gh</code>.</li></ul>
+    <h3>Checked by</h3>
+    <ul class="points"><li><code>uv run pytest -q tests/test_tag_gate_github.py</code></li></ul>
+    <h3>Read first</h3>
+    <ul class="points"><li><a href="plan.html#design">tag-gate, Design</a></li></ul>
+  </div></details>
+  <details class="fold" id="needed-by"><summary><b>Needed by</b><span class="soft">security-review-t06, PR open</span></summary><div><ul class="points"><li><a href="task.html">security-review-t06</a>, PR open</li></ul></div></details>
+  <details class="fold" id="log"><summary><b>Log</b><span class="soft">following</span></summary><div><pre class="output" data-follow>21:44:03 [build#2] → read_file(path=factory/flows.py)</pre></div></details>
+</section>
 
-    <section class="block contract" aria-labelledby="h-contract">
-      <h2 id="h-contract">Contract</h2>
-      <h3>Done when</h3>
-      <ul class="points">
-        <li>`factory bench report [RUN]` prints the table a run prints at its end, under a header naming the run, its cases, variants and repeats.</li>
-        <li>`factory bench compare RUN_A RUN_B` prints solved, false passes, mean cost and mean attempts as A to B for each variant in both runs.</li>
-      </ul>
-    </section>
-
-    <section class="block" aria-labelledby="h-runs">
-      <h2 id="h-runs">Runs <span class="count">2</span> <span class="aside">Newest first</span></h2>
-      <p class="runs-head">Each line is one agent, or one pass of the gates.</p>
-      <ol class="runs">
-        <li class="run is-live">
-          <div class="run-head"><span class="run-name">build 1</span><span class="outcome o-live">running</span><span class="quiet">3 minutes ago, took 3m 12s so far</span></div>
-          <div class="run-facts">kimi-k3.1-pro, 14 steps, 402k in, 5k out, $0.04</div>
-          <details id="run-73-report"><summary>Report</summary></details>
-          <a class="run-link" href="transcript.html">Read the transcript</a>
-        </li>
-        <li class="run">
-          <div class="run-head"><span class="run-name">test</span><span class="outcome o-good">done</span><span class="quiet">9 minutes ago, took 5m 40s</span></div>
-          <div class="run-facts">glm-5.3, 22 steps, 611k in, 9k out, $0.17</div>
-          <details id="run-72-report"><summary>Report</summary></details>
-          <a class="run-link" href="transcript.html">Read the transcript</a>
-        </li>
-      </ol>
-    </section>
-  </div>
-
-  <footer class="foot">
-    <span>factory web 0.1.0</span>
-    <span>127.0.0.1:8765, this machine only</span>
-    <span>state in ~/.local/share/factory/software-factory</span>
-  </footer>
+<footer class="foot">factory 0.1.0, board in ~/.local/share/factory/software-factory</footer>
 </main>
-
 </body>
 </html>

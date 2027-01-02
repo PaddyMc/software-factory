@@ -10,8 +10,21 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from .security import PR_FINDINGS
+
 BODY_LIMIT = 60_000
 BLOCK_LIMIT = 12_000
+CANDIDATE_RE = re.compile(r"\n*<!-- factory-candidate ([0-9a-fA-F]{40}) -->\s*\Z")
+
+
+def candidate_marker(sha: str) -> str:
+    return f"<!-- factory-candidate {sha} -->"
+
+
+def candidate_sha(body: str | None) -> str | None:
+    """The head named by the marker at the end of a factory PR body, if there is one."""
+    match = CANDIDATE_RE.search(body or "")
+    return match.group(1) if match else None
 
 
 def clean_report(text: str, first: str | None = None) -> str:
@@ -53,6 +66,17 @@ def cap(text: str, limit: int, pointer: str) -> str:
         if len(result) <= limit:
             return result
     return assemble(0)[:max(0, limit)]
+
+
+def with_candidate(body: str | None, sha: str, pointer: str) -> str:
+    """Replace the candidate marker at the body's end, keeping the whole body within GitHub's limit."""
+    base = CANDIDATE_RE.sub("", body or "").rstrip()
+    marker = candidate_marker(sha)
+    suffix = ("\n\n" if base else "") + marker
+    if len(base) + len(suffix) > BODY_LIMIT:
+        base = cap(base, max(0, BODY_LIMIT - len(suffix)), pointer).rstrip()
+        suffix = ("\n\n" if base else "") + marker
+    return base + suffix
 
 
 def first_sentence(text: str) -> str:
@@ -236,6 +260,28 @@ def checks_paragraph(checks: list[Check], reviews: list[tuple[str, str | None]],
         sentences.append(f"Skipped: {', '.join(skipped)}.")
     sentences.extend(f"Reviewed by {name}: {outcome}." for name, outcome in reviews if outcome)
     return " ".join(sentences)
+
+
+def security_section(reports: Iterable[tuple[str, list]], guarded_paths: Iterable[str] = (),
+                     limit: int = PR_FINDINGS) -> str:
+    """The PR's visible security findings, capped independently of its collapsed full reports."""
+    guarded = list(guarded_paths)
+    findings = [finding for _, report_findings in reports for finding in report_findings]
+    lines = []
+    if guarded:
+        paths = ", ".join(f"`{path}`" for path in guarded)
+        lines.append(f"- Guarded paths named by the contract: {paths}")
+    for finding in findings[:limit]:
+        severity = finding.severity or "unrated"
+        confidence = finding.confidence or "unrated"
+        location = finding.location or "security report"
+        lines.append(shorten(f"- [{severity}] [confidence: {confidence}] {location} — {finding.title}", 300))
+    if len(findings) > limit:
+        rest = len(findings) - limit
+        lines.append(f"- … {rest} more finding{'' if rest == 1 else 's'} not shown.")
+    if not lines:
+        lines.append("Nothing flagged.")
+    return "## Security\n\n" + "\n".join(lines)
 
 
 def demote(text: str) -> str:

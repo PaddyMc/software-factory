@@ -24,6 +24,20 @@ guidance: ["AGENTS.md", "CLAUDE.md"]
 # Uncomment to require a session log entry (<dir>/<today>-<task id>.md) in every task.
 # session_log: docs/sessions
 
+# wiki: docs/wiki
+
+# Web tools (optional, off unless a plan/test/build step sets web: true). The factory,
+# not the sandbox, fetches public pages, so the sandbox stays offline. Fetched and
+# searched text is untrusted data, and every request is recorded in the transcript.
+# web:
+#   allow: []                  # host globs to permit; empty allows any public host
+#   block: []                  # host or URL-prefix globs to refuse, checked on every redirect
+#   max_fetches: 20            # maximum web_fetch calls per agent run
+#   max_searches: 10           # maximum web_search calls per agent run
+#   search:                    # omit search to offer web_fetch only
+#     engine: searxng          # searxng (keyless), brave, exa or tavily (API key in the factory's environment)
+#     url: http://127.0.0.1:8888  # SearXNG only; its settings must enable the JSON format
+
 # Uncomment to require every task to add a new end-to-end test, and to run it.
 # e2e:
 #   dir: tests/e2e/            # new tests must be added directly under this directory
@@ -40,24 +54,48 @@ guidance: ["AGENTS.md", "CLAUDE.md"]
 # models: {review: "openrouter:z-ai/glm-5.3"}
 # max_steps: {build: 150}
 
+# Opt in to credential scanning and sensitive-path gates by defining security:
+# security:
+#   guarded_paths: ["deploy/**"]  # Add sensitive path globs; defaults still cover CI, factory files, skills, guidance and lockfiles.
+#   allow_secrets: ["tests/fixtures/keys/**"]  # Count credential matches here without failing; use only intentional non-secret fixtures.
+#   threat_model: docs/security.md  # Load this repository-relative threat model from the main checkout into security reviews.
+
 # Agent flows: named step lists, chosen with `flow:` or per run with `factory run --flow NAME`.
-# The built-in `default` is plan, build, review, gates, verify. Steps follow
-# [plan]? [test]? build+ (review | gates)* [verify]?; a gates step goes after the last review when omitted.
+# Without `flows:`, the factory runs the fallback: build, review and the gates.
+# Once `flows:` is set, `flow:` is required. Steps follow [plan]? [test]? build+ (review | gates)* [verify]?; a
+# gates step goes after the last review when omitted. The default and strict flows are written out below,
+# beside three examples. `default` and `strict` are ordinary names.
+# A build step with candidates (2 to 5) builds and gates them one after another on the first attempt; later attempts build one.
 # flow: default
-# strict: test step, resumed builds, gates first, a proving review.
-# A build step can build several candidates (2 to 5): the first attempt builds them one after
-# another and the gates judge each; later attempts and reworks build one change.
+# flow: secure             # Select the gates-first flow with a security reviewer.
 # flows:
-#   candidate-flow:
+#   default:
+#     - plan
+#     - build
+#     - review
+#     - gates
+#     - verify
+#   strict:                   # test, resumed build, gates first, then a proving review
+#     - {kind: test, loop: [map, trim, nudge]}
+#     - {kind: build, loop: [map, trim, nudge, resume]}
+#     - gates
+#     - {kind: review, prove: true, loop: [trim]}
+#     - verify
+#   gates-first: [plan, build, gates, review, verify]   # reviewers only see changes that pass the gates
+#   secure:                     # gates first, then a review and a security review
+#     - plan
+#     - build
+#     - gates
+#     - review
+#     - security
+#     - verify
+#   lean: [build, review]                  # no planner and no verifier report; the gates still decide
+#   candidate-flow:            # candidates are built and gated one after another on the first attempt
 #     - plan
 #     - {kind: build, candidates: 3}
 #     - gates
 #     - review
 #     - verify
-# flow: strict
-# flows:
-#   gates-first: [plan, build, gates, review, verify]   # reviewers only see changes that pass the gates
-#   lean: [build, review]                  # no planner and no verifier report; the gates still decide
 
 # Extra regexes the agents' `run` tool refuses (git push/commit, sudo, gh, terraform apply… are built in).
 # A contract whose verification runs one is done by hand: `factory run` refuses it.

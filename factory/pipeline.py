@@ -29,8 +29,9 @@ from typing import TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from . import agents, flows, globs
+from . import agents, claims, flows, globs, tools
 from . import gates as G
+from . import security as S
 from . import github
 from . import prbody
 from . import verification
@@ -51,6 +52,12 @@ class Stopped(BaseException):
 
 def stopped_note() -> str:
     return f"stopped by factory stop at {dt.datetime.now(dt.timezone.utc):%H:%M} UTC; run it again to start over"
+
+
+def _sent_at(message) -> dt.datetime:
+    """A message's sent time as UTC, including timestamps written without a timezone."""
+    sent = dt.datetime.fromisoformat(message["sent_at"].replace("Z", "+00:00"))
+    return sent.replace(tzinfo=dt.timezone.utc) if sent.tzinfo is None else sent.astimezone(dt.timezone.utc)
 
 
 @dataclass
@@ -159,12 +166,13 @@ class Options:
     skip_gates: tuple[str, ...] = ()
     full_e2e: bool = False
     remote: str = "origin"
-    max_cost: float | None = None          # abort the task once its recorded cost exceeds this (USD)
+    max_cost: float | None = None          # abort once this run has spent more than this (USD); earlier runs don't count
     config: Config = field(default_factory=Config)   # loaded from the main checkout, never the worktree
     stacked_on: tuple[str, ...] = ()       # open dependency PRs this task is built on ("task-t01 (url)")
     resolution: Resolution | None = None   # resolve this PR's conflicts instead of building from the plan
     rework: Rework | None = None           # rework this open PR's head (its failing CI) instead of building from the plan
-    flow: flows.Flow = flows.DEFAULT       # the agent flow a fresh build runs (rework entries are fixed)
+    flow: flows.Flow = flows.FALLBACK      # the agent flow a fresh build runs (rework entries are fixed)
+    claim: claims.Claim | None = None      # a fresh build's empty commit and draft PR, already on origin
 
 
 class State(TypedDict, total=False):
@@ -187,6 +195,8 @@ class State(TypedDict, total=False):
     selection: tuple[int, int, str]  # first-attempt candidates: total, passing, "selector" | "smallest diff"
     reviews: dict[str, str]  # review step name -> its report (one PR-body block per review step)
     review_outcomes: dict[str, str]  # review step name -> its run's verdict, in this attempt
+    security_reports: dict[str, str]  # security step name -> its report on this attempt's candidate
+    security_outcomes: dict[str, str]  # security step name -> its verdict, in this attempt
     verify: str
     summary: prbody.Summary
     outcome: str
@@ -266,6 +276,31 @@ TEST_TRIES = 2
 # A test try that wrote nothing when every test command already passed before the change: a documentation
 # or spec task whose commands name existing tests. The step passes and the build starts without a lock.
 NO_TESTS_NEEDED = "no tests needed"
+FIXTURE_CHECK = "FIXTURE_CHECK:"
+_NO_FIXTURE = re.compile(r"none\b", re.I)      # `FIXTURE_CHECK: none`, alone or with a note after it
+_BLOCKED = re.compile(r"^RESULT: BLOCKED\b(.*)\Z", re.M)     # a tester's last line: setup is unresolved
+
+
+def fixture_checks(report: str, denied: tuple[str, ...] = ()) -> tuple[list[str], str]:
+    """The commands a tester's report declares on its FIXTURE_CHECK lines, and why the factory can't replay
+    them as reported ("" when it can). A `none` line declares no command, even with a note after it or beside
+    commands for other tests. Every other line is run with bash exactly as written, so it must be one complete
+    line of shell that the run tool allows: no note after the command, and no heredoc."""
+    lines = [line.removeprefix(FIXTURE_CHECK).strip() for line in report.splitlines()
+             if line.startswith(FIXTURE_CHECK)]
+    if not lines:
+        return [], ("Missing FIXTURE_CHECK. Report the passing fixture setup command, or "
+                    "FIXTURE_CHECK: none if the tests create or transform no fixtures.")
+    commands = list(dict.fromkeys(line for line in lines if not _NO_FIXTURE.match(line)))
+    for command in commands:
+        problem = tools.one_line_shell_problem(command)
+        if problem:
+            return commands, ("The fixture check is not one line of shell the factory can replay "
+                              f"({problem}): {command}")
+        pattern = tools.denied_pattern(command, denied)
+        if pattern is not None:
+            return commands, f"The fixture check runs a command the run tool refuses ({pattern!r}): {command}"
+    return commands, ""
 
 
 def _diff(root: Path, a: str, b: str, paths: tuple[str, ...]) -> str:
@@ -280,6 +315,12 @@ def replay_worktree(root: Path, home: Path, task_id: str, old_base: str, candida
     wt = home / "worktrees" / task_id
     if wt.exists():
         raise PipelineError(f"worktree {wt} exists from a previous run; `factory clean {task_id}` first")
+    # The squash is old_base's tree -> candidate's tree. Unless the PR head was built on old_base, that also
+    # undoes everything old_base has and the head lacks, and replays it onto the new base as part of the task.
+    if subprocess.run(["git", "merge-base", "--is-ancestor", old_base, candidate], cwd=root).returncode != 0:
+        raise PipelineError(f"cannot replay {task_id}: its PR head {candidate[:12]} was not built on its recorded "
+                            f"base {old_base[:12]}, so the replay would also undo the changes between them. The "
+                            f"board is out of step with the PR: `factory run {task_id} --force` rebuilds it")
     wt.parent.mkdir(parents=True, exist_ok=True)
     squash = git(root, "commit-tree", f"{candidate}^{{tree}}", "-p", old_base, "-m", "task change")
     git(root, "worktree", "add", "-q", "-B", branch_name(task_id), str(wt), onto)
@@ -316,12 +357,16 @@ class Pipeline:
         self.transcript: Path | None = None
         self.pr_url: str | None = None
         self.run_id: int | None = None
+        # --max-cost caps what this run spends. A rework or retry of a task whose earlier runs already
+        # cost more than the cap (a fix factory land starts, say) still gets the whole budget.
+        self.cost_before = db.conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE task_id=?",
+                                           (task.id,)).fetchone()[0]
         # A build that leaves HEAD at the base (or the PR head being reworked) changed nothing. A fresh
         # flow with a test step gets a second no-change baseline once its acceptance tests are committed.
         self.start_sha = opts.rework.old_candidate if opts.rework else base_sha
         self.test_sha: str | None = None
         self.passing_before: tuple[str, ...] = ()   # test commands that already pass at the base, if all do
-        # The flow's shape: [plan]? [test]? build+ (review | gates)* [verify]? (validated in flows.py).
+        # The flow's shape: [plan]? [test]? build+ (review | security | gates)* [verify]? (flows.py validates it).
         steps = opts.flow.steps
         self.plan_step = steps[0] if steps[0].kind == "plan" else None
         test_at = 1 if self.plan_step else 0
@@ -334,11 +379,23 @@ class Pipeline:
     # ------------------------------------------------------------ helpers
 
     def ctx(self, s: State, **extra) -> Ctx:
+        messages = tuple(
+            (f"{_sent_at(m):%H:%M} UTC", self.db.message_label(m), m["text"])
+            for m in self.db.run_messages(self.task.id) if m["delivered_at"]
+        )
         kw = dict(task=self.task, worktree=self.wt, base_sha=self.base_sha, attempt=s.get("attempt", 0),
                   sandbox=self.sandbox, plan=s.get("plan", ""), feedback=s.get("feedback", ""),
-                  log=self._event, progress=self._progress, record=self._record)
+                  log=self._event, progress=self._progress, record=self._record, outputs=self._outputs,
+                  inbox=lambda before_step: self.db.deliver_messages(self.task.id, self.run_id, before_step),
+                  messages=messages)
         kw.update(extra)
         return Ctx(**kw)
+
+    def _outputs(self) -> Path | None:
+        """Resolve when the role builds its tools, after role() has opened that run's own transcript."""
+        if self.transcript_dir is None or self.transcript is None:
+            return None
+        return self.transcript.with_suffix(".out")
 
     def _event(self, tag: str, message: str) -> None:
         """Log line + heartbeat/activity in the db, so `factory top` shows what is happening now."""
@@ -366,9 +423,9 @@ class Pipeline:
         if not self.db.progress(self.task.id, self.run_id, text, steps, tin, tout, cost, refused):
             self.log("board", "board busy: skipped a progress update")
         if self.opts.max_cost is not None:
-            spent = self.db.task(self.task.id)["cost_usd"] or 0.0
+            spent = (self.db.task(self.task.id)["cost_usd"] or 0.0) - self.cost_before
             if spent > self.opts.max_cost:
-                raise PipelineError(f"cost limit exceeded: ${spent:.2f} > ${self.opts.max_cost:.2f}")
+                raise PipelineError(f"cost limit exceeded: this run spent ${spent:.2f} > ${self.opts.max_cost:.2f}")
 
     def role(self, role: str, status: str, attempt: int, fn, flow: str | None = None, step: str | None = None,
              candidate: int | None = None):
@@ -421,10 +478,25 @@ class Pipeline:
 
     def _test_try(self, ctx: Ctx):
         """Run the tester once, then prove at least one acceptance command is red at its commit."""
-        out = self.roles.step(self.test_step, ctx)
+        out = self.roles.step(self.test_step, ctx, check=self._report_problem)
+        empty = ((), (), ())
+        if out.stopped and not out.wrapped_up:     # a cut-off tester's finished report goes on to the checks
+            reason = f"The tester stopped at its {out.stopped} before finishing its acceptance checks."
+            return out, "unfinished", reason, None, *empty
+        blocked = _BLOCKED.search(out.text.rstrip())
+        if blocked:
+            reason = "The tester reported an unresolved acceptance check. " + blocked.group(1).strip()
+            return out, "unfinished", reason.rstrip(), None, *empty
         git(self.wt, "add", "-A")
         paths = git(self.wt, "diff", "--cached", "--name-only", self.base_sha).splitlines()
-        empty = ((), (), ())
+        logs = self._session_log_paths(paths)
+        if logs:
+            # The builder writes the session log, so a tester's entry is dropped and the try goes on without it.
+            git(self.wt, "restore", f"--source={self.base_sha}", "--staged", "--worktree", "--",
+                *(f":(literal){p}" for p in logs))
+            self._event(self.test_step.name, f"dropped the tester's session log changes ({', '.join(logs)}): "
+                                             "the builder writes the session log")
+            paths = [p for p in paths if p not in logs]
         if not paths:
             if self.passing_before:
                 return out, NO_TESTS_NEEDED, "", None, *empty
@@ -436,6 +508,9 @@ class Pipeline:
             return out, "out-of-scope", reason, None, *empty
         git(self.wt, "commit", "-q", "-m", f"factory({self.task.id}): acceptance tests")
         sha = git(self.wt, "rev-parse", "HEAD")
+        problem = self._fixture_check_failure(out, sha)
+        if problem:
+            return out, "fixture-check-failed", problem, None, *empty
         red, passing = [], []
         for command in self._acceptance_commands(sha):
             result = self.sandbox.run(command)
@@ -450,8 +525,64 @@ class Pipeline:
             return out, "not-red", "the tests pass before the change", None, *empty
         return out, "committed", "", sha, tuple(paths), tuple(red), tuple(passing)
 
-    def _restore_test_base(self) -> None:
-        git(self.wt, "reset", "-q", "--hard", self.base_sha)
+    def _session_log_paths(self, paths: list[str]) -> list[str]:
+        """The changed paths under the configured session log directory that test_paths don't allow."""
+        log_dir = (self.opts.config.session_log or "").strip("/")
+        if not log_dir:
+            return []
+        return [p for p in paths if p.startswith(log_dir + "/")
+                and not globs.matches_any(p, self.opts.config.test_paths)]
+
+    def _report_problem(self, report: str) -> str:
+        """What a finished tester report must fix before its fixture checks can be replayed, or "". A blocked
+        report goes to the retry as it is."""
+        if _BLOCKED.search(report.rstrip()):
+            return ""
+        return fixture_checks(report, self.opts.config.denied_commands)[1]
+
+    def _fixture_check_failure(self, out: agents.Output, sha: str) -> str:
+        """Check the tester's declared fixture controls independently of the expected red tests."""
+        commands, problem = fixture_checks(out.text, self.opts.config.denied_commands)
+        if problem:
+            return problem
+        for command in commands:
+            # The replay is the proof, so a check the tester ran in another form (two checks in one pytest
+            # call, a `cd` before it, over several lines) still counts. It runs only what the run tool allows.
+            result = self.sandbox.run(command)
+            changed = git(self.wt, "diff", "--name-only", sha)
+            self._restore_test_tree(sha)
+            if changed:
+                return f"The fixture check changed committed files: {changed}. Use a temporary fixture: {command}"
+            if verification.classify(command, result.code, result.output) != verification.PASS:
+                return f"The fixture check must pass on the final tests: {command}\n{result.output[-1000:]}"
+        return ""
+
+    def _cut_off_tests(self) -> dict[str, bytes | None]:
+        """A try's changed files under test_paths, against the base: each one's bytes, or None when the try
+        deleted it. Directories, such as a nested scratch repository, and symlinks are left behind."""
+        git(self.wt, "add", "-A")
+        kept: dict[str, bytes | None] = {}
+        names = git(self.wt, "diff", "--cached", "--name-only", "--no-renames", "-z", self.base_sha)
+        for path in filter(None, names.split("\0")):
+            if not globs.matches_any(path, self.opts.config.test_paths):
+                continue
+            file = self.wt / path
+            if file.is_symlink() or file.is_dir():
+                continue
+            kept[path] = file.read_bytes() if file.is_file() else None
+        return kept
+
+    def _put_back(self, kept: dict[str, bytes | None]) -> None:
+        for path, data in kept.items():
+            file = self.wt / path
+            if data is None:
+                file.unlink(missing_ok=True)
+            else:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+
+    def _restore_test_tree(self, sha: str) -> None:
+        git(self.wt, "reset", "-q", "--hard", sha)
         # Git requires a second -f to remove untracked repositories created by test fixtures.
         git(self.wt, "clean", "-q", "-ffd")
 
@@ -462,7 +593,7 @@ class Pipeline:
         commands = self._acceptance_commands(self.base_sha)
         passing = all(verification.classify(c, (r := self.sandbox.run(c)).code, r.output) == verification.PASS
                       for c in commands)
-        self._restore_test_base()
+        self._restore_test_tree(self.base_sha)
         return tuple(commands) if commands and passing else ()
 
     def test(self, s: State) -> State:
@@ -492,7 +623,10 @@ class Pipeline:
                 elif outcome == NO_TESTS_NEEDED:
                     report += ("\n\n# Red check\n\nNo tests written: these commands already pass before the change, "
                                "so the build starts without locked tests.\n" + bullets(self.passing_before))
-                result.update(outcome=outcome, reason=reason, sha=sha, files=files, red=red, report=report)
+                elif reason:
+                    report += f"\n\n{reason}"
+                result.update(outcome=outcome, reason=reason, sha=sha, files=files, red=red, report=report,
+                              cut_off=bool(out.stopped))
                 return out, outcome, report, sha
 
             self.role("test", "building", number, run, step=step.name)
@@ -503,7 +637,18 @@ class Pipeline:
             if result["outcome"] == NO_TESTS_NEEDED:
                 return {"test_step": step.name, "test_report": result["report"], "feedback": ""}
             feedback = result["reason"]
-            self._restore_test_base()
+            # A try cut off by its limit leaves its tests to the next try, which would otherwise spend most
+            # of its budget rereading what the first one read before writing anything.
+            kept = self._cut_off_tests() if result["cut_off"] and number < TEST_TRIES else {}
+            self._restore_test_tree(self.base_sha)
+            if kept:
+                self._put_back(kept)
+                feedback += ("\n\nThe previous try ran out of model calls. Its test files are in the worktree, "
+                             "uncommitted: " + ", ".join(f"`{p}`" for p in sorted(kept)) + ". Continue from "
+                             "them instead of starting again: check them against the contract, finish them, run "
+                             "the test commands and your fixture check, and write your report.")
+                self._event(step.name, f"try {number} ran out of model calls: its test files carry into the "
+                                       f"next try ({', '.join(sorted(kept))})")
         return {"feedback": feedback, "test_failed": True}
 
     def _commit(self, out, message: str, wt: Path | None = None):
@@ -517,7 +662,8 @@ class Pipeline:
 
     def resolve(self, s: State) -> State:
         """Entry point when resolving: commit the replayed change, having the builder fix any conflicts first.
-        A clean replay goes straight to the gates; a resolution is reviewed like any build."""
+        A clean replay resumes at the first pre-gates security step (or the gates), skipping earlier
+        reviews; a resolution is reviewed like any build."""
         r = self.opts.resolution
         plan = self.db.last_report(self.task.id, "plan", "done")
         message = commit_message(self.task.id, self.task.goal, f"Rebuilt on {r.onto}.")
@@ -529,7 +675,8 @@ class Pipeline:
         self.db.update(self.task.id, attempts=1)
         ctx = self.ctx({**s, "plan": plan, "attempt": 1}, resolution=r.brief)
         self.role("resolve", "building", 1,
-                  lambda: self._commit(self.roles.resolve(ctx, self.build_steps[0]), message))
+                  lambda: self._commit(self.roles.resolve(ctx, self.build_steps[0]), message),
+                  step="fixer" if self.opts.flow.name == "fix" else "resolve")
         sha = git(self.wt, "rev-parse", "HEAD")
         if sha == self.base_sha:
             return {"plan": plan, "attempt": 1, "sha": sha, "verdict": "CHANGES",
@@ -583,7 +730,8 @@ class Pipeline:
                     "feedback": KINDS[r.kind].no_change
                     if r else "The previous attempt produced no changes. Implement the task."}
         self.db.update(self.task.id, candidate_sha=sha)
-        return {"attempt": attempt, "sha": sha, "reviews": {}, "review_outcomes": {}, "gates_ran": False}
+        return {"attempt": attempt, "sha": sha, "reviews": {}, "review_outcomes": {},
+                "security_reports": {}, "security_outcomes": {}, "gates_ran": False}
 
     def _candidate_worktree(self, number: int, start: str) -> tuple[Path, object]:
         wt = self.opts.config.home_dir() / "worktrees" / f"{self.task.id}.c{number}"
@@ -683,7 +831,8 @@ class Pipeline:
             self.db.update(self.task.id, candidate_sha=sha)
             if "resume" in step.loop:
                 self.roles.resumes[step.name] = snapshots[chosen["number"]]
-            out = {"attempt": attempt, "sha": sha, "reviews": {}, "review_outcomes": {}, "gates_ran": True,
+            out = {"attempt": attempt, "sha": sha, "reviews": {}, "review_outcomes": {},
+                   "security_reports": {}, "security_outcomes": {}, "gates_ran": True,
                    "gates_ok": bool(passing), "gates": chosen["table"], "gates_pr": chosen["table_pr"],
                    "checks": chosen["checks"]}
             if selection is not None:
@@ -742,6 +891,37 @@ class Pipeline:
                     "feedback": fb}
         return node
 
+    def security_step(self, step: flows.Step):
+        """One security review: only its blocking findings go back to the builder."""
+        def node(s: State) -> State:
+            if self._no_build_changes(s["sha"]):
+                return {"verdict": "CHANGES"}
+            result = {}
+
+            def run():
+                # A human-review rework's brief is builder feedback, not a security finding or review brief.
+                out = self.roles.step(step, self.ctx({**s, "feedback": ""}))
+                verdict, outcome = S.verdict(out.text)
+                result.update(report=out.text, verdict=verdict, outcome=outcome)
+                return out, outcome, out.text, s["sha"]
+
+            self.role("security", "reviewing", s["attempt"], run, step=step.name)
+            report, verdict, outcome = result["report"], result["verdict"], result["outcome"]
+            who = "Security reviewer" if step.name == step.kind else f"Security reviewer `{step.name}`"
+            if verdict == "APPROVE":
+                fb = ""
+            elif outcome == "CHANGES (unparsed)":
+                capped = prbody.cap(report, prbody.BLOCK_LIMIT, f"factory show {self.task.id} --step {step.name}")
+                fb = f"{who}: the report had no findings section.\n\n{capped}"
+            else:
+                blocking = [finding.raw for finding in S.parse_findings(report) if finding.blocking]
+                fb = (f"{who} found {len(blocking)} blocking issue(s):\n\n" + "\n\n".join(blocking))
+            return {"verdict": verdict,
+                    "security_reports": {**s.get("security_reports", {}), step.name: report},
+                    "security_outcomes": {**s.get("security_outcomes", {}), step.name: outcome},
+                    "feedback": fb}
+        return node
+
     def _gates_once(self, s: State, attempt: int, wt: Path, sbx, sha: str, candidate: int | None = None):
         """Run and record the gates once, on either the task worktree or one candidate's worktree."""
         def run():
@@ -796,17 +976,24 @@ class Pipeline:
         return {name: prbody.cap(report, prbody.BLOCK_LIMIT, f"factory show {self.task.id} --step {name}")
                 for name, report in cleaned.items() if report}
 
+    def _cleaned_security(self, s: State) -> dict[str, str]:
+        reports = s.get("security_reports", {})
+        return {step.name: prbody.clean_report(reports.get(step.name, ""), "## Findings")
+                for step in self.opts.flow.steps if step.kind == "security"}
+
     def _changed_files(self, s: State) -> list[str]:
         return git(self.wt, "diff", "--name-only", f"{self.base_sha}..{s['sha']}").splitlines()
 
     def verify(self, s: State) -> State:
         step = self.verify_step
         reviews = self._capped_reviews(self._cleaned_reviews(s))
+        security_reports = self._capped_reviews(self._cleaned_security(s))
         summary = None
 
         def run():
             nonlocal summary
-            out = self.roles.step(step, self.ctx(s, gates=s["gates"], reviews=reviews))
+            reports = {**reviews, **security_reports}
+            out = self.roles.step(step, self.ctx(s, gates=s["gates"], reviews=reports))
             parsed = prbody.parse_summary(out.text)
             if parsed is not None:
                 summary = prbody.bound_summary(parsed, self.task.id, step.name)
@@ -817,6 +1004,23 @@ class Pipeline:
 
         out = self.role("verify", "verifying", s["attempt"], run, step=step.name)
         return {"verify": out.text, "summary": summary}
+
+    def _push_claimed(self, ref: str) -> None:
+        """Push over our own claim, but never over a claim another run has taken."""
+        claim = self.opts.claim
+        if claim is None:
+            raise PipelineError("no claim to push over")
+        claims.stop_heartbeat(claim)           # no heartbeat may land after the final PR update
+        claims.ensure(self.wt, claim)
+        branch = branch_name(self.task.id)
+        lease = f"--force-with-lease=refs/heads/{branch}:{claim.sha}"
+        try:
+            git(self.wt, "push", "-q", lease, "-u", self.opts.remote, f"{ref}:refs/heads/{branch}")
+        except PipelineError as e:
+            moved = claims.moved_note(self.wt, claim, self.opts.remote)
+            if moved:
+                raise claims.ClaimLost(moved) from e
+            raise
 
     def pr(self, s: State) -> State:
         added = {}
@@ -835,14 +1039,27 @@ class Pipeline:
         def run():
             branch = branch_name(self.task.id)
             redo = self.opts.resolution or self.opts.rework  # replace exactly the PR head it resolved or reworked,
-            lease = (f"--force-with-lease=refs/heads/{branch}:{redo.old_candidate}"   # never a commit pushed since
-                     if redo else "--force-with-lease")
-            git(self.wt, "push", "-q", lease, "-u", self.opts.remote, f"HEAD:refs/heads/{branch}")
+            claim = self.opts.claim
+            if claim:
+                self._push_claimed(s["sha"])
+            else:
+                lease = f"--force-with-lease=refs/heads/{branch}:{redo.old_candidate}" if redo else "--force-with-lease"
+                git(self.wt, "push", "-q", lease, "-u", self.opts.remote, f"HEAD:refs/heads/{branch}")
+            from .stack import edit_pr
+            if claim:
+                # The draft already exists: only its verified title/body and draft state still change.
+                url = claim.url
+                if not edit_pr(self.wt, url, title=title, body=body):
+                    raise PipelineError(f"gh pr update failed for {url}")
+                try:
+                    claims.mark_ready(self.wt, url)
+                except claims.ClaimError as e:
+                    raise PipelineError(str(e)) from e
+                return url, "opened", url, s["sha"]
             # Only an OPEN PR is reused: `gh pr view <branch>` also matches closed/merged ones from earlier runs.
             existing = subprocess.run(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url",
                                        "-q", ".[0].url // empty"], cwd=self.wt, capture_output=True, text=True)
             if existing.returncode == 0 and existing.stdout.strip():
-                from .stack import edit_pr
                 url = existing.stdout.strip()
                 edit_pr(self.wt, url, body=body)
             else:
@@ -876,13 +1093,21 @@ class Pipeline:
         return {"outcome": "pr_open", **added}
 
     def answer(self, s: State) -> State:
-        """The builder's first attempt left the PR's head unchanged: nothing to push or re-review. The
-        builder's answer goes on the PR as a comment, the reviews count as addressed, and the task is open."""
+        """Answer on the PR without changing its candidate. A claimed PR's old head and body go back first."""
         r = self.opts.rework
-        from .stack import comment
-        url = self.db.task(self.task.id)["pr_url"]
+        from .stack import comment, edit_pr
+        claim = self.opts.claim
+        url = claim.url if claim else self.db.task(self.task.id)["pr_url"]
+        if claim:
+            self._push_claimed("HEAD")
+            if not edit_pr(self.wt, url, body=claim.body):
+                raise PipelineError(f"gh pr update failed for {url}")
+            try:
+                claims.mark_ready(self.wt, url)
+            except claims.ClaimError as e:
+                raise PipelineError(str(e)) from e
         comment(self.wt, url, answer_text(s["answer"]))
-        self._event("stage", f"answered on {url}; no change to push")
+        self._event("stage", f"answered on {url}; " + ("the PR's old head is back" if claim else "no change to push"))
         self.db.update(self.task.id, status="pr_open", note=None, progress=None,
                        reviews_addressed=r.through)
         self._event("stage", f"pr_open: {url}")
@@ -902,9 +1127,18 @@ class Pipeline:
         t = self.task
         flow = self.opts.flow
         review_steps = [step for step in flow.steps if step.kind == "review"]
+        security_steps = [step for step in flow.steps if step.kind == "security"]
         cleaned = self._cleaned_reviews(s)
+        cleaned_security = self._cleaned_security(s)
         pointers = {step.name: f"factory show {t.id} --step {step.name}" for step in review_steps}
+        security_pointers = {step.name: f"factory show {t.id} --step {step.name}" for step in security_steps}
+        guarded = [path for path in S.changed_guarded_paths(self.wt, self.base_sha, self.opts.config)
+                   if S.named_by_contract(t, path)]
+        security_findings = [(step.name, S.parse_findings(cleaned_security[step.name])) for step in security_steps]
+        security_visible = prbody.security_section(security_findings, guarded, S.PR_FINDINGS) \
+            if security_steps or guarded else ""
         tail = f"The planner's plan and every agent's full report: `factory show {t.id}`"
+        marker = prbody.candidate_marker(s["sha"])
         summary = s.get("summary")
         if summary is None:                  # also make direct pr_body callers safe on a verify-less flow
             summary = prbody.fallback_summary(t, self._changed_files(s), self._capped_reviews(cleaned))
@@ -912,7 +1146,10 @@ class Pipeline:
         check = "\n".join(f"- {bullet}" for bullet in summary.check) or "Nothing flagged."
         outcomes = s.get("review_outcomes", {})
         reviews = [(step.name, outcomes.get(step.name)) for step in review_steps]
-        checks = prbody.checks_paragraph(s.get("checks", []), reviews, s["sha"], s.get("attempt", 1))
+        security_outcomes = s.get("security_outcomes", {})
+        security_reviews = [(step.name, security_outcomes.get(step.name)) for step in security_steps]
+        checks = prbody.checks_paragraph(s.get("checks", []), reviews + security_reviews,
+                                         s["sha"], s.get("attempt", 1))
         if selection := s.get("selection"):
             total, passing, how = selection
             checks += f" Chosen from {total} candidates ({passing} passed the gates; {how})."
@@ -927,10 +1164,28 @@ class Pipeline:
                     + prbody.demote(report) + "\n\n</details>")
 
         blocks = {step.name: review_block(step, prbody.BLOCK_LIMIT) for step in review_steps}
+
+        def security_block(step: flows.Step, limit: int) -> str:
+            report = prbody.cap(cleaned_security[step.name], limit, security_pointers[step.name])
+            return (f"<details><summary>Security report ({step.name})</summary>\n\n"
+                    + prbody.demote(report) + "\n\n</details>")
+
+        security_blocks = {step.name: security_block(step, prbody.BLOCK_LIMIT) for step in security_steps}
         gate_block = ("<details><summary>Gate table</summary>\n\n"
                       + prbody.demote("## Gates\n\n" + s.get("gates_pr", "")) + "\n\n</details>")
         task_report = prbody.cap(prbody.demote(prbody.task_text(t)), prbody.BLOCK_LIMIT, f"factory show {t.id}")
         task_block = f"<details><summary>The task</summary>\n\n{task_report}\n\n</details>"
+        run_messages = self.db.run_messages(t.id)
+        message_pointer = f"factory show {t.id}"
+        message_block = ""
+        if run_messages:
+            entries = []
+            for message in run_messages:
+                quote = "\n".join("  > " + line for line in message["text"].split("\n"))
+                entries.append(f"- {_sent_at(message):%H:%M:%S} UTC — {self.db.message_fate(message)}\n\n{quote}")
+            report = prbody.cap("\n\n".join(entries), prbody.BLOCK_LIMIT, message_pointer)
+            message_block = (f"<details><summary>Messages during the run ({len(run_messages)})</summary>\n\n"
+                             f"{report}\n\n</details>")
         test_report = s.get("test_report", "")
         test_name = s.get("test_step", self.test_step.name if self.test_step else "test")
         test_pointer = f"factory show {t.id} --step {test_name}"
@@ -943,9 +1198,9 @@ class Pipeline:
 
         test_block = acceptance_tests_block(prbody.BLOCK_LIMIT) if test_report else ""
 
-        def assemble(with_tail: bool = True) -> str:
+        def assemble(with_tail: bool = True, with_marker: bool = True) -> str:
             # HTML closes a formatting element at the end of the document. Leaving `sub` open keeps
-            # the pointer in the footer while preserving t01's pin that it is the body's final text.
+            # the pointer in the footer; the candidate marker remains the body's final line.
             end = "<sub>" + footer + (" · " + tail if with_tail else "")
             return "\n\n".join([
                 *([f"**Stacked** on {', '.join(self.opts.stacked_on)}: merge those first. This PR shows only "
@@ -957,21 +1212,31 @@ class Pipeline:
                 *([KINDS[r.kind].body_line(r)] if (r := self.opts.rework) else []),
                 "## What changed\n\n" + changed,
                 "## What to check\n\n" + check,
+                *([security_visible] if security_visible else []),
                 "## Checks\n\n" + checks,
                 gate_block,
                 task_block,
+                *([message_block] if run_messages else []),
                 *([test_block] if test_report else []),
                 *blocks.values(),
-                "---\n\n" + end,
+                *security_blocks.values(),
+                "---\n\n" + end + ("\n\n" + marker if with_marker else ""),
             ])
 
         longest = sorted(review_steps, key=lambda step: len(cleaned[step.name]), reverse=True)
+        security_longest = sorted(security_steps, key=lambda step: len(cleaned_security[step.name]), reverse=True)
 
         def shrink(step: flows.Step) -> None:
             blocks[step.name] = review_block(step, SHRUNK_LIMIT)
 
         def replace(step: flows.Step) -> None:
             blocks[step.name] = f"Reviewer report ({step.name}): `{pointers[step.name]}`"
+
+        def shrink_security(step: flows.Step) -> None:
+            security_blocks[step.name] = security_block(step, SHRUNK_LIMIT)
+
+        def replace_security(step: flows.Step) -> None:
+            security_blocks[step.name] = f"Security report ({step.name}): `{security_pointers[step.name]}`"
 
         def shrink_test() -> None:
             nonlocal test_block
@@ -980,6 +1245,10 @@ class Pipeline:
         def replace_test() -> None:
             nonlocal test_block
             test_block = f"Acceptance tests ({test_name}): `{test_pointer}`"
+
+        def replace_messages() -> None:
+            nonlocal message_block
+            message_block = f"Messages during the run ({len(run_messages)}): `{message_pointer}`"
 
         def replace_task() -> None:
             nonlocal task_block
@@ -990,14 +1259,18 @@ class Pipeline:
             gate_block = f"Gate table: `factory show {t.id} --step gates`"
 
         steps = [*(lambda step=step: shrink(step) for step in longest),
+                 *(lambda step=step: shrink_security(step) for step in security_longest),
                  *(lambda step=step: replace(step) for step in longest),
-                 *([shrink_test, replace_test] if test_report else []), replace_task, replace_gates]
+                 *(lambda step=step: replace_security(step) for step in security_longest),
+                 *([shrink_test, replace_test] if test_report else []),
+                 *([replace_messages] if run_messages else []), replace_task, replace_gates]
 
         def last_resort() -> str:
-            room = prbody.BODY_LIMIT - len(tail) - 2
+            suffix = "\n\n" + tail + "\n\n" + marker
+            room = prbody.BODY_LIMIT - len(suffix)
             if room < 0:                 # only a monkeypatched, impossibly small body limit
-                return (assemble(False) + "\n\n" + tail)[:max(0, prbody.BODY_LIMIT)]
-            return prbody.cap(assemble(False), room, f"factory show {t.id}") + "\n\n" + tail
+                return (assemble(False, False) + suffix)[:max(0, prbody.BODY_LIMIT)]
+            return prbody.cap(assemble(False, False), room, f"factory show {t.id}") + suffix
 
         return prbody.fit(assemble, steps, prbody.BODY_LIMIT, last_resort)
 
@@ -1005,9 +1278,14 @@ class Pipeline:
 
     def graph(self):
         g = StateGraph(State)
-        # The post-build steps (review steps and the gates step, in flow order) get one node each;
-        # the review nodes are prefixed so a custom step name can never collide with a fixed one.
-        post = [f"review-{s.name}" if s.kind == "review" else "gates" for s in self.post_steps]
+        # The post-build steps (review/security steps and the gates step, in flow order) get one node
+        # each; agent nodes are prefixed so a custom step name can never collide with a fixed one.
+        post = [f"{s.kind}-{s.name}" if s.kind in ("review", "security") else "gates" for s in self.post_steps]
+        gate_at = next(i for i, step in enumerate(self.post_steps) if step.kind == "gates")
+        # A clean replay skips earlier reviews that already approved the change, but a pre-gates security
+        # step must still judge the replayed candidate. Later steps continue from there in flow order.
+        clean_replay = next((post[i] for i, step in enumerate(self.post_steps[:gate_at])
+                             if step.kind == "security"), "gates")
         after = dict(zip([s.name for s in self.post_steps], post))
         for name in ("resolve", "rework", "attempt", "gates", "pr", "answer", "fail"):
             g.add_node(name, getattr(self, name))
@@ -1020,6 +1298,8 @@ class Pipeline:
         for step in self.post_steps:
             if step.kind == "review":
                 g.add_node(after[step.name], self.review_step(step))
+            elif step.kind == "security":
+                g.add_node(after[step.name], self.security_step(step))
         if self.verify_step:
             g.add_node("verify", self.verify)
             g.add_edge("verify", "pr")
@@ -1029,8 +1309,7 @@ class Pipeline:
         more = lambda s: s["attempt"] < self.opts.max_attempts and not s.get("stuck")
         # A flow may put the gates step before some review steps; on pass the gates node routes on
         # to the next post step (or verify/pr when it is last), never past the remaining reviewers.
-        gates_at = next(i for i, s in enumerate(self.post_steps) if s.kind == "gates")
-        next_after_gates = post[gates_at + 1] if gates_at + 1 < len(post) else (
+        next_after_gates = post[gate_at + 1] if gate_at + 1 < len(post) else (
             "verify" if self.verify_step else "pr")
 
         def attempt_next(s):
@@ -1041,13 +1320,12 @@ class Pipeline:
             return (("attempt" if more(s) else "fail") if self._no_build_changes(s["sha"]) else post[0])
 
         g.add_conditional_edges("attempt", attempt_next)
-        g.add_conditional_edges("resolve", lambda s: "gates" if s["verdict"] == "APPROVE"
-                                else post[0] if not s["verdict"]
-                                else ("attempt" if more(s) else "fail"))
+        g.add_conditional_edges("resolve", lambda s: clean_replay if s["verdict"] == "APPROVE"
+                                else post[0] if not s["verdict"] else ("attempt" if more(s) else "fail"))
         g.add_conditional_edges("gates", lambda s, nxt=next_after_gates: nxt if s["gates_ok"]
                                 else ("attempt" if more(s) else "fail"))
         for i, step in enumerate(self.post_steps):
-            if step.kind != "review":
+            if step.kind not in ("review", "security"):
                 continue
             nxt = post[i + 1] if i + 1 < len(post) else ("verify" if self.verify_step else "pr")
             g.add_conditional_edges(after[step.name],
@@ -1062,8 +1340,8 @@ class Pipeline:
         try:
             return self.graph().invoke(
                 {}, config={"recursion_limit": (8 + len(self.opts.flow.steps)) * self.opts.max_attempts + 10})
-        except Stopped:
-            note = stopped_note()
+        except (Stopped, KeyboardInterrupt) as e:
+            note = stopped_note() if isinstance(e, Stopped) else "interrupted; run it again to start over"
             if self.run_id is not None and self.db.conn.execute(
                     "SELECT 1 FROM runs WHERE id=? AND ended_at IS NULL", (self.run_id,)).fetchone():
                 self.db.finish_run(self.run_id, "stopped", note)

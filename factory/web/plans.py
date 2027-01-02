@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import yaml
 
@@ -184,7 +184,7 @@ def _task_row(db, task: contracts.Task, by_id, link, term) -> str:
         state = views.status_html(info)
         ident = (f'<a class="id" href="/tasks/{quote(task.id, safe="")}">'
                  f'{views.esc(task.id)}</a>')
-        why = _link_ids(db.readiness(task.id), by_id) if info.kind == "waiting" else ""
+        why = _link_ids(db.readiness(task.id), by_id) if info.kind == "waiting" or row["claim"] else ""
         url = views.safe_url(row["pr_url"])
         number = views._pr_number(url)
         if url and number:
@@ -303,49 +303,106 @@ def _awaiting_board(doc: PlanDoc) -> bool:
     return bool(doc.tasks) or doc.error is not None
 
 
-def plans_page(db, docs: list[PlanDoc], config, home, port, token: str) -> str:
-    rows = db.tasks()
-    ordered = sorted(docs, key=lambda doc: (doc.name, doc.rel))
-    board_by_path = {doc.rel: _board_rows(db, doc, rows) for doc in ordered}
-    working = sum(bool(board_by_path[doc.rel]) and any(
-        row["status"] not in ("merged", "abandoned", "on_hold")
-        for row in board_by_path[doc.rel]) for doc in ordered)
-    unloaded = sum(_awaiting_board(doc) and not board_by_path[doc.rel] for doc in ordered)
-    if ordered:
-        lede = f"{len(ordered)} plan" + ("s" if len(ordered) != 1 else "") + f", {working} with work left."
-        if unloaded:
-            lede += f" {unloaded} " + ("isn't" if unloaded == 1 else "aren't") + " on the board yet."
+def _search_form(query: str) -> str:
+    clear = '<a class="btn btn-quiet" href="/plans">Clear</a>' if query else ""
+    return (f'<form class="plan-search" method="get" action="/plans">'
+            f'<div class="field"><label for="plan-search-q">Search plans</label>'
+            f'<input id="plan-search-q" type="search" name="q" value="{views.esc(query)}" '
+            'aria-describedby="plan-search-hint" autocomplete="off">'
+            '<span class="hint" id="plan-search-hint">Name, title, path or task ID</span></div>'
+            f'<div class="plan-search-actions"><button class="btn" type="submit">Search</button>'
+            f'{clear}</div></form>')
+
+
+def _search_hit(doc: PlanDoc, query: str) -> tuple[PlanDoc, str | None] | None:
+    """Return a document and, for an ID-only hit, its first matching task ID."""
+    metadata = any(query in field.casefold() for field in (doc.name, doc.title, doc.rel))
+    task_id = next((task.id for task in doc.tasks if query in task.id.casefold()), None)
+    if not metadata and task_id is None:
+        return None
+    return doc, None if metadata else task_id
+
+
+def _finished(doc: PlanDoc, board) -> bool:
+    return (doc.error is None and bool(doc.tasks) and bool(board)
+            and not any(_drift(doc, board))
+            and all(row["status"] in observe.DONE for row in board))
+
+
+def _plan_item(db, doc: PlanDoc, board, task_id: str | None = None, folded: bool = False) -> str:
+    if board:
+        counts, _ = views._counts(board, [views.status(db, row) for row in board])
+        empty_label = ""
     else:
-        lede = "No plans yet."
-    items = []
-    for doc in ordered:
-        board = board_by_path[doc.rel]
-        if board:
-            counts, _ = views._counts(board, [views.status(db, row) for row in board])
-            empty_label = ""
-        else:
-            awaiting = _awaiting_board(doc)
-            counts = "Not on the board yet" if awaiting else "No task contracts"
-            empty_label = "not on the board" if awaiting else "no task contracts"
-        items.append(
-            f'<li id="plan-{views.esc(doc.name)}">'
+        awaiting = _awaiting_board(doc)
+        counts = "Not on the board yet" if awaiting else "No task contracts"
+        empty_label = "not on the board" if awaiting else "no task contracts"
+    match = ""
+    if task_id is not None:
+        href = f"{_url(doc)}#task-{quote(task_id, safe='')}"
+        match = (f'<span class="plan-match">Matching task '
+                 f'<a href="{views.esc(href)}">{views.esc(task_id)}</a></span>')
+    path_class = "plan-path plan-path-finished" if folded else "plan-path"
+    return (f'<li id="plan-{views.esc(doc.name)}">'
             f'<a class="plan-name" href="{_url(doc)}">{views.esc(doc.name)}</a>'
             f'{_strip(db, board, empty_label)}'
             f'<span class="plan-about"><span class="plan-title">{views.esc(doc.title)}</span>'
-            f'<span class="plan-path">{views.esc(doc.rel)}</span></span>'
+            f'<span class="{path_class}">{views.esc(doc.rel)}</span>{match}</span>'
             f'<span class="plan-end"><span class="plan-counts">{views.esc(counts)}</span>'
             f'<span class="num">{views._plan_cost(board)}</span></span></li>')
+
+
+def plans_page(db, docs: list[PlanDoc], config, home, port, token: str, query: str = "") -> str:
+    query = query.strip()
+    rows = db.tasks()
+    ordered = sorted(docs, key=lambda doc: (doc.name, doc.rel))
+    groups = observe.plan_groups(db, rows)
+    board_by_path = {tasks[0]["plan"]: tasks for _, tasks in groups if tasks}
+    working = sum(bool(board_by_path.get(doc.rel)) and any(
+        row["status"] not in ("merged", "abandoned", "on_hold")
+        for row in board_by_path[doc.rel]) for doc in ordered)
+    unloaded = sum(_awaiting_board(doc) and not board_by_path.get(doc.rel) for doc in ordered)
+    if query:
+        folded_query = query.casefold()
+        visible = [hit for doc in ordered if (hit := _search_hit(doc, folded_query)) is not None]
+        finished = []
+        lede = f"{len(visible)} of {len(ordered)} plans"
+    else:
+        if ordered:
+            lede = f"{len(ordered)} plan" + ("s" if len(ordered) != 1 else "") + f", {working} with work left."
+            if unloaded:
+                lede += f" {unloaded} " + ("isn't" if unloaded == 1 else "aren't") + " on the board yet."
+        else:
+            lede = "No plans yet."
+        visible, finished = [], []
+        for doc in ordered:
+            target = finished if _finished(doc, board_by_path.get(doc.rel, [])) else visible
+            target.append((doc, None))
+    if not ordered:
+        lede = "No plans yet."
+    items = "".join(_plan_item(db, doc, board_by_path.get(doc.rel, []), task_id)
+                    for doc, task_id in visible)
+    listing = f'<ul class="plan-list">{items}</ul>'
+    if query and not visible and ordered:
+        listing += '<p class="empty">No matching plans.</p>'
+    if finished:
+        folded = "".join(_plan_item(db, doc, board_by_path.get(doc.rel, []), folded=True)
+                         for doc, _ in finished)
+        label = "1 finished plan" if len(finished) == 1 else f"{len(finished)} finished plans"
+        listing += (f'<details class="finished plans-finished" id="finished">'
+                    f'<summary>{label}</summary><ul class="plan-list">{folded}</ul></details>')
     empty = ""
     if not ordered:
         empty = ('<p class="fine">The config\'s <code>plans</code> globs are '
                  f'<code>{views.esc(", ".join(config.plans))}</code>.</p>')
     heading = (f'<h2 id="h-plans">Plans <span class="count">{len(ordered)}</span> '
                f'<span class="aside mono">{views.esc(", ".join(config.plans))}</span></h2>')
-    section = (f'<section class="block" aria-labelledby="h-plans">{heading}'
-               f'<ul class="plan-list">{"".join(items)}</ul></section>')
+    section = (f'<section class="block" aria-labelledby="h-plans">{heading}{_search_form(query)}'
+               f'{listing}</section>')
     body = f'<div class="page-head"><h1 class="lede">{views.esc(lede)}</h1>{empty}</div>{section}'
+    next_ = "/plans" + ("?" + urlencode({"q": query}) if query else "")
     return views._page("Plans", config.name, home, port, body, refresh=2, current="plans",
-                       top_end=_sync_form(token, "/plans"))
+                       top_end=_sync_form(token, next_))
 
 
 def plan_error(name: str, matches: list[PlanDoc], config, home, port) -> str:

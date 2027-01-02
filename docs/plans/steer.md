@@ -375,7 +375,7 @@ The project configures no `e2e` gate. The t02 and t03 tests are the end-to-end p
 ## Cross-Workstream Coordination
 
 - **Depends on:** [flow-tuning](flow-tuning.md) (`flow-tuning-t04`, sequencing only: both change `agents.py`, `pipeline.py`, `db.py` and `cli.py`) and [webui](webui.md), merged. Its task page, actions, jobs and security checks carry the box.
-- **Required by:** nothing yet. [wiki](wiki.md) could later take human messages as a learning signal, beside reviews and gate failures.
+- **Required by:** [polish](polish.md). `polish-t08` redraws the message box and the messages' fates on the task page. [wiki](wiki.md) could later take human messages as a learning signal, beside reviews and gate failures.
 - **Overlaps:**
   - [security-review](security-review.md) runs alongside this plan and changes `agents.py`, `pipeline.py`, `db.py`, `cli.py` and `factory/web/views.py`.
   - [plan-pages](plan-pages.md), in plan PR #82, changes `factory/web/views.py`, `server.py`, `tests/test_web.py`, `app.css` and the mockups' navigation. `task-running.html` follows `main`'s navigation; once plan-pages lands, add its Plans item there too.

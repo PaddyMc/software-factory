@@ -110,6 +110,8 @@ def collect(db: DB, since: str | None = None, until: str | None = None,
 
     review_runs = [r for r in window_runs if r["role"] == "review"]
     changes = sum((r["outcome"] or "").startswith("CHANGES") for r in review_runs)
+    security_runs = [r for r in window_runs if r["role"] == "security"]
+    security_changes = sum((r["outcome"] or "").startswith("CHANGES") for r in security_runs)
     stops = Counter(_display_step(r) for r in window_runs if _is_stop(r))
     merge_runs = [r for r in window_runs if r["role"] == "merge"]
     edited = sum(r["outcome"] == "edited" for r in merge_runs)
@@ -179,6 +181,9 @@ def collect(db: DB, since: str | None = None, until: str | None = None,
         "reworks": reworks,
         "human_edits": _rate_data(edited, len(merge_runs)),
     }
+    if security_runs:
+        # Boards without security runs keep their existing summary and text output unchanged.
+        summary["security_changes_rate"] = _rate_data(security_changes, len(security_runs))
     return {
         "window": {"since": since, "until": until, "plan": plan},
         "summary": summary,
@@ -231,6 +236,8 @@ def render(data: dict) -> str:
         "",
         f"{'gate':<14}failures",
     ]
+    if "security_changes_rate" in summary:
+        out.insert(3, f"{'security CHANGES rate':<26}{_rate_text(summary['security_changes_rate'])}")
     if data["gates"]:
         out += [f"{row['gate']:<14}{row['failures']}" for row in data["gates"]]
     else:

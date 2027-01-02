@@ -58,6 +58,16 @@ def _checkout_pr(work):
     git(work, "checkout", "-q", "-B", BRANCH, f"origin/{BRANCH}")
 
 
+def test_a_fresh_run_opens_a_pr(factory_repo, home, fake_gh, monkeypatch):
+    """The fixture the fix-flow tests build on: a scripted fresh run of demo-t01 opens its PR on
+    the candidate it pushed, ready to be reworked."""
+    row = _open_pr(factory_repo, home, fake_gh, monkeypatch)
+    assert row["status"] == "pr_open" and row["pr_url"] == "https://github.test/pr/1"
+    assert row["candidate_sha"] and row["candidate_sha"] != row["base_sha"]
+    assert git(factory_repo, "ls-remote", "origin", "refs/heads/factory/demo-t01").split()[0] \
+        == row["candidate_sha"]
+
+
 def _merge_runs(db):
     return [r for r in db.runs("demo-t01") if r["role"] == "merge"]
 

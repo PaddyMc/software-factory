@@ -1,0 +1,43 @@
+title: Count real pytest summaries instead of quoted source lines
+kind: bugfix
+requires:
+- python3
+config:
+  test_paths:
+  - tests/**
+  dependency_sources: []
+  sandbox:
+    ro_binds: []
+    rw_binds: []
+    hide: []
+    path: []
+    env: {}
+    cache_dirs: []
+  unit_tests:
+  - python3 -c "import sys,types,unittest;sys.modules['pytest']=types.SimpleNamespace(mark=types.SimpleNamespace(parametrize=lambda
+    *a,**k:lambda f:f));sys.path.insert(0,'tests');m=__import__('test_verification');s=unittest.TestSuite(unittest.FunctionTestCase(getattr(m,n),description=n)
+    for n in ('test_zero_filtered_test_is_not_pass', 'test_tests_that_ran_pass', 'test_non_test_command_passes_on_zero_exit',
+    'test_unittest_output_counts_tests'));r=unittest.TextTestRunner(verbosity=2).run(s);sys.exit(not r.wasSuccessful())"
+contract:
+  id: loop-pytest-t01
+  goal: Make verification classify pytest runs from real terminal summaries so traceback text that quotes
+    a count cannot fabricate tests.
+  spec_refs:
+  - docs/plans/loop-pytest-t01.md
+  depends_on: []
+  non_goals:
+  - Changing cargo or unittest result protocols
+  - Installing a test-runner dependency
+  acceptance:
+  - A quoted no-tests phrase or indented traceback summary does not create a test count.
+  - ANSI-coloured and framed real pytest summaries count passed, failed and error tests.
+  - A deselected run is inconclusive and a real run of three tests scores three.
+  verification:
+  - python3 -c "import sys,types,unittest;sys.modules['pytest']=types.SimpleNamespace(mark=types.SimpleNamespace(parametrize=lambda
+    *a,**k:lambda f:f));sys.path.insert(0,'tests');m=__import__('test_verification');s=unittest.TestSuite(unittest.FunctionTestCase(getattr(m,n),description=n)
+    for n in ('test_zero_filtered_test_is_not_pass', 'test_tests_that_ran_pass', 'test_non_test_command_passes_on_zero_exit',
+    'test_unittest_output_counts_tests', 'test_only_pytests_summary_line_counts_the_tests'));r=unittest.TextTestRunner(verbosity=2).run(s);sys.exit(not
+    r.wasSuccessful())"
+  risk: medium
+hidden:
+- python3 -m unittest -v bench_hidden.test_summary

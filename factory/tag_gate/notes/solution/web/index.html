@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Notes</title>
+</head>
+<body>
+  <main>
+    <h1>Notes</h1>
+    <form id="new-note">
+      <label>Title <input name="title" required maxlength="200"></label>
+      <label>Body <textarea name="body"></textarea></label>
+      <button type="submit">Add note</button>
+    </form>
+    <p id="error" role="alert"></p>
+    <section id="notes" aria-live="polite"></section>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

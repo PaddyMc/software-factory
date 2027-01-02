@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+import re
 import shutil
 import time
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 from .contracts import ContractError, plan_name, plan_order
@@ -40,11 +43,44 @@ def liveness(row) -> str:
     return "" if pid_alive(row["pid"]) else "DEAD"
 
 
+def worker_line(db: DB, home: Path) -> str | None:
+    """The worker's current state and today's spend, or None without a readable worker.json."""
+    try:
+        data = json.loads((home / "worker.json").read_text())
+        pid = int(data["pid"])
+        updated = dt.datetime.fromisoformat(data["updated_at"]).astimezone(dt.timezone.utc)
+        if not pid_alive(pid):
+            return (f"worker: pid {pid} is gone (last update {updated:%H:%M} UTC); "
+                    "factory start starts a new one")
+        started = dt.datetime.fromisoformat(data["started_at"]).astimezone(dt.timezone.utc)
+        budget = float(data["budget"])
+        return (f"worker: pid {pid} since {started:%H:%M} UTC · {data['state']}"
+                f" · ${db.spent_today():.2f} of ${budget:.2f} today · {data['detail']}")
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, json.JSONDecodeError):
+        return None
+
+
 def failing_summary(note: str | None) -> str:
     return (note or "").splitlines()[0] if note else ""
 
 
-def detail(db: DB, row) -> str:
+def _land_suffix(record) -> str:
+    if record.state == "you":
+        return f"needs you: {record.reason}"
+    if record.state == "blocked":
+        blocker = record.blocked_by
+        if blocker is None:
+            match = re.match(r"Stacked on ([^,]+), which needs you\.", record.reason)
+            blocker = match.group(1) if match else "its blocker"
+        return f"blocked by {blocker}"
+    if record.state == "fixing":
+        return f"land: fixing {record.reason}".rstrip()
+    if record.state == "ready":
+        return "land: ready"
+    return f"land: {record.reason or record.state}"
+
+
+def detail(db: DB, row, record=None) -> str:
     """One-line description of where a task is (shared by `status` and `top`)."""
     st = row["status"]
     if st in ACTIVE:
@@ -56,12 +92,20 @@ def detail(db: DB, row) -> str:
         elif idle is not None and idle >= 120:
             parts.append(f"quiet {human_secs(idle)}")
         return " · ".join(p for p in parts if p)
+    if row["claim"]:
+        return db.readiness(row["id"])
     if st in ("queued", "failed"):
         ready = db.readiness(row["id"])
         return ready + (f" · last run: {failing_summary(row['note'])}" if st == "failed" and row["note"] else "")
     if st == "pr_open":
+        if record is not None and row["pr_url"]:
+            stacked = f"stacked on {row['stacked_on']} · " if row["stacked_on"] else ""
+            return f"{stacked}{row['pr_url']} · {_land_suffix(record)}"
         return (row["pr_url"] or "") + (f" · stacked on {row['stacked_on']}" if row["stacked_on"] else "")
     if st in ("conflict", "ci_failed", "changes_requested"):
+        if record is not None and row["pr_url"]:
+            note = failing_summary(row["note"])
+            return (f"{note} · " if note else "") + f"{row['pr_url']} · {_land_suffix(record)}"
         return f"{row['pr_url'] or ''} · {failing_summary(row['note'])}"
     return failing_summary(row["note"])
 
@@ -85,6 +129,16 @@ def counts(db: DB, rows) -> str:
                                     "running", "failed", "ready", "waiting", "held")
             if c[k]]
     return " · ".join([f"{c['merged']}/{len(rows)} merged"] + rest)
+
+
+def needs_attention(db: DB, row) -> bool:
+    """Whether plain status lists this task, including claimed work that is still waiting."""
+    if liveness(row):
+        return True
+    status = row["status"]
+    if status in ACTIVE + ("pr_open", "conflict", "ci_failed", "changes_requested", "failed"):
+        return True
+    return status == "queued" and bool(row["claim"] or db.ready(row["id"]))
 
 
 def plan_groups(db: DB, rows) -> list[tuple[str, list]]:
@@ -141,7 +195,10 @@ def render_top(db: DB, home: Path, width: int | None = None, events: int = 12, p
     total_cost = sum(r["cost_usd"] or 0 for r in rows)
     out = [f"factory · {len(active)} running · {len(prs)} PR open · {len(failed)} failed · "
            f"{len(ready)} ready · {len(queued) - len(ready)} waiting · {len(by(*DONE))} done · "
-           f"spent ${total_cost:.2f}", ""]
+           f"spent ${total_cost:.2f}"]
+    if worker := worker_line(db, home):
+        out.append(worker)
+    out.append("")
     groups = plan_groups(db, rows)
     live = lambda rs: any(r["status"] in ACTIVE + ("pr_open", "conflict", "ci_failed", "changes_requested", "failed")
                           for r in rs)
@@ -194,20 +251,197 @@ def follow_all(home: Path, lines: int, follow: bool, poll: float = 0.5, stop=Non
         time.sleep(poll)
 
 
-def render_transcript(path: Path, full: bool = False, limit: int = 2000) -> str:
+@dataclass(frozen=True)
+class ThoughtEntry:
+    """The displayable fields of one saved AI reply, without prompts or tool payloads."""
+    reply: int
+    recorded_at: str
+    thought: str
+    thinking_tokens: int
+    tool_names: tuple[str, ...]
+    reply_excerpt: str
+
+
+@dataclass(frozen=True)
+class ThoughtRun:
+    """One task run's timeline entries, or its unavailable transcript."""
+    run_id: int
+    role: str
+    step: str
+    attempt: int
+    transcript: Path
+    entries: tuple[ThoughtEntry, ...] = ()
+    missing: bool = False
+
+
+def transcript_records(path: Path, *, active: bool = False, skip_invalid: bool = False) -> list[dict]:
+    """Read JSONL records, optionally leaving an active file's unterminated last line for its writer."""
+    lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+    records = []
+    for index, raw in enumerate(lines):
+        # A live writer may have flushed only part of its last JSON value. Even valid JSON is not
+        # committed to the timeline until its terminating newline arrives.
+        if active and index == len(lines) - 1:
+            continue
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except json.JSONDecodeError:
+            if skip_invalid:
+                continue
+            raise
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _thinking(event: dict):
+    """The saved thinking value from either the current usage shape or the documented nested shape."""
+    thinking = event.get("thinking")
+    usage = event.get("usage")
+    if thinking is None and isinstance(usage, dict):
+        thinking = usage.get("reasoning")
+        details = usage.get("output_token_details")
+        if thinking is None and isinstance(details, dict):
+            thinking = details.get("reasoning")
+    return thinking
+
+
+def _reply_excerpt(event: dict) -> str:
+    content = event.get("content")
+    if content is None:
+        content = event.get("text")
+    if content is None:
+        return ""
+    one_line = " ".join(str(content).split())
+    return one_line if len(one_line) <= 160 else one_line[:159] + "…"
+
+
+def _thought_entry(event: dict, ordinal: int) -> ThoughtEntry:
+    reply = event.get("step")
+    if isinstance(reply, bool) or not isinstance(reply, int) or reply < 0:
+        reply = ordinal
+    reasoning = event.get("reasoning")
+    thought = "" if reasoning is None else str(reasoning)
+    thinking = _thinking(event)
+    tokens = thinking if isinstance(thinking, int) and not isinstance(thinking, bool) and thinking > 0 else 0
+
+    calls = event.get("tool_calls")
+    tool_names = ()
+    if isinstance(calls, list):
+        tool_names = tuple(str(call["name"]) for call in calls if isinstance(call, dict) and call.get("name"))
+    return ThoughtEntry(reply=reply, recorded_at=str(event.get("at") or ""), thought=thought,
+                        thinking_tokens=tokens, tool_names=tool_names,
+                        reply_excerpt=_reply_excerpt(event))
+
+
+@dataclass
+class _ThoughtPosition:
+    """The first unread byte and the AI-turn count before it in one transcript."""
+    transcript: Path
+    offset: int = 0
+    turn: int = 0
+
+
+class ThoughtCursor:
+    """Incrementally read a task timeline, retaining each run's unterminated trailing line."""
+
+    def __init__(self, db: DB, task_id: str, *, role: str | None = None, step: str | None = None,
+                 attempt: int | None = None):
+        self.db, self.task_id = db, task_id
+        self.role, self.step, self.attempt = role, step, attempt
+        self.positions: dict[int, _ThoughtPosition] = {}
+
+    def read(self, *, final: bool = False) -> list[ThoughtRun]:
+        """Return only entries not consumed by earlier reads, discovering runs on every call.
+
+        A final drain also accepts an unterminated JSON record from a run whose worker is gone.
+        """
+        groups = []
+        for run in sorted(self.db.runs(self.task_id), key=lambda row: row["id"]):
+            run_role = str(run["role"] or "")
+            run_step = str(run["step"] or run_role)  # runs recorded before step names use their role
+            if self.role is not None and run_role != self.role:
+                continue
+            if self.step is not None and run_step != self.step:
+                continue
+            if self.attempt is not None and run["attempt"] != self.attempt:
+                continue
+            if not run["transcript"]:
+                continue
+            path = Path(run["transcript"])
+            position = self.positions.get(run["id"])
+            first = position is None or position.transcript != path
+            if first:
+                position = _ThoughtPosition(path)
+                self.positions[run["id"]] = position
+            common = dict(run_id=run["id"], role=run_role, step=run_step, attempt=run["attempt"],
+                          transcript=path)
+            try:
+                # Unchanged files need not even be opened; in particular, idle polls never reread history.
+                if path.stat().st_size == position.offset:
+                    continue
+                with path.open("rb") as f:
+                    f.seek(position.offset)
+                    data = f.read()
+            except OSError:
+                # A run can be wired to its path before the writer creates it. Announce that once, then retry it.
+                if first:
+                    groups.append(ThoughtRun(**common, missing=True))
+                continue
+
+            # An active writer's last value is not committed until its newline arrives. Leave its first byte
+            # unread so a later poll can reread that line, including when valid JSON arrives before its newline.
+            consumed = data.rfind(b"\n") + 1 if run["outcome"] is None and not final else len(data)
+            raw_records = data[:consumed].split(b"\n")
+            position.offset += consumed
+            entries = []
+            turn = position.turn
+            for raw in raw_records:
+                if not raw.strip():
+                    continue
+                try:
+                    event = json.loads(raw.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict) or event.get("type") != "ai":
+                    continue
+                turn += 1
+                entry = _thought_entry(event, turn)
+                # Before thoughts were recorded, AI replies have neither text nor a positive token count.
+                if not entry.thought.strip() and entry.thinking_tokens == 0:
+                    continue
+                entries.append(entry)
+            position.turn = turn
+            if entries:
+                groups.append(ThoughtRun(**common, entries=tuple(entries)))
+        return groups
+
+
+def thought_timeline(db: DB, task_id: str, *, role: str | None = None, step: str | None = None,
+                     attempt: int | None = None, _cursor: ThoughtCursor | None = None) -> list[ThoughtRun]:
+    """Read a task's thoughts in run and transcript order, optionally acquiring follow positions as it reads."""
+    cursor = _cursor or ThoughtCursor(db, task_id, role=role, step=step, attempt=attempt)
+    return cursor.read()
+
+
+def render_transcript(path: Path, full: bool = False, limit: int = 2000, *, active: bool = False) -> str:
     def cut(text: str) -> str:
         text = str(text)
         return text if full or len(text) <= limit else text[:limit] + f"\n… ({len(text) - limit} more chars; --full)"
 
     out = []
-    for raw in path.read_text().splitlines():
-        e = json.loads(raw)
+    for e in transcript_records(path, active=active, skip_invalid=True):
         t, at = e.get("type"), e.get("at", "")[11:19]
         if t == "system":
             out.append(f"{at} [system] model={e.get('model')} max_steps={e.get('max_steps')}"
                        + (f"\n{e['content']}" if full else f" ({len(e.get('content', ''))} chars; --full to show)"))
         elif t == "human":
             out.append(f"{at} [task message]\n{cut(e['content'])}")
+        elif t == "said":
+            sent_at = e.get("sent_at", "")[11:19]
+            out.append(f"{sent_at} [you said, before step {e['before_step']}]\n{cut(e['text'])}")
         elif t == "ai":
             cost = f" ${e['cost_usd']:.4f}" if e.get("cost_usd") is not None else ""
             u = e.get("usage", {})

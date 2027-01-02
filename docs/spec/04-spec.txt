@@ -184,11 +184,12 @@ tests: `tests/test_tools.py::test_reads_reach_dependency_sources_only`,
 
 Every file-tool path is expanded, resolved (including symlinks), and then
 checked. A relative `..` or an absolute path does not escape the check merely
-because it names an existing file. Reads are allowed only inside the worktree
-or one of the configured dependency sources. Writes are allowed only inside
-the worktree, and any path whose first worktree-relative component is `.git`
-is refused. `write_file` creates parent directories; `edit_file` replaces one
-exact occurrence. Both write tools have the same guard.
+because it names an existing file. Reads are allowed only inside the worktree,
+one of the configured dependency sources, or the current agent run's saved-output
+directory. Writes are allowed only inside the worktree, and any path whose first
+worktree-relative component is `.git` is refused. `write_file` creates parent
+directories; `edit_file` replaces one exact occurrence. Both write tools have
+the same guard, so neither can overwrite saved output.
 [Source: `factory/tools.py::PathGuard._abs`, `PathGuard.readable`,
 `PathGuard.check_write`, `read_tools`, `write_tools`;
 tests: `tests/test_tools.py::test_reads_reach_dependency_sources_only`,
@@ -225,9 +226,15 @@ Review and verify also receive `git_diff`. That tool is not a general shell
 or arbitrary git interface: the host runs a fixed `git diff base_sha..HEAD`
 with only the tool's path and stat options. It therefore exposes the
 candidate diff without granting a reviewer a shell, commit, or GitHub right.
+A diff over 60,000 characters returns its first 60,000 characters and one
+marker line giving the characters and lines left out. The marker names the
+complete saved diff and suggests `grep`, a `read_file` range, or narrowing the
+diff with `path` or `stat=True`; without an output directory it says the full
+diff was not kept.
 [Source: `factory/tools.py::diff_tool`;
 `factory/agents.py::LangChainRoles._kit`;
-test: `tests/test_flows.py::test_each_kind_gets_its_tools`.]
+tests: `tests/test_flows.py::test_each_kind_gets_its_tools`,
+`tests/test_tools.py::test_a_cut_git_diff_says_so_and_saves_the_whole_diff`.]
 
 2.2 The shell tool's command guard
 ----------------------------------
@@ -236,13 +243,33 @@ Before starting a process, `run` refuses command text matching the built-in
 patterns for git push/commit/reset/checkout/switch/rebase/merge/tag/worktree/
 remote, sudo, terraform apply/destroy, gh, or a `factory` command. Project
 `denied_commands` adds regular expressions. Refusal is returned as tool
-output; an allowed command is executed by `bash -c`, has a timeout, and
-returns only its last 200 output lines. These are command guardrails in
-addition to, not a replacement for, filesystem and network isolation.
+output; an allowed command is executed by `bash -c`. Its default timeout is
+900 seconds, and a request above 1,800 seconds is clamped to 1,800 with a
+`timeout clamped to 1800s` line immediately after `exit N`. These are command
+guardrails in addition to, not a replacement for, filesystem and network
+isolation.
+
+Output within 200 lines and 20,000 characters is returned as before. Longer
+output returns `exit N`, the first 50 lines, one marker, and the last 150
+lines. The marker gives the omitted line and character counts and the total
+line count. If those ends exceed 20,000 characters, their first 5,000 and
+last 15,000 characters are kept instead, and the marker includes that cut.
+Each shortened run saves the sandbox's complete output as `run-NNN.txt` in
+the current agent run's output directory, shared with `diff-NNN.txt` numbering.
+That directory is the run's own `.out` path beside its `.jsonl` transcript,
+resolved when the tools are built. The marker names the file and suggests
+`grep` or a `read_file` range; if there is no output directory it says the
+full output was not kept. Saved output is readable but not writable through
+the agent's file tools.
 [Source: `factory/tools.py::DENIED_COMMANDS`, `run_tool`;
 `factory/sandbox.py::Unsandboxed.run`, `Bwrap.run`;
 tests: `tests/test_tools.py::test_run_refuses_privileged_commands`,
-`tests/test_config.py::test_bad_config_is_rejected`.]
+`tests/test_config.py::test_bad_config_is_rejected`,
+`tests/test_tools.py::test_a_long_run_output_keeps_head_and_tail_and_says_what_was_cut`,
+`tests/test_tools.py::test_run_output_is_capped_in_characters`,
+`tests/test_tools.py::test_a_cut_run_output_is_saved_readable_and_not_writable`,
+`tests/test_tools.py::test_run_timeout_is_clamped_to_the_gate_limit`,
+`tests/test_pipeline.py::test_a_cut_run_output_is_kept_beside_the_transcript`.]
 
 The path guard on `write_file` does not constrain an allowed shell command's
 own file operations. Conversely, an RW shell bind does not make an outside

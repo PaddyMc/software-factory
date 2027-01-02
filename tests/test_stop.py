@@ -81,7 +81,7 @@ def _reap(proc):
 
 
 def test_stop_ends_a_running_task_as_failed_and_records_the_run_as_stopped(
-        repo, home, tmp_path, monkeypatch, capsys):
+        repo, home, fake_gh, tmp_path, monkeypatch, capsys):
     agents_dir = repo / ".factory/agents"
     agents_dir.mkdir(parents=True)
     for role in ("planner", "builder", "reviewer", "verifier"):

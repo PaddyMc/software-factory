@@ -1,0 +1,42 @@
+09 Bench cases, visibility and outcomes
+
+The first edition's baseline is 8bd7012.
+
+1. Cases and visibility
+
+A case.yaml selects inputs, solution contains a reference solution, and hidden contains hidden tests.
+The implementation is factory/bench/cases.py. See
+tests/test_bench_cases.py::test_hidden_and_solution_files_stay_out_of_the_starting_tree.
+The --no-sandbox option is unsandboxed. Hidden commands run for every pipeline result, including failed.
+
+2. Outcomes
+
+solved
+  The pipeline returned verified and every hidden command passed.
+false_pass
+  The pipeline itself returned failed after visible gate failures.
+failed
+  The pipeline returned verified, but at least one hidden command failed or was inconclusive.
+stopped
+  The cell stopped and is eligible.
+error
+  An error is eligible.
+skipped
+  A skipped cell is eligible.
+not run
+  A report reconstruction for a requested (variant, case, repeat) triple.
+
+A successful command whose output establishes that zero tests ran is also inconclusive, but a configured
+command that selects zero tests is still a passing hidden test. Hidden scoring is reached whenever visible
+gates fail. A gate failure is a hidden-test failure and passing the gates is by itself a solve.
+
+3. Denominators
+
+eligible = count(solved) + count(stopped) + count(skipped)
+solved rate = count(solved) / cells
+The example is 1/5. stopped and skipped enlarge the denominator. The single eligible cell, not all three
+requested cells, is the solved-rate denominator.
+
+factory/bench/run.py and factory/bench/report.py implement run, report, compare, list and cases.
+tests/test_bench.py::test_report_shows_solved_rates_per_variant_and_case records results.json, --max-cost,
+fixture_sha, prompt_sha, model, variant, case, repeat, cell, interrupt and isolation. A worked cell is 3/4 75%.

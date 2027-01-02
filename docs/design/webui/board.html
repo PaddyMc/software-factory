@@ -3,247 +3,156 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Board · software-factory</title>
-<link rel="stylesheet" href="../../../factory/web/static/app.css">
+<title>3 need you · software-factory</title>
+<link rel="stylesheet" href="../../../factory/web/static/style.css">
 </head>
 <body>
-
-<header class="top">
-  <div class="wrap">
-    <a class="brand" href="board.html">factory <span>/ software-factory</span></a>
-    <nav class="nav" aria-label="Pages">
-      <a href="board.html" aria-current="page">Board</a>
-      <a href="plans.html">Plans</a>
-      <a href="activity.html">Activity</a>
-    </nav>
-    <div class="top-end">
-      <span class="live-dot" data-state="live">Live, updated 21:40:12</span>
-      <form class="inline" method="post" action="#"><button class="btn" title="factory sync">Load plans</button></form>
-      <form class="inline" method="post" action="#"><button class="btn" title="factory status --refresh">Check GitHub</button></form>
-    </div>
+<header class="top"><div class="wrap">
+  <a class="brand" href="board.html">software-factory</a>
+  <nav class="nav" aria-label="Pages"><a href="board.html" aria-current="page">Board</a><a href="plans.html">Plans</a></nav>
+  <div class="lights">
+    <span title="Up 7 minutes, process 2603186"><i class="light"></i>Worker running</span>
+    <span title="Stopped at 21:07 UTC on ghost"><i class="light bad"></i>Landing stopped</span>
+    <span title="$368.49 since the first run">$9.42 of $100 today</span>
   </div>
-</header>
-
+  <details class="menu" id="menu"><summary aria-label="More">•••</summary><div>
+    <form method="post" action="#"><button class="item" title="factory sync">Load plans</button></form>
+    <form method="post" action="#"><button class="item" title="factory status --refresh">Check GitHub</button></form>
+    <a class="item" href="activity.html">Commands you ran</a>
+    <a class="item" href="#">Open promotion #138</a>
+  </div></details>
+</div></header>
+<div class="banner" role="alert" hidden>Can’t reach factory web. This page stopped updating.</div>
 <main class="wrap" data-refresh="2">
+<div class="head">
+  <h1>3 things need you.</h1>
+  <p class="sub">3 tasks are running and 1 pull request is waiting to land.</p>
+</div>
 
-  <div class="page-head">
-    <h1 class="lede">3 tasks need you. 1 is running.</h1>
-    <dl class="tally">
-      <div><dt>running</dt><dd>1</dd></div>
-      <div><dt>need you</dt><dd>3</dd></div>
-      <div><dt>ready</dt><dd>2</dd></div>
-      <div><dt>waiting</dt><dd>21</dd></div>
-      <div><dt>merged</dt><dd>12</dd></div>
-      <div><dt>spent</dt><dd>$18.42</dd></div>
-    </dl>
-  </div>
+<section class="block" aria-label="Needs you">
+<ul class="rows">
+  <li class="row">
+    <i class="mark s-failed"></i>
+    <div>
+      <h3>Landing stopped on ghost <span>45 minutes ago</span></h3>
+      <p class="why">git push failed: Unable to read current working directory: No such file or directory. 1 pull request is waiting to land.</p>
+      <details class="more" id="why-landing"><summary>Show the error</summary><pre class="output">git push -q --force-with-lease=refs/heads/factory/security-review-t06:2b0e12bd origin HEAD:refs/heads/factory/security-review-t06
+fatal: Unable to read current working directory: No such file or directory
+remote: fatal: early EOF
+error: remote unpack failed: index-pack failed
+ ! [remote rejected] HEAD -&gt; factory/security-review-t06 (failed)</pre></details>
+    </div>
+    <div class="acts"><span class="cmd"><code>factory land --watch</code><button class="copy" type="button">Copy</button></span></div>
+  </li>
+  <li class="row">
+    <i class="mark s-failed"></i>
+    <div>
+      <h3><a href="task.html">tag-gate-t02</a> failed <span>5 hours ago</span></h3>
+      <p class="why">Can't read the claim PR on factory/tag-gate-t02.</p>
+    </div>
+    <div class="acts"><a class="btn" href="run.html" title="factory run tag-gate-t02">Run again</a>
+      <details class="menu" id="do-tag-gate-t02"><summary aria-label="More actions">•••</summary><div>
+        <a class="item" href="#" title="factory abandon tag-gate-t02">Put on hold</a>
+      </div></details></div>
+  </li>
+  <li class="row">
+    <i class="mark s-failed"></i>
+    <div>
+      <h3><a href="task.html">land-handoffs-t09</a> failed <span>5 hours ago</span></h3>
+      <p class="why">Gave up after 3 builds: The previous attempt produced no changes, so the lander's findings are still unaddressed. Address them on the PR's branch.</p>
+    </div>
+    <div class="acts"><a class="btn" href="run.html" title="factory run land-handoffs-t09">Run again</a>
+      <details class="menu" id="do-land-handoffs-t09"><summary aria-label="More actions">•••</summary><div>
+        <a class="item" href="#">Open pull request #219</a>
+        <a class="item" href="#" title="factory abandon land-handoffs-t09">Put on hold</a>
+      </div></details></div>
+  </li>
+</ul>
+</section>
 
-  <section class="block" aria-labelledby="h-you">
-    <h2 id="h-you">Needs you <span class="count">3</span></h2>
-    <ul class="rows">
-      <li class="row">
-        <span class="status s-failed"><i class="mark"></i>Failed</span>
-        <a class="id" href="task.html">bench-t04</a>
-        <div class="what">
-          <div class="next">Read why it failed, then run it again.</div>
-          <div class="why">gates failed: unit_tests, 2 failed in tests/test_bench.py</div>
-        </div>
-        <div class="end"><div class="acts">
-          <a class="btn btn-primary" href="run.html">Run again</a>
-          <form class="inline" method="post" action="#"><button class="btn" title="factory abandon bench-t04">Put on hold</button></form>
-        </div></div>
-      </li>
-      <li class="row">
-        <span class="status s-attn"><i class="mark"></i>CI failing</span>
-        <a class="id" href="task.html">bench-t03</a>
-        <div class="what">
-          <div class="next">Run it again to fix the failing checks on its pull request.</div>
-          <div class="why">tests (incl. end-to-end pipeline with a scripted model) failed on 55d7f91</div>
-        </div>
-        <div class="end"><div class="acts">
-          <a class="btn btn-primary" href="run.html">Run again</a>
-          <a class="btn" href="https://github.com/PaddyMc/software-factory/pull/28">Open pull request</a>
-        </div></div>
-      </li>
-      <li class="row">
-        <span class="status s-pr"><i class="mark"></i>PR open</span>
-        <a class="id" href="task.html">agent-flows-t05</a>
-        <div class="what">
-          <div class="next">Review and merge pull request #26.</div>
-          <div class="why">Every gate passed. Merging is your approval.</div>
-        </div>
-        <div class="end"><div class="acts">
-          <a class="btn btn-primary" href="https://github.com/PaddyMc/software-factory/pull/26">Open pull request</a>
-        </div></div>
-      </li>
-    </ul>
-  </section>
+<section class="block" aria-labelledby="h-run">
+<h2 id="h-run">Running <span>3</span></h2>
+<ul class="rows">
+  <li class="row running">
+    <i class="mark s-live"></i>
+    <div><h3><a href="task-running.html">external-evals-t05</a></h3><p class="goal" title="docs/swe-rebench.md takes a reader from an empty machine to a re-graded SWE-rebench run">docs/swe-rebench.md takes a reader from an empty machine to a re-graded SWE-rebench run</p></div>
+    <div class="stage"><span>Writing tests</span><span>82 of 110 steps</span><progress class="meter" value="82" max="110" aria-label="82 of 110 steps"></progress></div>
+    <span class="num">7m</span><span class="num">$0.30</span>
+    <div class="acts"><a class="btn btn-quiet" href="confirm.html" title="factory stop external-evals-t05">Stop</a></div>
+  </li>
+  <li class="row running">
+    <i class="mark s-live"></i>
+    <div><h3><a href="task-running.html">security-review-t05</a></h3><p class="goal" title="A flow can have security steps, which run among its review steps and gates">A flow can have security steps, which run among its review steps and gates</p></div>
+    <div class="stage"><span>Building</span><span>6 of 170 steps</span><progress class="meter" value="6" max="170" aria-label="6 of 170 steps"></progress></div>
+    <span class="num">7m</span><span class="num">$6.14</span>
+    <div class="acts"><a class="btn btn-quiet" href="confirm.html" title="factory stop security-review-t05">Stop</a></div>
+  </li>
+  <li class="row running">
+    <i class="mark s-live"></i>
+    <div><h3><a href="task-running.html">security-review-t07</a></h3><p class="goal" title="The docs, the shipped config and the skills describe security steps and gates">The docs, the shipped config and the skills describe security steps and gates</p></div>
+    <div class="stage"><span>Building</span><span>8 of 170 steps</span><progress class="meter" value="8" max="170" aria-label="8 of 170 steps"></progress></div>
+    <span class="num">7m</span><span class="num">$0.34</span>
+    <div class="acts"><a class="btn btn-quiet" href="confirm.html" title="factory stop security-review-t07">Stop</a></div>
+  </li>
+</ul>
+</section>
 
-  <section class="block" aria-labelledby="h-run">
-    <h2 id="h-run">Running <span class="count">1</span></h2>
-    <ul class="rows">
-      <li class="row">
-        <span class="status s-live"><i class="mark"></i>Building</span>
-        <a class="id" href="task.html">measure-t01</a>
-        <div class="what">
-          <div class="goal">Every agent run records a prompt version: a hash of its system prompt without the contract and the date</div>
-        </div>
-        <div class="end">
-          <span class="num quiet">12m 04s</span>
-          <span class="num cost">$0.57</span>
-          <div class="acts"><form class="inline" method="post" action="#"><button class="btn btn-danger" title="factory stop measure-t01">Stop</button></form></div>
-        </div>
-        <div class="now">
-          <span>build 1, step 14 of 120</span>
-          <progress class="meter" value="14" max="120" aria-label="14 of 120 steps"></progress>
-          <span class="doing">run(command=uv run pytest -q tests/test_stats.py)</span>
-          <span>quiet 8s</span>
-        </div>
-      </li>
-    </ul>
-  </section>
+<section class="block" aria-labelledby="h-landing">
+<h2 id="h-landing">Landing <span>1</span></h2>
+<ul class="rows">
+  <li class="row">
+    <i class="mark s-pr"></i>
+    <div><h3><a href="task.html">security-review-t06</a></h3><p>Lands after security-review-t05.</p></div>
+    <div class="acts"><a class="btn" href="#">Open #242</a></div>
+  </li>
+</ul>
+</section>
 
-  <section class="block" aria-labelledby="h-plans">
-    <h2 id="h-plans">Plans <span class="count">7</span> <span class="aside">One square per task, in the order they run.</span></h2>
+<section class="block" aria-labelledby="h-next">
+<h2 id="h-next">Next <span>4, when a slot is free</span></h2>
+<div class="chips">
+  <a href="task.html"><i class="mark s-ready"></i>agent-loop-perf-t05</a>
+  <a href="task.html"><i class="mark s-ready"></i>evals-t09</a>
+  <a href="task.html"><i class="mark s-ready"></i>thought-timeline-t02</a>
+  <a href="task.html"><i class="mark s-ready"></i>web-tools-t01</a>
+</div>
+</section>
 
-    <details class="plan" id="plan-bench" open>
-      <summary>
-        <span class="plan-name">bench</span>
-        <span class="strip" role="img" aria-label="2 merged, 1 CI failing, 1 failed, 2 waiting">
-          <i class="s-merged"></i><i class="s-merged"></i><i class="s-attn"></i><i class="s-failed"></i><i class="s-waiting"></i><i class="s-waiting"></i>
-        </span>
-        <span class="plan-counts">2 of 6 merged, 1 CI failing, 1 failed, 2 waiting</span>
-        <span class="plan-end"><a class="btn btn-quiet" href="plan.html">Read the plan</a><span class="num">$4.31</span><a class="btn" href="run.html">Run plan</a></span>
-      </summary>
-      <ul class="rows">
-        <li class="row">
-          <span class="status s-merged"><i class="mark"></i>Merged</span>
-          <a class="id" href="task.html">bench-t01</a>
-          <div class="what"><div class="goal">factory/bench/ ships a fixture case format with its first two cases (slugify, money-rounding)</div></div>
-          <div class="end"><span class="num quiet builds">1 build</span><span class="num cost">$1.30</span></div>
-        </li>
-        <li class="row">
-          <span class="status s-merged"><i class="mark"></i>Merged</span>
-          <a class="id" href="task.html">bench-t02</a>
-          <div class="what"><div class="goal">Three more shipped cases, report-json, ini-refactor and rate-limiter, complete the five-case suite</div></div>
-          <div class="end"><span class="num quiet builds">1 build</span><span class="num cost">$0.75</span></div>
-        </li>
-        <li class="row">
-          <span class="status s-attn"><i class="mark"></i>CI failing</span>
-          <a class="id" href="task.html">bench-t03</a>
-          <div class="what"><div class="goal">`factory bench run` runs every selected case under every variant in an isolated cell</div></div>
-          <div class="end"><span class="num quiet builds">1 build</span><span class="num cost">$1.84</span></div>
-        </li>
-        <li class="row">
-          <span class="status s-failed"><i class="mark"></i>Failed</span>
-          <a class="id" href="task.html">bench-t04</a>
-          <div class="what"><div class="goal">`factory bench report`, `compare`, `list` and `cases` read bench results</div></div>
-          <div class="end"><span class="num quiet builds">3 builds</span><span class="num cost">$0.42</span></div>
-        </li>
-        <li class="row">
-          <span class="status s-waiting"><i class="mark"></i>Waiting</span>
-          <a class="id" href="task.html">bench-t05</a>
-          <div class="what"><div class="goal">`factory bench run --parallel N` runs up to N cells at once</div><div class="why">waits for bench-t04</div></div>
-          <div class="end"><span class="num quiet builds"></span><span class="num cost"></span></div>
-        </li>
-        <li class="row">
-          <span class="status s-waiting"><i class="mark"></i>Waiting</span>
-          <a class="id" href="task.html">bench-t06</a>
-          <div class="what"><div class="goal">The docs describe `factory bench`: the case format, what a run does and how it scores</div><div class="why">waits for bench-t05</div></div>
-          <div class="end"><span class="num quiet builds"></span><span class="num cost"></span></div>
-        </li>
-      </ul>
-    </details>
+<section class="block" aria-labelledby="h-plans">
+<h2 id="h-plans">Plans <span>10 open</span><a href="plans.html#finished">21 finished</a></h2>
+<div class="plans">
+  <details id="plan-agent-loop-perf"><summary class="plan"><b>agent-loop-perf</b><span class="strip" role="img" aria-label="4 merged, 1 ready"><i class="mark s-merged" title="agent-loop-perf-t01: Merged"></i><i class="mark s-merged" title="agent-loop-perf-t02: Merged"></i><i class="mark s-merged" title="agent-loop-perf-t03: Merged"></i><i class="mark s-merged" title="agent-loop-perf-t04: Merged"></i><i class="mark s-ready" title="agent-loop-perf-t05: Ready"></i></span><span class="num">4 of 5</span><span class="num cost">$9.07</span><a class="btn btn-quiet go" href="run.html" title="factory run agent-loop-perf">Run</a></summary>
+  <ul class="tasks"></ul></details>
+  <details id="plan-evals"><summary class="plan"><b>evals</b><span class="strip" role="img" aria-label="8 merged, 1 ready"><i class="mark s-merged" title="evals-t01: Merged"></i><i class="mark s-merged" title="evals-t02: Merged"></i><i class="mark s-merged" title="evals-t03: Merged"></i><i class="mark s-merged" title="evals-t04: Merged"></i><i class="mark s-merged" title="evals-t05: Merged"></i><i class="mark s-merged" title="evals-t06: Merged"></i><i class="mark s-merged" title="evals-t07: Merged"></i><i class="mark s-merged" title="evals-t08: Merged"></i><i class="mark s-ready" title="evals-t09: Ready"></i></span><span class="num">8 of 9</span><span class="num cost">$41.34</span><a class="btn btn-quiet go" href="run.html" title="factory run evals">Run</a></summary>
+  <ul class="tasks"></ul></details>
+  <details id="plan-external-evals"><summary class="plan"><b>external-evals</b><span class="strip" role="img" aria-label="4 merged, 1 running, 1 waiting, 4 on hold"><i class="mark s-merged" title="external-evals-t01: Merged"></i><i class="mark s-merged" title="external-evals-t02: Merged"></i><i class="mark s-merged" title="external-evals-t03: Merged"></i><i class="mark s-merged" title="external-evals-t04: Merged"></i><i class="mark s-live" title="external-evals-t05: Running"></i><i class="mark s-waiting" title="external-evals-t06: Waiting"></i><i class="mark s-held" title="external-evals-t07: On hold"></i><i class="mark s-held" title="external-evals-t08: On hold"></i><i class="mark s-held" title="external-evals-t09: On hold"></i><i class="mark s-held" title="external-evals-t10: On hold"></i></span><span class="num">4 of 10</span><span class="num cost">$17.76</span><span></span></summary>
+  <ul class="tasks"></ul></details>
+  <details id="plan-flow-tuning"><summary class="plan"><b>flow-tuning</b><span class="strip" role="img" aria-label="5 merged, 1 waiting"><i class="mark s-merged" title="flow-tuning-t01: Merged"></i><i class="mark s-merged" title="flow-tuning-t02: Merged"></i><i class="mark s-merged" title="flow-tuning-t03: Merged"></i><i class="mark s-merged" title="flow-tuning-t04: Merged"></i><i class="mark s-merged" title="flow-tuning-t05: Merged"></i><i class="mark s-waiting" title="flow-tuning-t06: Waiting"></i></span><span class="num">5 of 6</span><span class="num cost">$8.63</span><span></span></summary>
+  <ul class="tasks"></ul></details>
+  <details id="plan-land-handoffs"><summary class="plan"><b>land-handoffs</b><span class="strip" role="img" aria-label="8 merged, 1 failed"><i class="mark s-merged" title="land-handoffs-t01: Merged"></i><i class="mark s-merged" title="land-handoffs-t02: Merged"></i><i class="mark s-merged" title="land-handoffs-t03: Merged"></i><i class="mark s-merged" title="land-handoffs-t04: Merged"></i><i class="mark s-merged" title="land-handoffs-t05: Merged"></i><i class="mark s-merged" title="land-handoffs-t06: Merged"></i><i class="mark s-merged" title="land-handoffs-t07: Merged"></i><i class="mark s-merged" title="land-handoffs-t08: Merged"></i><i class="mark s-failed" title="land-handoffs-t09: Failed"></i></span><span class="num">8 of 9</span><span class="num cost">$35.81</span><a class="btn btn-quiet go" href="run.html" title="factory run land-handoffs">Run</a></summary>
+  <ul class="tasks"></ul></details>
+  <details id="plan-security-review" open><summary class="plan"><b>security-review</b><span class="strip" role="img" aria-label="4 merged, 1 PR open, 2 running"><i class="mark s-merged" title="security-review-t01: Merged"></i><i class="mark s-merged" title="security-review-t02: Merged"></i><i class="mark s-merged" title="security-review-t03: Merged"></i><i class="mark s-merged" title="security-review-t04: Merged"></i><i class="mark s-live" title="security-review-t05: Running"></i><i class="mark s-pr" title="security-review-t06: PR open"></i><i class="mark s-live" title="security-review-t07: Running"></i></span><span class="num">4 of 7</span><span class="num cost">$11.38</span><span></span></summary>
+  <ul class="tasks">
+    <li class="task"><i class="mark s-merged"></i><a href="task.html">security-review-t01</a><span class="goal" title="Security findings are parsed, validated and bounded">Security findings are parsed, validated and bounded</span><span class="soft">Merged</span><span class="num cost">$1.20</span></li>
+    <li class="task"><i class="mark s-merged"></i><a href="task.html">security-review-t02</a><span class="goal" title="Gates for secrets and guarded paths">Gates for secrets and guarded paths</span><span class="soft">Merged</span><span class="num cost">$1.60</span></li>
+    <li class="task"><i class="mark s-merged"></i><a href="task.html">security-review-t03</a><span class="goal" title="Repository guidance comes from the main checkout, not the change">Repository guidance comes from the main checkout, not the change</span><span class="soft">Merged</span><span class="num cost">$1.05</span></li>
+    <li class="task"><i class="mark s-merged"></i><a href="task.html">security-review-t04</a><span class="goal" title="The security step’s prompt and verdict">The security step’s prompt and verdict</span><span class="soft">Merged</span><span class="num cost">$0.44</span></li>
+    <li class="task"><i class="mark s-live"></i><a href="task.html">security-review-t05</a><span class="goal" title="A flow can have security steps, which run among its review steps and gates">A flow can have security steps, which run among its review steps and gates</span><span class="soft">Running</span><span class="num cost">$6.14</span></li>
+    <li class="task"><i class="mark s-pr"></i><a href="task.html">security-review-t06</a><span class="goal" title="A secure flow template, and security runs in its checks">A secure flow template, and security runs in its checks</span><span class="soft">PR open</span><span class="num cost">$0.61</span></li>
+    <li class="task"><i class="mark s-live"></i><a href="task.html">security-review-t07</a><span class="goal" title="The docs, the shipped config and the skills describe security steps">The docs, the shipped config and the skills describe security steps</span><span class="soft">Running</span><span class="num cost">$0.34</span></li>
+  </ul></details>
+  <details id="plan-tag-gate"><summary class="plan"><b>tag-gate</b><span class="strip" role="img" aria-label="1 merged, 1 failed, 4 waiting"><i class="mark s-merged" title="tag-gate-t01: Merged"></i><i class="mark s-failed" title="tag-gate-t02: Failed"></i><i class="mark s-waiting" title="tag-gate-t03: Waiting"></i><i class="mark s-waiting" title="tag-gate-t04: Waiting"></i><i class="mark s-waiting" title="tag-gate-t05: Waiting"></i><i class="mark s-waiting" title="tag-gate-t06: Waiting"></i></span><span class="num">1 of 6</span><span class="num cost">$5.03</span><a class="btn btn-quiet go" href="run.html" title="factory run tag-gate">Run</a></summary>
+  <ul class="tasks"></ul></details>
+  <details id="plan-thought-timeline"><summary class="plan"><b>thought-timeline</b><span class="strip" role="img" aria-label="1 merged, 1 ready, 1 waiting"><i class="mark s-merged" title="thought-timeline-t01: Merged"></i><i class="mark s-ready" title="thought-timeline-t02: Ready"></i><i class="mark s-waiting" title="thought-timeline-t03: Waiting"></i></span><span class="num">1 of 3</span><span class="num cost">$1.37</span><a class="btn btn-quiet go" href="run.html" title="factory run thought-timeline">Run</a></summary>
+  <ul class="tasks"></ul></details>
+  <details id="plan-web-tools"><summary class="plan"><b>web-tools</b><span class="strip" role="img" aria-label="1 ready, 5 waiting"><i class="mark s-ready" title="web-tools-t01: Ready"></i><i class="mark s-waiting" title="web-tools-t02: Waiting"></i><i class="mark s-waiting" title="web-tools-t03: Waiting"></i><i class="mark s-waiting" title="web-tools-t04: Waiting"></i><i class="mark s-waiting" title="web-tools-t05: Waiting"></i><i class="mark s-waiting" title="web-tools-t06: Waiting"></i></span><span class="num">0 of 6</span><span class="num cost"></span><a class="btn btn-quiet go" href="run.html" title="factory run web-tools">Run</a></summary>
+  <ul class="tasks"></ul></details>
+  <details id="plan-wiki"><summary class="plan"><b>wiki</b><span class="strip" role="img" aria-label="7 waiting"><i class="mark s-waiting" title="wiki-t01: Waiting"></i><i class="mark s-waiting" title="wiki-t02: Waiting"></i><i class="mark s-waiting" title="wiki-t03: Waiting"></i><i class="mark s-waiting" title="wiki-t04: Waiting"></i><i class="mark s-waiting" title="wiki-t05: Waiting"></i><i class="mark s-waiting" title="wiki-t06: Waiting"></i><i class="mark s-waiting" title="wiki-t07: Waiting"></i></span><span class="num">0 of 7</span><span class="num cost"></span><span></span></summary>
+  <ul class="tasks"></ul></details>
+</div>
+</section>
 
-    <details class="plan" id="plan-measure" open>
-      <summary>
-        <span class="plan-name">measure</span>
-        <span class="strip" role="img" aria-label="1 running, 3 waiting">
-          <i class="s-live"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i>
-        </span>
-        <span class="plan-counts">0 of 4 merged, 1 running, 3 waiting</span>
-        <span class="plan-end"><a class="btn btn-quiet" href="plan.html">Read the plan</a><span class="num">$0.57</span><a class="btn" href="run.html">Run plan</a></span>
-      </summary>
-      <ul class="rows">
-        <li class="row">
-          <span class="status s-live"><i class="mark"></i>Building</span>
-          <a class="id" href="task.html">measure-t01</a>
-          <div class="what"><div class="goal">Every agent run records a prompt version: a hash of its system prompt without the contract and the date</div></div>
-          <div class="end"><span class="num quiet builds">1 build</span><span class="num cost">$0.57</span></div>
-        </li>
-        <li class="row">
-          <span class="status s-waiting"><i class="mark"></i>Waiting</span>
-          <a class="id" href="task.html">measure-t02</a>
-          <div class="what"><div class="goal">Refresh records whether you changed a pull request before merging it</div><div class="why">waits for measure-t01</div></div>
-          <div class="end"><span class="num quiet builds"></span><span class="num cost"></span></div>
-        </li>
-      </ul>
-    </details>
-
-    <details class="plan" id="plan-agent-flows">
-      <summary>
-        <span class="plan-name">agent-flows</span>
-        <span class="strip" role="img" aria-label="4 merged, 1 PR open">
-          <i class="s-merged"></i><i class="s-merged"></i><i class="s-merged"></i><i class="s-merged"></i><i class="s-pr"></i>
-        </span>
-        <span class="plan-counts">4 of 5 merged, 1 PR open</span>
-        <span class="plan-end"><a class="btn btn-quiet" href="plan.html">Read the plan</a><span class="num">$10.78</span></span>
-      </summary>
-    </details>
-
-    <details class="plan" id="plan-example">
-      <summary>
-        <span class="plan-name">example</span>
-        <span class="strip" role="img" aria-label="1 ready"><i class="s-ready"></i></span>
-        <span class="plan-counts">0 of 1 merged, 1 ready</span>
-        <span class="plan-end"><a class="btn btn-quiet" href="plan.html">Read the plan</a><span class="num"></span><a class="btn" href="run.html">Run plan</a></span>
-      </summary>
-    </details>
-
-    <details class="plan" id="plan-strict-flow">
-      <summary>
-        <span class="plan-name">strict-flow</span>
-        <span class="strip" role="img" aria-label="9 waiting">
-          <i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i>
-        </span>
-        <span class="plan-counts">0 of 9 merged, 9 waiting</span>
-        <span class="plan-end"><a class="btn btn-quiet" href="plan.html">Read the plan</a><span class="num"></span></span>
-      </summary>
-    </details>
-
-    <details class="plan" id="plan-wiki">
-      <summary>
-        <span class="plan-name">wiki</span>
-        <span class="strip" role="img" aria-label="1 on hold, 6 waiting">
-          <i class="s-held"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i><i class="s-waiting"></i>
-        </span>
-        <span class="plan-counts">0 of 7 merged, 1 on hold, 6 waiting</span>
-        <span class="plan-end"><a class="btn btn-quiet" href="plan.html">Read the plan</a><span class="num"></span></span>
-      </summary>
-    </details>
-
-    <details class="finished" id="finished">
-      <summary>1 finished plan</summary>
-      <details class="plan" id="plan-pr-review-rework">
-        <summary>
-          <span class="plan-name">pr-review-rework</span>
-          <span class="strip" role="img" aria-label="5 merged">
-            <i class="s-merged"></i><i class="s-merged"></i><i class="s-merged"></i><i class="s-merged"></i><i class="s-merged"></i>
-          </span>
-          <span class="plan-counts">5 of 5 merged</span>
-          <span class="plan-end"><a class="btn btn-quiet" href="plan.html">Read the plan</a><span class="num">$2.59</span></span>
-        </summary>
-      </details>
-    </details>
-  </section>
-
-  <footer class="foot">
-    <span>factory web 0.1.0</span>
-    <span>127.0.0.1:8765, this machine only</span>
-    <span>state in ~/.local/share/factory/software-factory</span>
-  </footer>
+<footer class="foot">factory 0.1.0, board in ~/.local/share/factory/software-factory</footer>
 </main>
-
-<div class="banner" hidden>Can't reach factory web. Retrying.</div>
 </body>
 </html>

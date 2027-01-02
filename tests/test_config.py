@@ -7,6 +7,7 @@ import pytest
 from factory import config as C
 from factory.agents import project_rules
 from factory.contracts import discover_plans
+from factory.tools import PathGuard
 from conftest import plan_text
 
 
@@ -76,6 +77,14 @@ def test_project_rules_describe_the_configured_gates():
     assert "`make test`" in rules
 
 
+def test_the_testers_rules_leave_the_session_log_to_the_builder():
+    cfg = C.parse({"session_log": "docs/sessions"})
+    tester = project_rules(cfg, tester=True)
+    assert "Add a session log entry" not in tester
+    assert "The builder writes this task's session log entry under `docs/sessions/`" in tester
+    assert "Add a session log entry" in project_rules(cfg)
+
+
 def test_trunk_and_land_are_read_with_their_defaults():
     cfg = C.parse({})
     assert cfg.trunk is None and cfg.land is None
@@ -120,5 +129,123 @@ def test_land_is_a_role_for_models_and_max_steps():
     assert "land" in C.ROLES
     assert C.parse({"models": {"land": "openrouter:z-ai/glm-5.3"}}).models == {"land": "openrouter:z-ai/glm-5.3"}
     assert C.parse({"max_steps": {"land": 3}}).max_steps == {"land": 3}
-    with pytest.raises(C.ConfigError, match=r"unknown role\(s\) pilot \(roles: .*\bland\b\)"):
+    with pytest.raises(C.ConfigError, match=r"unknown role\(s\) pilot \(roles: .*\bland\b[),]"):
         C.parse({"models": {"pilot": "x"}})
+
+
+def test_ingest_is_a_role_for_models_and_max_steps():
+    """The knowledge crew's ingester is a role the config can set a model and a step limit for."""
+    assert "ingest" in C.ROLES
+    assert C.parse({"models": {"ingest": "openrouter:z-ai/glm-5.3"}}).models == {"ingest": "openrouter:z-ai/glm-5.3"}
+    assert C.parse({"max_steps": {"ingest": 6}}).max_steps == {"ingest": 6}
+    with pytest.raises(C.ConfigError, match=r"unknown role\(s\) pilot \(roles: .*\bingest\b[),]"):
+        C.parse({"models": {"pilot": "x"}})
+
+
+def test_plan_flows_name_a_known_flow_for_a_plan():
+    """`plan_flows` maps a plan name (the plan file's stem, what `factory run PLAN` takes) to the flow
+    its tasks run on. Every value must name a flow the config defines."""
+    assert C.parse({}).plan_flows == {}                     # empty by default: `flow` stays the fallback
+    cfg = C.parse({"flow": "default", "flows": {"default": ["build", "review"],
+                                               "strict": ["build", "review", "verify"]},
+                   "plan_flows": {"demo": "strict", "other": "default"}})
+    assert cfg.plan_flows == {"demo": "strict", "other": "default"}
+
+    # a flow the config doesn't define is refused, listing only the configured flows in sorted order
+    with pytest.raises(C.ConfigError) as e:
+        C.parse({"flow": "zeal", "flows": {"zeal": ["build", "review"]},
+                 "plan_flows": {"demo": "nope"}})
+    assert str(e.value) == "plan_flows.demo: unknown flow nope (flows: zeal)"
+
+    for bad in (["demo"], "demo", {"demo": None}, {"demo": ["strict"]}, {"demo": 3}):
+        with pytest.raises(C.ConfigError, match="plan_flows must map plan names to flow names"):
+            C.parse({"plan_flows": bad})
+
+    # flow_for: an override beats plan_flows, plan_flows beats the config's `flow`
+    cfg = C.parse({"flow": "lean", "flows": {"lean": ["build", "review"], "strict": ["build", "review"]},
+                   "plan_flows": {"demo": "strict"}})
+    assert cfg.flow_for("demo") is cfg.flows["strict"]        # the plan's flow
+    assert cfg.flow_for("elsewhere") is cfg.flows["lean"]     # an unnamed plan: the config's `flow`
+    assert cfg.flow_for("demo", "lean") is cfg.flows["lean"]  # the override wins
+    with pytest.raises(C.ConfigError) as e:
+        cfg.flow_for("demo", "nope")
+    assert str(e.value) == "unknown flow nope (flows: lean, strict)"
+
+
+def test_factory_config_shows_plan_flows(repo, home, monkeypatch, capsys):
+    from factory.cli import main
+
+    monkeypatch.chdir(repo)
+    assert main(["config"]) == 0
+    assert "plan_flows: {}" in capsys.readouterr().out       # the default: no plan names a flow
+    (repo / ".factory/config.yaml").write_text("plan_flows:\n  demo: default\n")
+    assert main(["config"]) == 0
+    out = capsys.readouterr().out
+    assert "plan_flows:" in out and "demo: default" in out and "plan_flows: {}" not in out
+    assert "flow: default" in out                            # the fallback, the flow in effect, printed
+
+
+def test_dependency_sources_expand_root_and_globs(tmp_path):
+    """`dependency_sources` entries may start with `{root}` (the main checkout) and contain `*`
+    globs: each glob expands to the existing directories that match, so
+    `{root}/.venv/lib/python*/site-packages` reaches the checkout's installed packages, and the
+    file tools read them by absolute path as today. `~` keeps expanding against home."""
+    packages = tmp_path / ".venv/lib/python3.13/site-packages"
+    (packages / "example").mkdir(parents=True)
+    (packages / "example/__init__.py").write_text("name = 'example'\n")
+    (tmp_path / ".venv/lib/python3.12/site-packages").mkdir(parents=True)   # a previous minor
+    (tmp_path / "vendor/dep").mkdir(parents=True)
+    cfg = C.parse({"dependency_sources": ["{root}/.venv/lib/python*/site-packages",
+                                          "{root}/vendor", "~/.cargo/registry/src"]})
+
+    dirs = cfg.dependency_dirs(root=tmp_path)
+    assert packages in dirs and (tmp_path / ".venv/lib/python3.12/site-packages") in dirs
+    assert (tmp_path / "vendor") in dirs
+    assert not any("{" in str(d) for d in dirs)                    # `{root}` never leaks through
+    assert C.parse({"dependency_sources": ["{root}/nowhere*/deps"]}).dependency_dirs(root=tmp_path) == ()
+
+    home = tmp_path / "home"
+    assert (home / ".cargo/registry/src") in cfg.dependency_dirs(home=home, root=tmp_path)
+    assert cfg.dependency_dirs(home=home, root=tmp_path) == cfg.dependency_dirs(root=tmp_path)
+
+    guard = PathGuard(tmp_path, cfg.dependency_dirs(root=tmp_path))     # the file tools, as today
+    assert guard.readable(str(packages / "example/__init__.py")) == (packages / "example/__init__.py")
+    with pytest.raises(PermissionError):        # nothing outside the worktree and the sources
+        guard.readable("/opt/factory/example/__init__.py")
+
+
+def test_wiki_is_an_optional_directory_key(tmp_path):
+    """`wiki` (wiki-t01) names the directory the knowledge crew keeps, repository-relative and
+    unset — off — by default: a project without it never gets a wiki."""
+    assert C.parse({}).wiki is None and C.parse({"session_log": "docs/sessions"}).wiki is None
+    assert C.parse({"wiki": "docs/wiki"}).wiki == "docs/wiki"
+    (tmp_path / ".factory").mkdir()
+    (tmp_path / ".factory/config.yaml").write_text("wiki: notes/wiki\n")
+    assert C.load(tmp_path).wiki == "notes/wiki"
+
+
+def test_project_rules_name_sources_and_the_interpreter(tmp_path):
+    """The project rules list the dependency source directories that exist under the main
+    checkout, and a step with `shell: readonly` names the checkout's interpreter
+    `{root}/.venv/bin/python` when it exists, with an example of reading a package's
+    documentation through it. Without a shell, or without the interpreter, they name no
+    interpreter."""
+    packages = tmp_path / ".venv/lib/python3.13/site-packages"
+    packages.mkdir(parents=True)
+    (tmp_path / "vendor/dep").mkdir(parents=True)
+    interpreter = tmp_path / ".venv/bin/python"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text("#!/bin/sh\n")
+    cfg = C.parse({"dependency_sources": ["{root}/.venv/lib/python*/site-packages",
+                                          "{root}/vendor", "/opt/vendor", "{root}/absent-dir"]})
+
+    rules = project_rules(cfg, root=tmp_path, shell=True)
+    assert str(packages) in rules and str(tmp_path / "vendor") in rules    # the sources that exist
+    assert "/opt/vendor" not in rules and "{root}/absent-dir" not in rules # the others aren't listed
+    assert str(interpreter) in rules                                        # the checkout's interpreter
+    assert "python -c" in rules and "import" in rules and "help(" in rules  # with its doc example
+
+    plain = project_rules(cfg, root=tmp_path)                 # a step without a shell: no interpreter
+    assert str(packages) in plain and ".venv/bin/python" not in plain
+    missing = project_rules(C.parse({"dependency_sources": []}), root=tmp_path, shell=True)
+    assert ".venv/bin/python" not in missing                  # no interpreter: nothing named either

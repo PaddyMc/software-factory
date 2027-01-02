@@ -3,10 +3,11 @@
 import os
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
-from factory import github
+from factory import claims, github
 from factory.cli import main
 from factory.pipeline import git as factory_git
 from factory.sandbox import make
@@ -56,6 +57,38 @@ def test_a_token_leaves_other_remotes_alone(repo, monkeypatch):
     factory_git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")      # the local bare origin
     factory_git(repo, "fetch", "-q", "origin", "main")
     assert factory_git(repo, "rev-parse", "origin/main") == git(repo, "rev-parse", "HEAD")
+
+
+def test_claim_git_network_calls_use_the_token(tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "s3cret-token")
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if command[0] == "gh":
+            return subprocess.CompletedProcess(command, 1, "", "Draft pull requests are not supported here")
+        if "cat-file" in command:
+            return subprocess.CompletedProcess(command, 1, "", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def output(command, **kwargs):
+        if "rev-parse" in command:
+            return "a-tree\n"
+        if "commit-tree" in command:
+            return "c" * 40 + "\n"
+        return "not a claim\n"                 # the fetched head needs no committer-time lookup
+
+    monkeypatch.setattr(claims.subprocess, "run", run)
+    monkeypatch.setattr(claims.subprocess, "check_output", output)
+    task = SimpleNamespace(id="demo-t01", goal="Add the greeting module")
+    assert claims.create(tmp_path, tmp_path / "home", task, "main", "a" * 40) is None
+    assert not claims._recent_claim(tmp_path, "origin", "factory/demo-t01", "b" * 40, task.id)
+
+    operations = ("ls-remote", "fetch", "push")
+    network = [c for c in commands if c[0] == "git" and any(op in c for op in operations)]
+    assert [next(op for op in operations if op in c) for c in network] == ["ls-remote", "push", "push", "fetch"]
+    options = github.git_options(os.environ)
+    assert all(c[1:1 + len(options)] == options for c in network)
 
 
 def test_factory_config_names_the_github_identity(repo, home, monkeypatch, capsys):

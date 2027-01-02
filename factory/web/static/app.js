@@ -7,6 +7,7 @@
   const banner = document.querySelector(".banner");
   let timer = null;
   let refreshing = false;
+  let polling = true;
 
   function clock(date) {
     return [date.getHours(), date.getMinutes(), date.getSeconds()]
@@ -120,12 +121,19 @@
       position: pre.scrollTop,
       following: pre.scrollHeight - pre.clientHeight - pre.scrollTop <= 2,
     }));
-    return {details, logs};
+    const drafts = new Map();
+    main.querySelectorAll("textarea[id]").forEach((textarea) => {
+      drafts.set(textarea.id, textarea.value);
+    });
+    return {details, logs, drafts};
   }
 
   function restore(state) {
     main.querySelectorAll("details[id]").forEach((detail) => {
       if (state.details.has(detail.id)) detail.open = state.details.get(detail.id);
+    });
+    main.querySelectorAll("textarea[id]").forEach((textarea) => {
+      if (state.drafts.has(textarea.id)) textarea.value = state.drafts.get(textarea.id);
     });
     [...main.querySelectorAll("pre[data-follow]")].forEach((pre, index) => {
       const old = state.logs[index];
@@ -136,7 +144,7 @@
 
   function schedule(seconds) {
     window.clearTimeout(timer);
-    if (!document.hidden) timer = window.setTimeout(() => refresh(seconds), seconds * 1000);
+    if (polling && !document.hidden) timer = window.setTimeout(() => refresh(seconds), seconds * 1000);
   }
 
   async function refresh(seconds) {
@@ -160,6 +168,18 @@
       if (editing()) return;
       const state = snapshot();
       main.replaceChildren(...replacement.childNodes);
+      const lights = document.querySelector(".lights");
+      const nextLights = page.querySelector(".lights");
+      if (lights && nextLights) lights.replaceChildren(...nextLights.childNodes);
+      document.title = page.title;
+      const nextSeconds = Number.parseFloat(replacement.dataset.refresh);
+      if (Number.isFinite(nextSeconds) && nextSeconds > 0) {
+        seconds = nextSeconds;
+        main.dataset.refresh = replacement.dataset.refresh;
+      } else {
+        polling = false;
+        main.removeAttribute("data-refresh");
+      }
       restore(state);
       formatTimes(main);
       setupCopy(main);
@@ -171,6 +191,36 @@
       schedule(seconds);
     }
   }
+
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-action]");
+    if (!button) return;
+    const form = document.createElement("form");
+    form.method = "post";
+    form.action = button.dataset.action;
+    form.hidden = true;
+    for (const name of ["token", "next"]) {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = button.dataset[name] || "";
+      form.append(input);
+    }
+    document.body.append(form);
+    form.submit();
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    document.querySelectorAll("details.menu[open]").forEach((menu) => {
+      menu.open = false;
+    });
+  });
+  document.addEventListener("click", (event) => {
+    document.querySelectorAll("details.menu[open]").forEach((menu) => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
+  });
 
   formatTimes();
   setupCopy();
@@ -186,7 +236,7 @@
         if (document.hidden) {
           window.clearTimeout(timer);
           indicator("paused", "Paused");
-        } else {
+        } else if (polling) {
           live();
           refresh(seconds);
         }

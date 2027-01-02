@@ -1,0 +1,9 @@
+historical_task: loop-pytest-t01
+base: d2e5876a4f3df2abdfa1990e748d54a7f9fd030d
+reference: d010ab844abdd52a2c14d91fffe682aac5aedd3e
+extraction:
+- factory/
+- tests/
+- pyproject.toml
+- uv.lock
+heldout: 43137e1098a6c45d6a2752d56f72204b9020cdfdacdcd35f37eec0b328696f33

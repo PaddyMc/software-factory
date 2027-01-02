@@ -154,7 +154,7 @@ def test_the_land_role_can_be_configured_overridden_and_printed(repo, monkeypatc
     assert step_limit(flows.Step("land", "land"), C.parse({}), meta) == 40       # else the frontmatter
     for name in ("land", "lander"):          # neither can name a flow step: the lander is not a flow
         with pytest.raises(C.ConfigError, match="reserved"):
-            C.parse({"flows": {"myflow": ["build", {"name": name, "kind": "review"}, "verify"]}})
+            C.parse({"flow": "myflow", "flows": {"myflow": ["build", {"name": name, "kind": "review"}, "verify"]}})
 
     d = repo / ".factory" / "agents"          # a repository's override wins
     d.mkdir()

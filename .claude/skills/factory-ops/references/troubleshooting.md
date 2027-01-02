@@ -27,7 +27,7 @@ Read the evidence before rerunning. A rerun costs money and usually fails the sa
 | `The previous attempt produced no changes` | The builder ended without editing, often at its step limit (`⚠ stopped: step limit` in the log) or believing it was done | `factory transcript TASK --role build`. Narrow the task, or raise `max_steps: {build: …}` in `.factory/config.yaml` |
 | `no progress (same failure twice)` | The same gates failed with identical output on two builds in a row | Read the gate table. Common causes are the next three rows |
 | Gate `verification` or `e2e_tests` "inconclusive", or `tests=0` | The command's filter selects zero tests, which never counts as a pass | Fix the test name or filter in the contract |
-| Gates fail on downloads (a package missing from the cache) | The sandbox is offline | Fetch dependencies on the host (`cargo fetch`, `uv sync`, `npm ci`, …); for tasks that must download, run with `--network-for TASK` (plan) or `--network` (task) |
+| Gates fail on downloads (a package missing from the cache) | The sandbox is offline | Fetch dependencies on the host (`cargo fetch`, `uv sync`, `npm ci`, …); for tasks that must download, run with `--network-for TASK` (plan run or `factory start`), or `--network` (a task, or every task of a plan run or `factory start`) |
 | A tool is "not found" inside the sandbox | It lives under `$HOME`, which is hidden | Add its directory to `sandbox.ro_binds` and `sandbox.path` in `.factory/config.yaml` |
 
 ## Task won't start
@@ -50,6 +50,7 @@ Read the evidence before rerunning. A rerun costs money and usually fails the sa
 | `cannot stack TASK: its open dependencies conflict` | Two open dependency PRs edit the same lines | Merge one of them, refresh, rerun |
 | `TASK: merged; can't tell whether it was changed before merging (…)` | GitHub gave no final head, or fetching the branch and pull ref failed, so no `merge` run was recorded | The task is merged all the same. Inspect the PR by hand if you need to know what changed |
 | Status `conflict`; a stacked PR's diff shows its dependency's changes | A restack hit a conflict (it retargeted the PR to the trunk already), or GitHub reports the PR conflicting | `factory run TASK` resolves it |
+| `TASK: couldn't restack its PR, the next refresh tries again: …` | A fetch or push failed while moving the PR onto its new base; the board is unchanged and the other PRs carried on | Nothing under `factory land --watch` or `factory start`, which retry; otherwise `factory status --refresh`. If it repeats, read the git error it ends with |
 | Sibling PRs of one plan conflict (lockfiles, shared files) | Independent tasks ran in parallel from the same base | Merge one, `factory status --refresh` (the other becomes `conflict`), then `factory run PLAN` |
 | `conflict` resolution `failed` | The builder couldn't reconcile the change, or review or gates rejected the result. The PR still has its old head | `factory show TASK --role resolve`; run the task again to rebuild it from scratch |
 | A conflicting PR stays `pr_open` after refresh | GitHub hadn't computed `mergeable` yet (`UNKNOWN`) | Refresh again in a minute |

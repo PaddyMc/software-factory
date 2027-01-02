@@ -1,0 +1,16 @@
+name: notes
+plans: ["docs/plans/*.md"]
+trunk: dev
+land:
+  release: main
+  method: squash
+  require_checks: true
+  max_holds: 1
+  max_fixes: 1
+test_paths: ["tests/**"]
+session_log: null
+e2e: null
+unit_tests:
+  - python3 -m unittest discover -q -s tests -t .
+  - node --test tests/*.test.mjs
+dependency_sources: []

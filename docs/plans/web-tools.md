@@ -1,6 +1,6 @@
 # Plan: Web and local tools for agents
 
-**Status:** Planned (2026-11-18). Workstream scoped; awaiting kickoff: t01 waits for `security-review-t06`, the last task in the slot before it to change `factory/agents.py`, `flows.py` and `config.py`. Roadmap: [NEXT.md item 22](../../NEXT.md#22-agents-cant-look-anything-up).
+**Status:** Planned (2026-11-18). Workstream scoped; awaiting kickoff: t01 waits for `security-review-t06`, the last task in the slot before it to change `factory/agents.py`, `flows.py` and `config.py`. It also waits for [run-output](run-output.md)'s `run-output-t01`, which changes `factory/tools.py` first. Roadmap: [NEXT.md item 22](../../NEXT.md#22-agents-cant-look-anything-up).
 
 ---
 
@@ -16,7 +16,7 @@
 | Which steps may set `web` | **Plan, test and build.** Review, verify and gates never: they judge the change against the repository and the contract |
 | Local tools | **Both.** A plan step can set `shell: readonly` for a sandboxed shell whose worktree is read-only. `dependency_sources` gains `{root}` and globs, so the main checkout's installed Python packages can be read as version-exact docs |
 | Answer leakage | **The repository's own remote is always blocked.** Fetches of its GitHub pages, API, raw files and archives are refused, and search results pointing at them are dropped, so an agent can't read a merged answer. The web rules in the system prompt forbid looking for this task's solution |
-| Sequencing | **After [security-review](security-review.md), before [wiki](wiki.md).** t01 depends on `security-review-t06`; the bench task waits for `evals-t07` and the trial for `evals-t09`; `wiki-t01` now also waits for t03 and `wiki-t07` for t05 |
+| Sequencing | **After [security-review](security-review.md), before [wiki](wiki.md).** t01 depends on `security-review-t06` and on [run-output](run-output.md)'s `run-output-t01`; the bench task waits for `evals-t07` and the trial for `evals-t09`; `wiki-t01` now also waits for t03 and `wiki-t07` for t05 |
 
 ### Milestones
 
@@ -51,6 +51,7 @@
     - "factory/tools.py"
   depends_on:
     - security-review-t06
+    - run-output-t01
   non_goals:
     - "Search (web-tools-t02), or network access for sandboxed commands: the sandbox stays offline"
     - "Turning web on in any built-in flow or in this repository's .factory/config.yaml"
@@ -363,6 +364,7 @@ A variant replaces strict only if its solved comparison is `better`, or `inconcl
   - [security-review](security-review.md): t01 waits for `security-review-t06`, its last task changing `agents.py`, `flows.py`, `config.py` and `cli.py`, and t05 for `security-review-t07`, which edits the same docs. Its guidance isolation matters here too: web content never reaches the reviewer's prompt.
   - [evals](evals.md): t04 waits for `evals-t07`, whose fingerprints it extends, t05 for `evals-t08`, and the trial (t06) for `evals-t09`'s mined suite and baseline.
   - [flow-tuning](flow-tuning.md), through security-review: candidates' build steps can set `web` too.
+  - [run-output](run-output.md): t01 waits for `run-output-t01`, which changes `run` and `git_diff` in `factory/tools.py` first. `web_fetch`'s read-on line should match its marker's wording.
 - **Required by:** [wiki](wiki.md): `wiki-t01` now waits for t03 and `wiki-t07` for t05, since wiki changes the same `agents.py`, `config.py` and docs. Its out-of-scope web search during lint can use `web_search` later.
 - **Related:** [factory-spec](factory-spec.md)'s chapter on authority and isolation describes the sandbox's network; once this plan lands, it should add the web tools and their refusals.
 

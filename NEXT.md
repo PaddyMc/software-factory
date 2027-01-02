@@ -1,6 +1,6 @@
 # Factory: what's next
 
-Gaps found by comparing the factory with similar projects (2026-10-31). This list is not backlog: executable work is a task contract in a repository's plans. Smaller known limitations (the reviewer runs before the gates, context cost, the builder re-exploring what the planner read, two boards running one task) are in the [Known limitations](docs/architecture.md#known-limitations-and-next-steps).
+Gaps found by comparing the factory with similar projects (2026-10-31). This list is not backlog: executable work is a task contract in a repository's plans. Smaller known limitations (the reviewer runs before the gates, context cost, the builder re-exploring what the planner read, runs staying unclaimed where draft PRs are disabled) are in the [Known limitations](docs/architecture.md#known-limitations-and-next-steps).
 
 | # | Gap | Effort | Depends on |
 |---|---|---|---|
@@ -8,9 +8,9 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | Act on human PR review comments. Done: [Review comments](docs/architecture.md#review-comments) | — | — |
 | ✓ | The builder writes the test that judges it. Done: [The strict flow](docs/architecture.md#the-strict-flow); the without-change gate and holdout tests stay open | — | — |
 | ✓ | Nothing measures the factory itself. Done: `factory stats` ([Measuring the factory](docs/architecture.md#measuring-the-factory)) and `factory bench` ([Evaluating flows](docs/architecture.md#evaluating-flows-factory-bench)) | — | — |
-| 4 | Learn from feedback. Planned as a knowledge crew: [wiki](docs/plans/wiki.md) | medium | 1, 3 |
-| 5 | Steer a running agent. Planned: [steer](docs/plans/steer.md) | small | flow-tuning |
-| 6 | Runs need this machine | large | a shared board |
+| ✓ | 4. Learn from feedback. Done through [the knowledge crew](docs/architecture.md#the-knowledge-crew): merged tasks and code feed the wiki, and its index and role pages reach task agents | — | — |
+| ✓ | Steer a running agent. Done: [Steering a run](docs/architecture.md#steering-a-run) | — | — |
+| 6 | Runs need this machine. Several boxes can share one backlog through [claims](docs/architecture.md#claims); a **shared board** for one live view of every box stays open | large | — |
 | ✓ | Reshape the agent flow. Done: [Agent flows](docs/architecture.md#agent-flows) | — | — |
 | ✓ | Compare flows and setups. Done: [Evaluating flows (factory bench)](docs/architecture.md#evaluating-flows-factory-bench) | — | — |
 | ✓ | The steps of a flow are still the first version's. Done: [The strict flow](docs/architecture.md#the-strict-flow) | — | — |
@@ -20,16 +20,24 @@ Gaps found by comparing the factory with similar projects (2026-10-31). This lis
 | ✓ | You can't tell which factory version is running. Done: [Commands](docs/reference.md#commands) | — | — |
 | ✓ | A review without a verdict costs a rebuild, a task gets one build per attempt, and nothing picks the default flow from data. Done: [Build candidates](docs/architecture.md#build-candidates) | — | — |
 | 15 | Specify the shipped factory for implementers. Planned in [factory-spec](docs/plans/factory-spec.md) | medium | shipped factory |
-| 16 | Nothing reviews a change for security, and a builder can rewrite its reviewer's guidance. Planned: [security-review](docs/plans/security-review.md) | medium | 9, 14 |
+| ✓ | Nothing reviews a change for security, and a builder can rewrite its reviewer's guidance. Done: [Security review](docs/architecture.md#security-review) | — | — |
 | ✓ | Plans can't be read on the web page, and a task doesn't link to the plan that explains it. Done: [The web page](docs/architecture.md#the-web-page) | — | — |
-| 18 | The backlog moves only while someone is at the terminal. Planned: [devbox](docs/plans/devbox.md) | medium | — |
-| 19 | The bench can't rank flows: every variant solves every shipped case, and comparisons have no error bars. Planned: [evals](docs/plans/evals.md) | medium | 8, 14 |
+| ✓ | The backlog moves only while someone is at the terminal. Done: [the worker](docs/architecture.md#the-worker) | — | — |
+| ✓ | The bench can't rank flows: every variant solves every shipped case, and comparisons have no error bars. Done: [evaluating flows](docs/architecture.md#evaluating-flows-factory-bench) and [the goal-loop protocol](docs/goal-loop.md) | — | — |
 | 20 | Follow a task’s agent thoughts across runs and retries in the terminal and web UI. [Thought timeline](docs/plans/thought-timeline.md) | small | 10, 12 (shipped) |
-| 21 | Nothing measures the factory against an outside benchmark, and the SWE-bench Verified target is retired. Planned: [external-evals](docs/plans/external-evals.md) | medium | 19 |
-| 22 | Agents can't look anything up: no web search or page reading, no planner shell, installed Python packages unreadable. Planned: [web-tools](docs/plans/web-tools.md) | medium | 16, 19 |
+| ✓ | 21. Nothing measures the factory against an outside benchmark. Done: [SWE-rebench runbook](docs/swe-rebench.md) prepares, runs, reports, exports and independently re-grades one month on the Docker sandbox | — | 19 |
+| ✓ | 22. Agents can't look anything up. Done: [web access](docs/architecture.md#web-access) ships factory-run search and fetch with refusals, a planner read-only shell and `{root}` dependency-source globs; the `web-tools-t06` bench trial in [web-tools](docs/plans/web-tools.md) remains planned | — | 16, 19 |
 | ✓ | 23. [Land factory PRs on a dev branch](docs/architecture.md#landing-on-the-trunk). Done: `factory land` lands ready PRs while the trunk is green; a stack no longer waits for one merge and one refresh at a time, and a human merges the promotion PR into `main` | — | — |
-| 24 | Building a box for the worker is by hand. Planned: [deploy](docs/plans/deploy.md) | medium | 18 |
+| ✓ | 24. Building a box for the worker is done: `factory deploy` provisions and bootstraps Hetzner. See [Deploying a devbox](docs/architecture.md#deploying-a-devbox) | — | — |
 | 25 | Measure whether configured agents still solve representative tasks within their usual time. [Live agent-loop evaluation](docs/plans/agent-loop-perf.md) | medium | bench, strict-flow (shipped) |
+| ✓ | 26. The factory now [reviews a promotion as a whole](docs/architecture.md#release-review). Done: the read-only releaser reports release notes and PROMOTE/HOLD findings for each reviewed trunk head | — | — |
+| ✓ | 27. [Land fixes what blocks a merge](docs/architecture.md#fixes). Done: `factory land` replays behind PRs without an agent and starts capped background fix flows for conflicts, failing CI and HOLDs; human review requests and cap handoffs stay with a person | — | — |
+| 28 | Agents lose the output `run` cuts: a long command keeps only its last 200 lines, silently, and the rest is gone. Planned: [run-output](docs/plans/run-output.md) | small | — |
+| 29 | Flows are half code, half config: `default` and `strict` are built into the code, so the config doesn't show what a run does. Planned: [flows-config](docs/plans/flows-config.md) | small | — |
+| ✓ | 30 | Find active work and search plans in [compact-status](docs/plans/compact-status.md). Done: [the web page](docs/architecture.md#the-web-page) starts every plan closed with progress and actions visible and links to searchable Plans; [factory status](docs/reference.md#commands) is compact by default, with `-v` or a named plan for the full listing. | small | 10, 17, 18 (shipped) |
+| ✓ | 31. [Nothing checks a release end to end with real models](docs/architecture.md#the-tag-gate) | Done: [The tag gate](docs/architecture.md#the-tag-gate) — real models build, land and promote the three-task notes project, then hidden checks run on the promoted head | — | — |
+| ✓ | 32 | Land doesn't say what it needs from you. Done: [Shared land state](docs/architecture.md#shared-land-state) records each handoff and its next step for the terminal, web page and every machine running land ([plan](docs/plans/land-handoffs.md)) | — | — |
+| 33 | `factory status` and `factory web` are hard to read, repeat themselves, and disagree about what needs you. Planned: [polish](docs/plans/polish.md) | medium | 20 (`thought-timeline-t03`), 32 (shipped) |
 
 ## 1. Act on human PR review comments
 
@@ -103,6 +111,8 @@ Later, holdout tests could be written at plan time by `/plan-workstream` and kep
 - Task agents get `index.md` and their role page from the base commit, and read other pages on demand.
 - `factory wiki ingest` and `factory wiki lint` are run by hand. Measure's prompt versions show the effect in `factory stats`.
 
+**Done through the knowledge crew.** The schema and deterministic check (`wiki-t01`), base-commit reading and `wiki_untouched` (`wiki-t02`), ingester and wiki reviewer (`wiki-t03`), ingest command and standing PR (`wiki-t04`), linter (`wiki-t05`), and lint command and status (`wiki-t06`) are shipped; `wiki-t07` supplies the operator and contributor documentation. See [The knowledge crew](docs/architecture.md#the-knowledge-crew).
+
 ## 5. Steer a running agent
 
 **Gap.** You can watch a run (`top`, `logs -f`) or stop it, but you can't redirect a builder that's heading the wrong way.
@@ -111,7 +121,7 @@ Later, holdout tests could be written at plan time by `/plan-workstream` and kep
 
 **Sketch.** `factory say TASK "…"` appends to `$FACTORY_HOME/inbox/TASK`. A `before_model` middleware in `agents.py` drains the inbox into a `HumanMessage` on the agent's next step and records it in the transcript. The message goes to whichever role is running. It's cheap to build, and it doesn't touch the pipeline.
 
-**Plan.** [docs/plans/steer.md](docs/plans/steer.md) (planned 2026-11-18, tasks `steer-t01`…`t05`, after `flow-tuning-t04`). Decisions the plan locked differ from this sketch:
+**Plan.** Landed: [Steering a run](docs/architecture.md#steering-a-run), from [docs/plans/steer.md](docs/plans/steer.md) (planned 2026-11-18, tasks `steer-t01`…`t05`, after `flow-tuning-t04`). Decisions the plan locked differ from this sketch:
 - Messages live on the board, in a `messages` table tied to the run, not in an inbox file, so `factory show`, the web page and the PR body can read them.
 - The running agent keeps a message in its conversation, and every later agent in the run gets the run's messages in its task message. Messages end with the run.
 - A message is guidance only: the contract still decides scope. The reviewer reports work a message asked for outside the contract without blocking on it, and the PR body lists the messages.
@@ -123,7 +133,7 @@ Later, holdout tests could be written at plan time by `/plan-workstream` and kep
 
 **Sketch.** First, a shared board: state in a server database (Postgres, say) instead of the local SQLite file, so agents run on a cloud box while you watch from the laptop. Keep the offline bubblewrap sandbox. The box needs dependencies fetched ahead of time, since the sandbox is offline, and its own `gh` login. Lowest priority: local runs are a deliberate trade for the offline sandbox.
 
-[Item 18](#18-run-the-backlog-unattended) covers the part that needs neither a shared board nor hosted workspaces: long-running workers on one or more remote boxes, watched with `factory web` over `ssh -L`. Each run claims its task with a draft PR, so several boards can share one backlog through GitHub. The shared board stays open for one live view of every box and one budget across them.
+[Item 18](#18-run-the-backlog-unattended) covers the part that needs neither a shared board nor hosted workspaces: long-running workers on one or more remote boxes, watched with `factory web` over `ssh -L`. Each run claims its task with a draft PR, so several boxes can share one backlog through claims. The shared board stays open for one live view of every box and one budget across them.
 
 ## 7. Reshape the agent flow
 
@@ -224,11 +234,11 @@ The [factory-spec plan](docs/plans/factory-spec.md) covers the behavior shipped 
 - No gate catches an added credential, or an edit to CI, `.factory/`, skills, guidance or lockfiles. After merge, those run with the repository's secrets or steer later agents.
 - `_repo_guidance` (`factory/agents.py:153`) reads AGENTS.md from the task worktree, so a builder can rewrite its own reviewer's system prompt. That breaks the Policy's "settings come from the main checkout".
 
-**Plan.** [docs/plans/security-review.md](docs/plans/security-review.md) (planned 2026-11-17, tasks `security-review-t01`…`t07`, after [strict-flow](docs/plans/strict-flow.md) and [flow-tuning](docs/plans/flow-tuning.md), before [wiki](docs/plans/wiki.md)):
+**Done.** [Security review](docs/architecture.md#security-review), from [docs/plans/security-review.md](docs/plans/security-review.md) (tasks `security-review-t01`…`t07`):
 - Guidance comes from the main checkout, as the config and prompt overrides do.
 - `security:` in `.factory/config.yaml` turns on two gates. `secrets` fails on credential-shaped strings in added lines. `guarded_paths` fails on changes to CI, `.factory/`, skills, guidance, lockfiles and configured globs that the contract doesn't name.
-- A `security` step kind ships with its own prompt, the repository's threat model, and a verdict the factory computes from its findings. Only critical or high findings with high confidence and an exploit block, and the builder gets only those. The rest go to a visible Security section in the PR.
-- A built-in flow, `secure`, is gates-first plus a security step. A command that reviews any ref or PR, and a crew that audits the existing codebase, are out of scope.
+- A `security` step kind ships with its own prompt, the repository's threat model, and a verdict the factory computes from its findings. The verdict blocks only on critical or high findings with high confidence and a stated exploit; the builder gets only those findings. The rest go to a visible Security section in the PR.
+- The config template offers `secure`, a configured gates-first flow plus a security step. A command that reviews any ref or PR, and a crew that audits the existing codebase, remain out of scope.
 
 ## 17. Read plans in the web page
 
@@ -241,6 +251,8 @@ The [factory-spec plan](docs/plans/factory-spec.md) covers the behavior shipped 
 - Board cards, task breadcrumbs and spec refs link into the plan pages.
 
 ## 18. Run the backlog unattended
+
+**Done.** [The worker](docs/architecture.md#the-worker) polls every selected plan, enforces each box's daily budget, retries failures, fast-forwards a clean trunk after draining and restarts for editable factory updates. [Claims](docs/architecture.md#claims) coordinate boards with draft PRs. Keeping the box alive remains the operator's job.
 
 **Gap.** The backlog moves only while someone is at the terminal:
 - `factory run PLAN` runs one plan and ends when nothing more can start. A task whose dependency is in another plan waits until someone reruns its plan.
@@ -275,6 +287,8 @@ The [factory-spec plan](docs/plans/factory-spec.md) covers the behavior shipped 
 - Rates come with intervals clustered by case. Comparisons are case by case, with a verdict for solved rate and one for cost, and print as JSON.
 - For a goal loop: dev and holdout splits, `--screen`, `--baseline` reuse, a ledger with notes, per-cell failure reasons, and docs/goal-loop.md with the protocol.
 
+**Done.** [docs/bench-suite.md](docs/bench-suite.md) has the suite mined from this repository and its first baseline (`evals-t09`, 2027-01-02): `default` and `gates-first` solved the same share of the dev cases at the same cost.
+
 ## 20. Follow a task's agent thoughts
 
 Today an operator opens a separate transcript for each agent run. The [thought timeline](docs/plans/thought-timeline.md) brings every recorded thought for one task into `factory thoughts TASK` and a **Thoughts** link on the task page. Each entry identifies the agent, attempt and turn, shows the tool names or a short reply excerpt, and points to its full transcript. The CLI can follow and the web page refreshes as replies arrive. No current workstream waits on this one.
@@ -288,13 +302,23 @@ Today an operator opens a separate transcript for each agent run. The [thought t
 
 **Seen in.** [SWE-rebench](https://swe-rebench.com/) collects fresh Python tasks from GitHub every month, ships a prebuilt image per task, and scores models on each month's tasks, so the newest month postdates their training.
 
-**Plan.** [docs/plans/external-evals.md](docs/plans/external-evals.md) (planned 2026-11-22, reworked 2026-11-23 to one benchmark, tasks `external-evals-t01`…`t06`, after evals' code tasks). It supersedes the `experiment/swe-bench` plan:
+**Done.** The [SWE-rebench runbook](docs/swe-rebench.md) completes the buildable work (t01–t05) in [docs/plans/external-evals.md](docs/plans/external-evals.md); the first measurement (`external-evals-t06`) remains by hand. The plan (planned 2026-11-22, reworked 2026-11-23 to one benchmark after evals' code tasks) supersedes the `experiment/swe-bench` plan:
 - A Docker sandbox runs every agent command and gate in a case's own image, offline, as the host user, with the image's git history hidden.
 - `factory bench prepare --month` turns one whole month of SWE-rebench into bench cases, and drops any whose gold patch doesn't resolve in the factory's sandbox.
 - A verified cell is graded as SWE-bench grades it: every fail-to-pass and pass-to-pass test must pass. `report` gives resolved out of every task with an interval, and `export` writes SWE-bench predictions for an official re-grade.
 - By hand: strict on the newest month, once.
 
 ## 22. Agents can't look anything up
+
+**Done.** [Web access](docs/architecture.md#web-access) describes the shipped tools and their safety
+rules: a plan, test or build step opts into `web: true`, the factory makes the requests while the
+sandbox stays offline, and every fetch checks the address, the repository remote, the allow and
+block lists, the content type and the size. [Configure a project](docs/reference.md#configure-a-project)
+documents `web`, `shell: readonly`, and `dependency_sources` with `{root}` and globs;
+[SearXNG setup](docs/reference.md#searxng-setup) covers the keyless search backend, and the
+[factory-ops skill](factory/templates/skills/factory-ops/SKILL.md) covers turning web on and reading
+a task's requests. The remaining work is the `web-tools-t06` bench trial in
+[docs/plans/web-tools.md](docs/plans/web-tools.md).
 
 **Gap.** Agents can't consult documentation:
 - No web tools. The sandbox is offline unless `--network` opens it, and then every step and gate of the task can reach any host. There is no search, no safe page reading, and no way to give one step access without the others.
@@ -322,9 +346,11 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 
 ## 24. Deploy a devbox
 
-**Gap.** [Item 18](#18-run-the-backlog-unattended)'s worker runs on any box, but building one is by hand: a server, a working bubblewrap, uv and gh, an authenticated gh, the provider key, the repository and a matching factory. Each step can go wrong in a way that shows only hours later, and the easy way to authenticate gh copies a broad personal token onto a server.
+**Done.** `factory deploy` provisions, bootstraps, updates and destroys a Hetzner devbox. See [Deploying a devbox](docs/architecture.md#deploying-a-devbox) for the shipped command, secret handling and operator policy.
 
-**Plan.** [docs/plans/deploy.md](docs/plans/deploy.md) (planned 2026-11-22, tasks `deploy-t01`…`t04`, after [devbox](docs/plans/devbox.md)):
+**The old gap.** [Item 18](#18-run-the-backlog-unattended)'s worker runs on any box, but building one was by hand: a server, a working bubblewrap, uv and gh, an authenticated gh, the provider key, the repository and a matching factory. Each step could go wrong in a way that showed only hours later, and the easy way to authenticate gh copied a broad personal token onto a server.
+
+**What shipped.** [docs/plans/deploy.md](docs/plans/deploy.md) (planned 2026-11-22, tasks `deploy-t01`…`t04`, after [devbox](docs/plans/devbox.md)):
 - `factory deploy` creates a Hetzner box with Terraform or OpenTofu and the `hcloud` provider, from a module the factory ships. The state lives under `$FACTORY_HOME/deploy/NAME/`. The firewall allows SSH only, and cloud-init sets up a `factory` user without sudo, bubblewrap, uv and gh.
 - It then bootstraps the box over SSH. The provider keys and a fine-grained GitHub token scoped to the repository travel on ssh's standard input, never in `user_data` or the state. It clones the repository, installs the same factory, checks the sandbox, runs `factory sync`, and prints how to start `factory start`.
 - Running it again updates the box. `factory deploy --destroy --yes` deletes it. Starting the worker stays yours.
@@ -332,3 +358,73 @@ How much this costs is unclear. On this repository's board, 1,092 agent commands
 ## 25. Measure live agent-loop performance
 
 A real PR-description task took 17.1 minutes under `default` and 46.5 under `strict` on one replay. Their builders took about the same time. The [agent-loop performance plan](docs/plans/agent-loop-perf.md) runs both flows with their configured role models on three historical workloads. Maintainers can compare two revisions on demand or from a timer. The verdict checks held-out correctness first, then repeated changes in task time. Role-level timings and spend explain the result. This uses the shipped bench and strict flow. No current plan depends on it.
+
+## 26. Review the release
+
+`factory land` lands each factory PR on `dev` after its own review, and `factory promote` keeps one `dev` → `main` PR that lists them. Nothing reads the release as a whole: two tasks can disagree, or the docs can fall behind the code, and only the person merging can notice. The [release-review plan](docs/plans/release-review.md) adds a read-only *releaser*. It runs when you run `factory promote`, once per `dev` commit. It reads the whole diff from `main` to `dev`, and its release notes and findings open the promotion PR. Its verdict becomes a `release review` check that `main`'s branch protection can require, and that `factory land` ignores, so a HOLD never pauses landing. You still merge the promotion PR.
+
+## 27. Land fixes what blocks a merge
+
+**Done.** [Fixes](docs/architecture.md#fixes) describes the shipped behaviour from the [land-fix plan](docs/plans/land-fix.md). `factory land` replays an otherwise-ready PR that is behind `dev` without an agent and carries an unchanged patch's `MERGE` forward. Conflicts, failing CI and lander HOLDs get the built-in `fix` flow: a fixer makes the smallest change, the gates run, and a fix reviewer checks it. Land starts these in the background within `land.max_fixes`, `land.fix_max_cost`, `land.fix_parallel` and `land.max_holds`, then lands the fixed PR only after its CI, head gates and the lander pass. Human review requests, someone else's push and either rework cap still go to a person.
+
+## 28. Agents lose the output `run` cuts
+
+**Gap.** An agent's `run` returns the last 200 lines of a command's output and says nothing about the rest. Each call gets an empty `/tmp`, so the agent can't save the output and read it later; it runs the command again. The first test failure or compiler error, printed near the top, is what the tail drops. `git_diff` cuts at 60,000 characters just as silently, and an agent can ask for any command timeout, longer than the gates get.
+
+On this repository's board (2026-11-30), 87 of 3,364 `run` calls were cut: 37 diffs and logs, 20 file dumps, 17 pytest runs. Agents reran a failing test to see its start, or paged one diff in three runs.
+
+**Plan.** [docs/plans/run-output.md](docs/plans/run-output.md) (planned 2026-12-01, task `run-output-t01`, ready now; `web-tools-t01` waits for it):
+- A cut result keeps the first 50 and last 150 lines, at most 20,000 characters, with one marker line saying what was left out.
+- The whole output is saved beside the run's transcript, where the agent can grep it or read a range; `git_diff` gets the same marker and saved file.
+- An agent's `run` timeout is clamped at 1,800 seconds, the gates' limit.
+
+## 29. Flows are half code, half config
+
+**Gap.** `default` and `strict` are Python objects in `factory/flows.py` that `factory/config.py` adds to every config, and a config may not redefine them. This repository runs `flow: strict`, but its config doesn't show strict's steps, and a new repository runs a five-step `default` its config never mentions.
+
+**Plan.** [docs/plans/flows-config.md](docs/plans/flows-config.md) (planned 2026-12-01, task `flows-config-t01`, ready now; `security-review-t06` waits for it):
+- Every flow is read from `flows:`. A config without `flows:` runs one fallback, `default`: build, then review, then the gates.
+- `flow:` is required whenever `flows:` is set.
+- This repository's config writes out today's `default` and `strict`, and the template offers them to copy, so nothing here runs differently.
+- security-review's `secure` flow is offered in the template instead of being built in.
+
+## 30. Compact status and searchable plans
+
+**Done.** [The web page](docs/architecture.md#the-web-page) starts every board plan closed with progress and actions in its summary, reveals all tasks from one toggle and links **Search plans** to `/plans`. [The `factory status` reference](docs/reference.md#commands) documents compact output, `-v` / `--verbose`, named plans and the unchanged full JSON selection.
+
+On 2026-12-14, `factory status` printed 167 tasks across 31 plans. Only 18 were moving or ready for attention. The web board repeats active tasks, and the Plans page mixes 14 finished plans into the list with no way to search.
+
+The [compact-status plan](docs/plans/compact-status.md) builds on the shipped web board, plan pages and claims in three steps.
+
+1. `compact-status-t01` keeps unfinished plan summaries and lists running, claimed, failed, ready and PR tasks. Finished plans share one line. `-v`, a named plan and `--json` keep the full selection.
+2. `compact-status-t02` lets you search Plans by name, title, relative path or task ID. Finished plans fold together until expanded or found. Drafts stay visible.
+3. `compact-status-t03` starts board cards closed with progress and actions in view. One click shows every task.
+
+[Land handoffs](docs/plans/land-handoffs.md) builds on t01 for terminal output and t03 for the web board. It owns changes to Needs you and Landing.
+
+## 31. Nothing checks a release end to end with real models
+
+**Done.** [The tag gate](docs/architecture.md#the-tag-gate) drives the shipped three-task notes project through sync, run, land and promote with the configured models, merges the promotion against a local GitHub stand-in and runs hidden checks on the promoted `main` head. [Run the tag gate](README.md#run-the-tag-gate) documents local and GitHub runs, the $10 default spend cap, summaries and logs, and the release order; `factory tag-gate --max-cost`, `--out`, `--model`, `--timeout`, `--dry-run` and `--no-sandbox` are in the [commands reference](docs/reference.md#commands).
+
+- The `tag gate` workflow runs on every push to `main`, or by hand with `gh workflow run tag-gate.yml --ref dev`; its job summary and `tag-gate` artifact carry the result.
+- `release.yml` publishes a tag only after `tag gate` has passed on that commit, so a tag pushed early requires a release-workflow re-run after the pass.
+- Plan: [tag-gate](docs/plans/tag-gate.md).
+
+## 32. Land doesn't say what it needs from you
+
+**Gap.** When `factory land` can't move a PR without a person, it prints one line such as `evals-t05: human: changes .github/workflows/ci.yml`, once, with no link, no next step and nothing about the PRs stacked behind it. Several other cases read as plain waiting or leave no trace: a reviewer's change request, a lander with no verdict, a refused merge, missing CI, and land crashing. Nothing is shared. `factory status` shows such a PR as `pr_open`, the web page asks you to merge every open PR, and another machine's land knows nothing of it. Each board also counts holds and fixes on its own, so two lands can each spend the full fix cap on one PR.
+
+**Done.** [Shared land state](docs/architecture.md#shared-land-state) documents the records and handoffs delivered by [docs/plans/land-handoffs.md](docs/plans/land-handoffs.md) (planned 2026-12-14, tasks `land-handoffs-t01`…`t09`):
+- Every case where land stops for a person gets a fixed reason and next step.
+- Land shares each open PR's record on GitHub, with its hold and fix counts, under `refs/factory/land/tasks/`, along with each land instance's state under `refs/factory/land/boards/`. Leased pushes keep concurrent lands from losing an update, so the caps hold across machines.
+- A PR that needs you gets one land comment, edited in place, and the `factory: needs human in loop` label. Land prints a "needs you" block (PR, why, what to do, what it blocks) and a reminder at most every 30 minutes.
+- Every board's refresh caches the records. `factory status`, `factory show` and the web page read that cache. The web page's Needs you lists only what needs you, and PRs land is handling move to a Landing section.
+
+## 33. Status and the web page are hard to read
+
+**Gap.** On 2026-12-28 one crashed landing filled 17 lines of `factory status` with the same git error twice, and two blocks of the web page. The terminal and the web page decide separately what needs you, so a task that failed without a pull request was on one list and not the other. The web page repeats its counts, lists all 31 plans on two pages, and shows weeks-old log lines as the latest.
+
+**Plan.** [docs/plans/polish.md](docs/plans/polish.md) (planned 2026-12-29, tasks `polish-t01`…`t12`; t01 is ready now):
+- One board model decides what needs you, what is running, what is landing and what is next, for the terminal and the web page.
+- `factory status` and `factory top` share one layout: what needs you first, each with the command that fixes it, and one line per open plan.
+- The web page keeps its dark look and loses what repeats: two pages in the navigation, three lights in the header, errors in one sentence. The [mockups](docs/design/webui/README.md) and the stylesheet are done; the tasks move one page at a time.
