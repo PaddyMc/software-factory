@@ -287,6 +287,8 @@ The [factory-spec plan](docs/plans/factory-spec.md) covers the behavior shipped 
 - Rates come with intervals clustered by case. Comparisons are case by case, with a verdict for solved rate and one for cost, and print as JSON.
 - For a goal loop: dev and holdout splits, `--screen`, `--baseline` reuse, a ledger with notes, per-cell failure reasons, and docs/goal-loop.md with the protocol.
 
+**Done.** [docs/bench-suite.md](docs/bench-suite.md) has the suite mined from this repository and its first baseline (`evals-t09`, 2027-01-02): `default` and `gates-first` solved the same share of the dev cases at the same cost.
+
 ## 20. Follow a task's agent thoughts
 
 Today an operator opens a separate transcript for each agent run. The [thought timeline](docs/plans/thought-timeline.md) brings every recorded thought for one task into `factory thoughts TASK` and a **Thoughts** link on the task page. Each entry identifies the agent, attempt and turn, shows the tool names or a short reply excerpt, and points to its full transcript. The CLI can follow and the web page refreshes as replies arrive. No current workstream waits on this one.
