@@ -388,7 +388,7 @@ class App:
         if path == "/":
             db = open_db(self.home, readonly=True)
             try:
-                page = views.board(db, self.config, self.home, self.port, self.token,
+                page = views.board(db, self.config, self.home, self.token,
                                    self._notice_job(request_path),
                                    plan_links=self._plan_links()).encode()
             finally:

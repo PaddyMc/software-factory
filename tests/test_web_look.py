@@ -87,7 +87,9 @@ def test_every_moved_page_links_style_css_and_uses_only_classes_it_defines(home,
 
     responses = []
     for path, expected in (
-            ("/activity", 200),
+            ("/", 200),
+        ("/?job=000001", 200),
+        ("/activity", 200),
             ("/confirm?action=stop&target=look-t01", 200),
             ("/confirm?action=clean&target=look-t02", 200),
             ("/nope", 404),
