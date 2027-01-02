@@ -77,10 +77,12 @@ def test_every_moved_page_links_style_css_and_uses_only_classes_it_defines(home,
     """Every page moved to the new frame so far: Commands you ran, both confirmations and the
     error pages — /activity with a job's notice on it too. Each links style.css instead of
     app.css, uses no style attribute, and every class it uses is defined in the stylesheet."""
-    db = _board(home, [_contract("look-t01"), _contract("look-t02")])
+    db = _board(home, [_contract("look-t01"), _contract("look-t02"), _contract("look-t03")])
     db.update("look-t01", status="building")
     db.claim("look-t01", os.getpid())
     db.update("look-t02", status="merged")
+    db.update("look-t03", status="building")
+    db.claim("look-t03", os.getpid())
     db.close()
     (home / "worktrees" / "look-t02").mkdir(parents=True)
     app = App(home, repo, launch=Recording(exit_code=0, output="synced 2 tasks\n"))

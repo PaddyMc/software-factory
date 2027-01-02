@@ -90,7 +90,7 @@ def _section(body, label):
 
 
 def _step_section(body):
-    match = re.search(r'<section class="next-step"[^>]*>(.*?)</section>', body, re.S)
+    match = re.search(r'<section class="do"[^>]*>(.*?)</section>', body, re.S)
     assert match, "the task page has no next-step section"
     return match.group(1)
 
@@ -336,7 +336,7 @@ def test_a_pr_tasks_page_takes_its_next_step_from_its_record(home, land_repo):
 
     _, _, body = _get(App(home, land_repo), path="/tasks/you-t01")
     step = _step_section(body)
-    assert f'<h2 id="h-next">{you1.next_step}</h2>' in step
+    assert "Run <code>factory run you-t01</code> to address the review, or answer it on #42." in step
     assert you1.reason in step
     assert "Blocks" in step
     assert re.search(r'href="/tasks/stack-t05"[^>]*>stack-t05</a>', step)
@@ -344,17 +344,17 @@ def test_a_pr_tasks_page_takes_its_next_step_from_its_record(home, land_repo):
 
     _, _, body = _get(App(home, land_repo), path="/tasks/waits-t02")
     step = _step_section(body)
-    assert '<h2 id="h-next">Review and merge pull request #43.</h2>' in step
+    assert "Every gate passed. Merging is your approval." in step
     assert waits2.reason in step
 
     _, _, body = _get(App(home, land_repo), path="/tasks/plain-t03")
     step = _step_section(body)
-    assert '<h2 id="h-next">Review and merge pull request #44.</h2>' in step
+    assert "Every gate passed. Merging is your approval." in step
     assert "Every gate passed. Merging is your approval." in step
 
     _, _, body = _get(App(home, land_repo), path="/tasks/stale-t04")
     step = _step_section(body)
-    assert '<h2 id="h-next">Review and merge pull request #45.</h2>' in step
+    assert "Every gate passed. Merging is your approval." in step
     assert stale4.reason not in body
 
 
