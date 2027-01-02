@@ -46,10 +46,11 @@ STATUSES = {
     "abandoned": Status("On hold", "s-held", "abandoned"),
 }
 GONE = Status("Process gone", "s-failed", "gone")
+NOT_LOADED = Status("Not loaded", "s-new", "not_loaded")
 READY = Status("Ready", "s-ready", "ready")
 WAITING = Status("Waiting", "s-waiting", "waiting")
 COUNT_ORDER = ("pr_open", "conflict", "ci_failed", "changes_requested", "running", "failed", "gone",
-               "ready", "waiting", "abandoned")
+               "ready", "waiting", "abandoned", "not_loaded")
 COUNT_WORDS = {
     "pr_open": "PR open",
     "conflict": "conflict",
@@ -61,6 +62,7 @@ COUNT_WORDS = {
     "ready": "ready",
     "waiting": "waiting",
     "abandoned": "on hold",
+    "not_loaded": "not loaded",
 }
 NEEDS_ORDER = {"gone": 0, "failed": 1, "conflict": 2, "ci_failed": 3, "changes_requested": 4, "pr_open": 5}
 STEP = re.compile(r"(\S+)#(\d+) step (\d+)/(\d+)")
@@ -1557,9 +1559,10 @@ def _header(db: DB, cfg: Config, home: Path, token: str, request_path: str,
     status = _menu_action("status", token, request_path, "Check GitHub", "factory status --refresh", menu_forms)
     promotion = _promotion(db) if cfg.land is not None else ""
     board_current = ' aria-current="page"' if current == "board" else ""
+    plans_current = ' aria-current="page"' if current == "plans" else ""
     return f"""<header class="top"><div class="wrap">
   <a class="brand" href="/">{esc(cfg.name)}</a>
-  <nav class="nav" aria-label="Pages"><a href="/"{board_current}>Board</a><a href="/plans">Plans</a></nav>
+  <nav class="nav" aria-label="Pages"><a href="/"{board_current}>Board</a><a href="/plans"{plans_current}>Plans</a></nav>
   <div class="lights">{''.join(lights)}</div>
   <details class="menu" id="menu"><summary aria-label="More">•••</summary><div>
     {sync}{status}<a class="item" href="/activity">Commands you ran</a>{promotion}

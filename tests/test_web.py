@@ -2227,7 +2227,7 @@ def _write_plan(repo, text, plan=PLAN):
 
 
 def _task_row(body, task_id):
-    match = re.search(rf'<li class="row" id="task-{task_id}">(.*?)</li>', body, re.S)
+    match = re.search(rf'<li class="task" id="task-{task_id}">(.*?)</li>', body, re.S)
     assert match, f"the plan page has no row for {task_id}"
     return match.group(1)
 
@@ -2261,28 +2261,27 @@ After the contracts.
     status, _, body = _get(app, "/plans/demo")
     assert status == 200
     assert "<title>demo · demo</title>" in body
-    crumbs = re.search(r'<ol class="crumbs">(.*?)</ol>', body, re.S).group(1)
-    assert re.search(r'<li><a href="/">Board</a></li>\s*<li><a href="/plans">Plans</a></li>\s*<li>demo</li>',
-                     crumbs)
-    assert '<h1 class="lede">Demo workstream</h1>' in body
+    assert '<p class="crumb"><a href="/plans">Plans</a></p>' in body
+    assert '<h1>Demo workstream</h1>' in body
     facts = re.search(r'<dl class="facts">(.*?)</dl>', body, re.S).group(1)
-    assert "<dt>tasks</dt>" in facts and "<dt>status</dt>" in facts
-    assert "<dt>spent</dt>" in facts and "<dt>file</dt>" in facts
+    assert re.findall(r'<dt>(.*?)</dt> <dd>', facts) == ["Tasks", "Merged", "Cost", "File"]
     assert ('<span class="strip" role="img" aria-label="1 ready, 1 waiting">'
-            '<i class="s-ready"></i><i class="s-waiting"></i></span>') in facts
-    assert "0 of 2 merged, 1 ready, 1 waiting" in facts
-    assert "$0.50" in facts and "docs/plans/demo/demo.md" in facts
-    acts = re.search(r'<div class="page-acts">(.*?)</div>', body, re.S).group(1)
-    assert '<a class="btn" href="/run?plan=demo">Run plan</a>' in acts
-    assert '<a class="btn btn-quiet" href="/#plan-demo">Show on the board</a>' in acts
-    toc = re.search(r'<nav class="toc"(.*?)</nav>', body, re.S).group(1)
+            '<i class="mark s-ready" title="demo-t01: Ready"></i>'
+            '<i class="mark s-waiting" title="demo-t02: Waiting"></i></span>') in facts
+    assert '<div><dt>Merged</dt> <dd>0 of 2</dd></div>' in facts
+    assert '<div><dt>Cost</dt> <dd>$0.50</dd></div>' in facts
+    assert '<div><dt>File</dt> <dd>docs/plans/demo/demo.md</dd></div>' in facts
+    acts = re.search(r'<div class="acts">(.*?)</div>', body, re.S).group(1)
+    assert '<a class="btn btn-main" href="/run?plan=demo" title="factory run demo">Run plan</a>' in acts
+    assert "Show on the board" not in body
+    toc = re.search(r'<nav class="toc" aria-label="Contents">(.*?)</nav>', body, re.S).group(1)
     assert '<a href="#execution-plan">Execution Plan</a>' in toc
     assert '<a href="#locked-decisions">Locked Decisions</a>' in toc
     assert '<a href="#problem">Problem</a>' in toc
-    assert re.search(r'<li><a href="#execution-plan">Execution Plan</a>\s*<ol>\s*'
-                     r'<li><a href="#locked-decisions">Locked Decisions</a></li>\s*</ol>\s*</li>', toc)
-    assert re.search(r'<li><a href="#problem">Problem</a></li>', toc)
-    assert '<h2 id="h-toc">Contents</h2>' in body
+    assert re.search(r'<li><a href="#execution-plan">Execution Plan</a><ol>'
+                     r'<li><a href="#locked-decisions">Locked Decisions</a></li></ol></li>', toc)
+    assert '<li><a href="#problem">Problem</a></li>' in toc
+    assert '<h2 id="h-toc">Contents</h2>' not in body
     assert '<div class="prose">' in body
     assert "<p>Intro prose.</p>" in body and "<p>After the contracts.</p>" in body
     assert '<h2 id="execution-plan">Execution Plan</h2>' in body
@@ -2291,15 +2290,15 @@ After the contracts.
     assert "notice-you" not in body and "notice-bad" not in body
 
     # a plan without level-2 headings leaves the contents out, and a plan with no
-    # task on the board offers neither Run plan nor Show on the board
+    # task on the board offers neither Run plan nor a board link
     (repo / "docs/plans/flat").mkdir(parents=True)
     _write_plan(repo, "# Flat plan\n\nOnly prose, no headings.\n", "docs/plans/flat/flat.md")
     status, _, flat = _get(app, "/plans/flat")
     assert status == 200
-    assert '<h1 class="lede">Flat plan</h1>' in flat
+    assert '<h1>Flat plan</h1>' in flat
     assert "docs/plans/flat/flat.md" in flat
     assert 'class="toc"' not in flat
-    assert "Run plan" not in flat and "Show on the board" not in flat
+    assert "Run plan" not in flat and '/#plan-' not in flat
     assert "notice-you" not in flat and "notice-bad" not in flat
 
 
@@ -2337,40 +2336,40 @@ After.
     app = App(home, repo)
     status, _, body = _get(app, "/plans/demo")
     assert status == 200
-    assert body.count('<ul class="rows task-cards">') == 2
-    assert re.findall(r'<li class="row" id="task-([^"]+)">', body) == [
+    assert body.count('<ul class="plans cards">') == 2
+    assert re.findall(r'<li class="task" id="task-([^"]+)">', body) == [
         "demo-t01", "demo-t02", "demo-t03", "demo-t04"]
 
     # on the board: the board's word, class and mark, the id linked, the goal from the file
     row = _task_row(body, "demo-t01")
-    assert '<span class="status s-ready"><i class="mark"></i>Ready</span>' in row
-    assert '<a class="id" href="/tasks/demo-t01">demo-t01</a>' in row
+    assert '<i class="mark s-ready"></i><a href="/tasks/demo-t01">demo-t01</a>' in row
+    assert '<span class="soft">Ready</span>' in row
     assert "Goal from the file" in row and "Old goal" not in body
-    assert 'class="why"' not in row
-    assert '<span class="num quiet">low</span>' in row
+    assert 'class="why"' not in row and "low" not in row
 
     # a waiting task says what it waits for, as the board's readiness does, with links
     row = _task_row(body, "demo-t02")
-    assert '<span class="status s-waiting"><i class="mark"></i>Waiting</span>' in row
-    assert '<a class="id" href="/tasks/demo-t02">demo-t02</a>' in row
-    assert 'waits for <a href="/tasks/demo-t01">demo-t01' in row
+    assert '<i class="mark s-waiting"></i><a href="/tasks/demo-t02">demo-t02</a>' in row
+    assert '<span class="soft">Waiting</span>' in row
+    assert ('Waits for <a class="task-ref" href="/tasks/demo-t01">'
+            '<i class="mark s-ready"></i>demo-t01</a> (queued)') in row
     assert "Goal for demo-t02" in row
 
     # not on the board: Not loaded, a plain id span, the file's goal and depends_on
     row = _task_row(body, "demo-t03")
-    assert '<span class="status s-new"><i class="mark"></i>Not loaded</span>' in row
-    assert '<span class="id">demo-t03</span>' in row and 'href="/tasks/demo-t03"' not in row
+    assert '<i class="mark s-new"></i><span>demo-t03</span>' in row
+    assert '<span class="soft">Not loaded</span>' in row and 'href="/tasks/demo-t03"' not in row
     assert "Goal for demo-t03" in row
-    assert 'waits for <a href="/tasks/demo-t01">demo-t01' in row
-    assert '<span class="num quiet">low</span>' in row
-    assert not re.search(r">[^<]*build", row) and "$" not in row
+    assert ('Waits for <a class="task-ref" href="/tasks/demo-t01">'
+            '<i class="mark s-ready"></i>demo-t01</a>') in row
+    assert "low" not in row and not re.search(r">[^<]*build", row) and "$" not in row
 
-    # a task with a pull request: the PR number links to the PR; the end shows builds and cost
+    # a task with a pull request links its PR and cost, without the old risk/build facts
     row = _task_row(body, "demo-t04")
-    assert '<span class="status s-pr"><i class="mark"></i>PR open</span>' in row
+    assert '<i class="mark s-pr"></i><a href="/tasks/demo-t04">demo-t04</a>' in row
+    assert '<span class="soft">PR open</span><span class="num cost">$1.25</span>' in row
     assert '<a href="https://github.test/pr/7">pull request #7</a>' in row
-    assert ('<span class="num quiet">low</span><span class="num quiet builds">2 builds</span>'
-            '<span class="num cost">$1.25</span>') in row
+    assert "low" not in row and "2 builds" not in row
 
     # the board shows the same status words and marks for these tasks
     _, _, board = _get(app)
@@ -2380,17 +2379,17 @@ After.
         assert f'<i class="mark {css}" title="{task_id}: {word}"></i>' in board
         assert f'<span class="soft">{word}</span>' in board
 
-    # the YAML as written follows the rows under a fold, escaped
-    folds = re.findall(r'<details class="fold" id="contracts-\d+">(.*?)</details>', body, re.S)
-    assert re.findall(r'<details class="fold" id="contracts-(\d+)"', body) == ["1", "2"]
-    assert body.count("<summary>The contracts as written, 2 tasks</summary>") == 2
+    # the YAML as written follows the rows behind one link, escaped
+    folds = re.findall(r'<details class="more" id="contracts-\d+">(.*?)</details>', body, re.S)
+    assert re.findall(r'<details class="more" id="contracts-(\d+)"', body) == ["1", "2"]
+    assert body.count("<summary>Show the contracts as written</summary>") == 2
     assert "- id: demo-t01" in folds[0] and "- id: demo-t02" in folds[0]
     assert "&quot;Goal from the file&quot;" in folds[0]
     assert "- id: demo-t03" in folds[1] and "&quot;Goal for demo-t03&quot;" in folds[1]
 
     # every other fenced block stays code
-    assert '<pre class="code"><code>print(&quot;demo&quot;)</code></pre>' in body
-    assert '<pre class="code"><code>- name: not a contract' in body
+    assert '<pre><code>print(&quot;demo&quot;)</code></pre>' in body
+    assert '<pre><code>- name: not a contract' in body
 
 
 def test_plan_page_links_task_ids_and_other_plans(home, repo):
@@ -2417,8 +2416,9 @@ Text.
     status, _, body = _get(App(home, repo), "/plans/demo")
     assert status == 200
     # a task id on the board, as a word and as a whole code span, with its status class
-    assert '<a class="task-ref" href="/tasks/demo-t01"><i class="s-merged"></i>demo-t01</a>' in body
-    assert '<a class="task-ref" href="/tasks/demo-t02"><i class="s-ready"></i><code>demo-t02</code></a>' in body
+    assert '<a class="task-ref" href="/tasks/demo-t01"><i class="mark s-merged"></i>demo-t01</a>' in body
+    assert ('<a class="task-ref" href="/tasks/demo-t02"><i class="mark s-ready"></i>'
+            '<code>demo-t02</code></a>') in body
     # an id that isn't on the board stays text
     assert "demo-t09" in body and 'href="/tasks/demo-t09"' not in body
     # a relative target that resolves to a plan doc goes to its plan page, keeping the fragment
@@ -2449,44 +2449,41 @@ def test_plan_page_says_when_the_plan_and_the_board_disagree(home, repo):
 
     same = [_contract("demo-t01"), _contract("demo-t02", depends=["demo-t01"])]
     body = drift([(same, PLAN)], "".join(same))
-    assert "This plan has changed" not in body and '<div class="notice' not in body
-    assert 'action="/actions/sync"' not in body
+    assert "This plan changed after" not in body and '<div class="notice' not in body
 
     # two new, one changed, one removed: every non-zero part, in order
     body = drift([([_contract("demo-t01", goal="Old goal"), _contract("demo-t02")], PLAN)],
                  _contract("demo-t01", goal="New goal") + _contract("demo-t03")
                  + _contract("demo-t04"))
-    assert ('This plan has changed since the board loaded it: '
-            '2 new tasks, 1 changed, 1 removed. Load plans to bring the board up to date.') in body
-    notice = re.search(r'<div class="notice notice-you".*?</div>', body, re.S).group(0)
+    assert ('This plan changed after the board loaded it: '
+            '2 new tasks, 1 changed, 1 removed.') in body
+    notice = re.search(r'<div class="notice" role="status">.*?</div>', body, re.S).group(0)
+    assert '<i class="mark s-attn"></i>' in notice
     assert 'action="/actions/sync"' in notice and 'name="token"' in notice
     assert '<input type="hidden" name="next" value="/plans/demo">' in notice
     assert 'title="factory sync"' in notice and ">Load plans</button>" in notice
+    assert "Load plans to bring the board up to date" not in notice
 
     # one new task, singular
     body = drift([([_contract("demo-t01")], PLAN)],
                  _contract("demo-t01") + _contract("demo-t03"))
-    assert ('This plan has changed since the board loaded it: '
-            '1 new task. Load plans to bring the board up to date.') in body
+    assert 'This plan changed after the board loaded it: 1 new task.' in body
 
     # only a changed contract
     body = drift([([_contract("demo-t01", goal="Old goal")], PLAN)],
                  _contract("demo-t01", goal="New goal"))
-    assert ('This plan has changed since the board loaded it: '
-            '1 changed. Load plans to bring the board up to date.') in body
+    assert 'This plan changed after the board loaded it: 1 changed.' in body
 
     # only a task the board still holds that the file no longer has
     body = drift([([_contract("demo-t01"), _contract("demo-t02")], PLAN)],
                  _contract("demo-t01"))
-    assert ('This plan has changed since the board loaded it: '
-            '1 removed. Load plans to bring the board up to date.') in body
+    assert 'This plan changed after the board loaded it: 1 removed.' in body
 
     # a board row of another plan's file isn't this plan's removal
     body = drift([([_contract("demo-t01"), _contract("demo-t02")], PLAN),
                   ([_contract("elsewhere-t01")], "docs/plans/elsewhere/elsewhere.md")],
                  _contract("demo-t01"))
-    assert ('This plan has changed since the board loaded it: '
-            '1 removed. Load plans to bring the board up to date.') in body
+    assert 'This plan changed after the board loaded it: 1 removed.' in body
 
 
 def test_plan_page_with_contracts_the_board_cant_load(home, repo):
@@ -2517,16 +2514,17 @@ More prose.
 """)
     status, _, body = _get(App(home, repo), "/plans/demo")
     assert status == 200
-    assert '<div class="notice notice-bad"' in body
-    assert html.escape("The board can't load this plan's contracts:", quote=True) in body
-    assert html.escape("task 'demo-t01' missing=", quote=True) in body
-    assert "notice-you" not in body
+    notice = re.search(r'<div class="notice" role="status">(.*?)</div>', body, re.S).group(1)
+    assert '<i class="mark s-failed"></i>' in notice
+    assert html.escape("The board can't load this plan's contracts:", quote=True) in notice
+    assert html.escape("task 'demo-t01' missing=", quote=True) in notice
+    assert "<form" not in notice
     # the file's contracts can't be loaded, so every block stays code
-    assert '<ul class="rows task-cards">' not in body
-    assert '<details class="fold"' not in body
-    assert '<pre class="code"><code>- id: demo-t01' in body
+    assert '<ul class="plans cards">' not in body
+    assert '<details class="more"' not in body
+    assert '<pre><code>- id: demo-t01' in body
     assert "&quot;Broken contract&quot;" in body
-    assert '<pre class="code"><code>print(&quot;demo&quot;)</code></pre>' in body
+    assert '<pre><code>print(&quot;demo&quot;)</code></pre>' in body
 
 
 def test_unknown_and_ambiguous_plan_names_are_404s(home, repo):
@@ -2541,7 +2539,8 @@ def test_unknown_and_ambiguous_plan_names_are_404s(home, repo):
     status, _, body = _get(app, "/plans/nope")
     assert status == 404
     assert html.escape("nope isn't a plan in this repository", quote=True) in body
-    assert 'href="/plans"' in body
+    assert '<a href="/plans">Back to all plans</a>' in body
+    assert '<link rel="stylesheet" href="/static/style.css">' in body
 
     status, _, body = _get(app, "/plans/dup")
     assert status == 404
@@ -2552,7 +2551,7 @@ def test_unknown_and_ambiguous_plan_names_are_404s(home, repo):
         status, _, body = _get(app, f"/plans/{name}")
         assert status == 404
         assert '<div class="prose">' not in body
-        assert '<h1 class="lede">Demo' not in body
+        assert '<h1>Demo' not in body
 
     # the file is read as UTF-8 with invalid bytes replaced
     odd = repo / "docs/plans/odd"
@@ -2561,7 +2560,7 @@ def test_unknown_and_ambiguous_plan_names_are_404s(home, repo):
                                  + _contract("odd-t01").encode() + b"```\n")
     status, _, body = _get(app, "/plans/odd")
     assert status == 200
-    assert '<h1 class="lede">Odd</h1>' in body
+    assert '<h1>Odd</h1>' in body
     assert "Bad \ufffd byte here." in body
 
 
@@ -2632,47 +2631,38 @@ def test_plans_page_lists_every_plan_doc_with_its_status(home, repo):
     assert status == 200
     assert "<title>Plans · demo</title>" in body
     assert '<main class="wrap" data-refresh="2">' in body
-    # demo has a waiting task, alpha and second have contracts but no board task, empty has none
-    assert ('<h1 class="lede">' + html.escape("4 plans, 1 with work left. 2 aren't on the board yet.",
-                                              quote=True) + "</h1>") in body
-    heading = re.search(r'<h2 id="h-plans">(.*?)</h2>', body, re.S).group(1)
-    assert 'Plans <span class="count">4</span>' in heading
-    assert "docs/plans/**/*.md" in heading
+    # every open row counts: demo changed, alpha and second are not loaded, empty has no tasks
+    assert '<div class="head"><h1>4 plans are open.</h1></div>' in body
 
-    rows = dict(re.findall(r'<li id="plan-([^"]+)">(.*?)</li>', body, re.S))
+    rows = dict(re.findall(r'<li class="plan with-title" id="plan-([^"]+)">(.*?)</li>', body, re.S))
     assert list(rows) == ["alpha", "demo", "empty", "second"]
-    assert '<a class="plan-name" href="/plans/demo">demo</a>' in rows["demo"]
+    assert ('<a href="/plans/demo" title="docs/plans/demo/demo.md"><b>demo</b></a>'
+            '<span class="title">Demo</span>') in rows["demo"]
     assert ('<span class="strip" role="img" aria-label="1 merged, 1 waiting">'
-            '<i class="s-merged"></i><i class="s-waiting"></i></span>') in rows["demo"]
-    assert ('<span class="plan-about"><span class="plan-title">Demo</span>'
-            '<span class="plan-path">docs/plans/demo/demo.md</span></span>') in rows["demo"]
-    assert ('<span class="plan-end"><span class="plan-counts">1 of 2 merged, 1 waiting</span>'
-            '<span class="num">$1.50</span></span>') in rows["demo"]
-    for name, path, title, counts, label in (
-            ("alpha", "docs/plans/alpha.md", "Alpha workstream", "Not on the board yet",
-             "not on the board"),
-            ("empty", "docs/plans/notes/empty.md", "Empty plan", "No task contracts",
-             "no task contracts"),
-            ("second", "docs/plans/second/second.md", "Second workstream", "Not on the board yet",
-             "not on the board")):
+            '<i class="mark s-merged" title="demo-t01: Merged"></i>'
+            '<i class="mark s-waiting" title="demo-t02: Waiting"></i></span>') in rows["demo"]
+    assert '<span class="num">Changed</span><span class="num cost">$1.50</span>' in rows["demo"]
+    for name, path, title, note, label in (
+            ("alpha", "docs/plans/alpha.md", "Alpha workstream", "Not loaded", "1 not loaded"),
+            ("empty", "docs/plans/notes/empty.md", "Empty plan", "No tasks", ""),
+            ("second", "docs/plans/second/second.md", "Second workstream", "Not loaded", "1 not loaded")):
         row = rows[name]
-        assert f'<a class="plan-name" href="/plans/{name}">{name}</a>' in row
-        assert f'<span class="strip" role="img" aria-label="{label}"></span>' in row
-        assert f'<span class="plan-title">{title}</span><span class="plan-path">{path}</span>' in row
-        assert f'<span class="plan-counts">{counts}</span>' in row
+        assert f'<a href="/plans/{name}" title="{path}"><b>{name}</b></a>' in row
+        assert f'<span class="strip" role="img" aria-label="{label}">' in row
+        assert f'<span class="title">{title}</span>' in row
+        assert f'<span class="num">{note}</span>' in row
 
-    # the top bar runs Load plans, returning to /plans
-    form = re.search(r'<form class="inline" method="post" action="/actions/sync">.*?</form>', body,
-                     re.S).group(0)
+    # the header menu runs Load plans, returning to /plans
+    form = re.search(r'<form method="post" action="/actions/sync">.*?</form>', body, re.S).group(0)
     assert '<input type="hidden" name="next" value="/plans">' in form
     assert 'title="factory sync"' in form and ">Load plans</button>" in form
 
-    # no plan docs: the lede says so, and the config's plans globs are named
+    # no plan docs: the heading says so, and the config's plans globs are named
     for path in sorted((repo / "docs/plans").rglob("*.md"), reverse=True):
         path.unlink()
     status, _, body = _get(App(home, repo), "/plans")
     assert status == 200
-    assert '<h1 class="lede">No plans yet.</h1>' in body
+    assert '<h1>No plans yet.</h1>' in body
     assert "docs/plans/**/*.md" in body
 
 
@@ -2730,11 +2720,13 @@ def test_every_page_has_plans_in_its_navigation(home, repo):
     moved = '<nav class="nav" aria-label="Pages"><a href="/">Board</a><a href="/plans">Plans</a></nav>'
     moved_board = ('<nav class="nav" aria-label="Pages"><a href="/" aria-current="page">Board</a>'
                    '<a href="/plans">Plans</a></nav>')
+    moved_plans = ('<nav class="nav" aria-label="Pages"><a href="/">Board</a>'
+                   '<a href="/plans" aria-current="page">Plans</a></nav>')
 
     assert moved_board in _get(app)[2]
     assert moved in _get(app, "/activity")[2]
-    assert plans in _get(app, "/plans")[2]
-    assert plans in _get(app, "/plans/demo")[2]
+    assert moved_plans in _get(app, "/plans")[2]
+    assert moved_plans in _get(app, "/plans/demo")[2]
     for path in ("/tasks/demo-t01", f"/tasks/demo-t01/runs/{run_id:05d}",
                  "/run?task=demo-t01"):
         expected = moved if path.startswith("/tasks/") and path.count("/") == 2 else plain
@@ -2750,10 +2742,10 @@ def test_plan_pages_show_invalid_yaml_instead_of_failing(home, repo):
 
     status, _, body = _get(app, "/plans/demo")
     assert status == 200
-    assert '<div class="notice notice-bad" role="status">' in body
+    assert '<div class="notice" role="status"><i class="mark s-failed"></i>' in body
     assert "The board can&#x27;t load this plan&#x27;s contracts:" in body
-    assert '<ul class="rows task-cards">' not in body
-    assert '<pre class="code"><code>' in body
+    assert '<ul class="plans cards">' not in body
+    assert '<pre><code>' in body
     assert _get(app, "/plans")[0] == 200
 
 
@@ -2768,13 +2760,13 @@ def test_plans_page_uses_board_readiness_and_the_mockup_structure(home, repo):
     assert '<span class="num">1 of 2</span>' in board
     status, _, body = _get(app, "/plans")
     assert status == 200
-    row = re.search(r'<li id="plan-demo">(.*?)</li>', body, re.S).group(1)
+    row = re.search(r'<li class="plan with-title" id="plan-demo">(.*?)</li>', body, re.S).group(1)
     assert 'aria-label="1 merged, 1 ready"' in row
-    assert '<i class="s-merged"></i><i class="s-ready"></i>' in row
-    assert '<span class="plan-counts">1 of 2 merged, 1 ready</span>' in row
-    assert '<section class="block" aria-labelledby="h-plans">' in body
-    assert '<span class="aside mono">docs/plans/**/*.md</span>' in body
-    assert body.count('class="live-dot"') == 1
+    assert '<i class="mark s-merged" title="demo-t01: Merged"></i>' in row
+    assert '<i class="mark s-ready" title="demo-t02: Ready"></i>' in row
+    assert '<span class="num">Changed</span>' in row  # this fixture's board YAML differs from the file
+    assert '<section class="block" aria-label="Open plans">' in body
+    assert 'class="live-dot"' not in body
 
 
 def test_a_plan_heading_without_contracts_is_not_unloaded(home, repo):
@@ -2783,10 +2775,10 @@ def test_a_plan_heading_without_contracts_is_not_unloaded(home, repo):
     status, _, body = _get(App(home, repo), "/plans")
 
     assert status == 200
-    assert '<h1 class="lede">1 plan, 0 with work left.</h1>' in body
-    row = re.search(r'<li id="plan-demo">(.*?)</li>', body, re.S).group(1)
-    assert '<span class="plan-counts">No task contracts</span>' in row
-    assert 'aria-label="no task contracts"' in row
+    assert '<h1>1 plan is open.</h1>' in body
+    row = re.search(r'<li class="plan with-title" id="plan-demo">(.*?)</li>', body, re.S).group(1)
+    assert '<span class="num">No tasks</span>' in row
+    assert '<span class="strip" role="img" aria-label=""></span>' in row
 
 
 def test_plan_page_actions_are_inside_the_page_head(home, repo):
@@ -2794,10 +2786,10 @@ def test_plan_page_actions_are_inside_the_page_head(home, repo):
     db.close()
     body = _get(App(home, repo), "/plans/demo")[2]
 
-    before_actions = (body.split('<div class="page-head">', 1)[1]
-                      .split('<div class="page-acts">', 1)[0])
+    before_actions = (body.split('<div class="head">', 1)[1]
+                      .split('<div class="acts">', 1)[0])
     assert before_actions.count("<div") == before_actions.count("</div>")
-    assert '</dl><div class="page-acts">' in body
+    assert '</dl><div class="acts">' in body
 
 
 def test_a_plan_deleted_during_discovery_is_skipped(home, repo, monkeypatch):
@@ -2812,7 +2804,7 @@ def test_a_plan_deleted_during_discovery_is_skipped(home, repo, monkeypatch):
     monkeypatch.setattr(contracts, "discover_plans", discover_then_delete)
     status, _, body = _get(App(home, repo), "/plans")
     assert status == 200
-    assert '<h1 class="lede">No plans yet.</h1>' in body
+    assert '<h1>No plans yet.</h1>' in body
 
 
 # ------------------------------------ a searchable plan list (compact-status-t02)
@@ -2832,12 +2824,15 @@ def _sync_doc(db, repo, plan, text):
 
 
 def _plan_paths(body):
-    """Every listed plan row's repository-relative path, in the order the page lists them."""
-    return re.findall(r'<span class="plan-path">([^<]+)</span>', body)
+    """Every open or matching plan row's repository-relative path, in listing order."""
+    body = re.sub(r'<section class="block" aria-label="Finished plans">.*?</section>', "", body,
+                  flags=re.S)
+    return [html.unescape(path) for path in
+            re.findall(r'<a href="/plans/[^"]+" title="([^"]+)"><b>', body)]
 
 
 def _plan_row(body, name):
-    row = re.search(rf'<li id="plan-{name}">(.*?)</li>', body, re.S)
+    row = re.search(rf'<li class="plan with-title" id="plan-{name}">(.*?)</li>', body, re.S)
     assert row, f"the page lists no plan row for {name}"
     return row.group(1)
 
@@ -2864,7 +2859,7 @@ def _clear_link(body):
 
 def _finished_group(body):
     """/plans's one Finished group: (opening tag, inner html), or None while it's omitted."""
-    opening = re.search(r'<details\b[^>]*\bclass="[^"]*\bfinished\b[^"]*"[^>]*>', body)
+    opening = re.search(r'<details\b[^>]*\bid="finished"[^>]*>', body)
     if opening is None:
         return None
     depth, at, close = 1, opening.end(), None
@@ -2883,7 +2878,9 @@ def _page_text(body):
 
 def _group_summary(inner):
     """The Finished group's summary as text, so its wording can be checked apart from markup."""
-    return re.sub(r"<[^>]+>", "", re.search(r"<summary>(.*?)</summary>", inner, re.S).group(1))
+    summary = re.search(r"<summary>(.*?)</summary>", inner, re.S).group(1)
+    assert re.fullmatch(r'<b>Finished</b><span class="soft">\d+ plans?</span>', summary)
+    return " ".join(re.sub(r"<[^>]+>", " ", summary).split())
 
 
 def test_plans_search_matches_metadata_and_defined_task_ids(home, repo):
@@ -2908,15 +2905,10 @@ def test_plans_search_matches_metadata_and_defined_task_ids(home, repo):
     status, _, browse = _get(app, "/plans")
     assert status == 200 and _plan_paths(browse) == every
     form = _search_form(browse)
-    label = re.search(r"<label\b[^>]*>(.*?)</label>", form, re.S)
     field = _q_input(form)
-    assert label, "the search form has a Search plans label"
-    assert "Search plans" in label.group(1)
-    for_id = re.search(r'\bfor="([^"]+)"', label.group(0))
-    assert ((for_id is None and field in label.group(1))
-            or (for_id is not None and f'id="{for_id.group(1)}"' in field)), \
-        "the Search plans label names the q input"
-    assert re.search(r"[Nn]ame, title, path or task ID", form), "the hint says what matches"
+    assert 'aria-label="Find a plan or a task"' in field
+    assert 'placeholder="Find a plan or a task"' in field
+    assert 'role="search"' in form
     assert (re.search(r"<button\b[^>]*>\s*Search\s*</button>", form)
             or any('type="submit"' in tag and 'value="Search"' in tag
                    for tag in re.findall(r"<input\b[^>]*>", form))), "the form submits itself"
@@ -2925,14 +2917,14 @@ def test_plans_search_matches_metadata_and_defined_task_ids(home, repo):
     # a stem match, with two docs of one name ordered by path and each rendered once
     _, _, body = _get(app, "/plans?" + urlencode({"q": "twin"}))
     assert _plan_paths(body) == ["docs/plans/deep/twin.md", "docs/plans/notes/twin.md"]
-    assert "2 of 5 plans" in _page_text(body)
-    assert body.count('<span class="plan-path">docs/plans/notes/twin.md</span>') == 1
+    assert '<h1>2 plans match twin.</h1>' in body
+    assert body.count('<a href="/plans/twin" title="docs/plans/notes/twin.md"><b>twin</b></a>') == 1
 
     # a title match in any case, with the query's surrounding whitespace trimmed
     for query in ("Zebra", "ZEBRA", "  zebra  "):
         _, _, body = _get(app, "/plans?" + urlencode({"q": query}))
         assert _plan_paths(body) == ["docs/plans/zed/zed.md"], query
-        assert "1 of 5 plans" in _page_text(body)
+        assert re.search(r'<h1>1 plan matches .*?</h1>', body), query
 
     # a repository-relative path match, a title's substring and a literal punctuated path
     _, _, body = _get(app, "/plans?" + urlencode({"q": "notes"}))
@@ -3021,7 +3013,7 @@ def test_plans_fold_only_finished_synced_documents(home, repo, monkeypatch):
 
     monkeypatch.setattr(observe, "plan_groups", counting)
     _, _, body = _get(app, "/plans")
-    assert len(grouped) <= 1
+    assert len(grouped) <= 2  # the page once, plus the new frame's header lights
 
     # only valid, unchanged docs whose own rows are all merged or held fold
     assert _plan_paths(body) == ["docs/plans/broken/broken.md", "docs/plans/draft/draft.md",
@@ -3033,20 +3025,20 @@ def test_plans_fold_only_finished_synced_documents(home, repo, monkeypatch):
     assert not re.search(r"\sopen\b", opening), "the group starts closed"
     group_id = re.search(r'\bid="([^"]*)"', opening)
     assert group_id and group_id.group(1), "the group has a stable details id"
-    assert re.findall(r'<li id="plan-([^"]+)"', inner) == ["demo", "hold"]
-    assert re.search(r"\b2 finished plans\b", _group_summary(inner))
-    assert '<a class="plan-name" href="/plans/demo">demo</a>' in inner
-    assert "docs/plans/demo/demo.md" in inner
+    assert re.findall(r'<li class="plan with-title" id="plan-([^"]+)"', inner) == ["demo", "hold"]
+    assert _group_summary(inner) == "Finished 2 plans"
+    assert '<a href="/plans/demo" title="docs/plans/demo/demo.md"><b>demo</b></a>' in inner
     assert body.index(opening) > body.index('id="plan-wait"'), "the group follows the ordinary list"
 
     # what stays visible keeps its status, counts and why it isn't folded
-    assert '<span class="plan-counts">0 of 1 merged, 1 waiting</span>' in _plan_row(body, "wait")
+    assert '<span class="num">0 of 1</span>' in _plan_row(body, "wait")
     assert 'aria-label="1 waiting"' in _plan_row(body, "wait")
-    assert "Not on the board yet" in _plan_row(body, "draft")        # never loaded
-    assert "Not on the board yet" in _plan_row(body, "shadow")       # its rows are another path's
-    assert '<span class="plan-counts">2 of 2 merged</span>' in _plan_row(body, "stale")  # changed
-    assert "No task contracts" in _plan_row(body, "prose")
-    assert '<h2 id="h-plans">Plans <span class="count">8</span>' in body   # every doc still counts
+    assert '<span class="num">Not loaded</span>' in _plan_row(body, "draft")  # never loaded
+    assert '<span class="num">Not loaded</span>' in _plan_row(body, "shadow")  # rows are another path's
+    assert '<span class="num">Changed</span>' in _plan_row(body, "stale")
+    assert '<span class="num">No tasks</span>' in _plan_row(body, "prose")
+    assert '<span class="num">Invalid</span>' in _plan_row(body, "broken")
+    assert '<h1>6 plans are open.</h1>' in body
 
     # the same group, with the same id, takes in a plan that finishes later
     db = open_db(home)
@@ -3055,8 +3047,9 @@ def test_plans_fold_only_finished_synced_documents(home, repo, monkeypatch):
     _, _, body = _get(app, "/plans")
     opening_again, inner_again = _finished_group(body)
     assert re.search(r'\bid="([^"]*)"', opening_again).group(1) == group_id.group(1)
-    assert re.findall(r'<li id="plan-([^"]+)"', inner_again) == ["demo", "hold", "wait"]
-    assert re.search(r"\b3 finished plans\b", _group_summary(inner_again))
+    assert re.findall(r'<li class="plan with-title" id="plan-([^"]+)"', inner_again) == [
+        "demo", "hold", "wait"]
+    assert _group_summary(inner_again) == "Finished 3 plans"
 
 
 def test_plans_search_reveals_finished_matches_and_clears(home, repo):
@@ -3079,19 +3072,19 @@ def test_plans_search_reveals_finished_matches_and_clears(home, repo):
     group = _finished_group(body)
     assert group, "the finished plan folds behind one Finished group"
     opening, inner = group
-    assert re.findall(r'<li id="plan-([^"]+)"', inner) == ["demo"]
-    assert re.search(r"\b1 finished plan\b", _group_summary(inner))
+    assert re.findall(r'<li class="plan with-title" id="plan-([^"]+)"', inner) == ["demo"]
+    assert _group_summary(inner) == "Finished 1 plan"
     assert not re.search(r"\sopen\b", opening)
 
     # a task id finds the finished plan directly, unfolded, with its counts, cost and id link
     _, _, body = _get(app, "/plans?" + urlencode({"q": "demo-t01"}))
     assert '<main class="wrap" data-refresh="2">' in body
     assert _plan_paths(body) == ["docs/plans/demo/demo.md"]
-    assert "1 of 3 plans" in _page_text(body)
+    assert '<h1>1 plan matches demo-t01.</h1>' in body
     assert _finished_group(body) is None, "a search reveals every match"
     demo = _plan_row(body, "demo")
-    assert '<span class="plan-counts">2 of 2 merged</span>' in demo
-    assert '<span class="num">$2.00</span>' in demo
+    assert '<span class="num">2 of 2</span>' in demo
+    assert '<span class="num cost">$2.00</span>' in demo
     assert re.search(r'<a\b[^>]*href="/plans/demo#task-demo-t01"[^>]*>\s*demo-t01\s*</a>', demo)
     assert _clear_link(body)
 
@@ -3102,18 +3095,19 @@ def test_plans_search_reveals_finished_matches_and_clears(home, repo):
     # Clear returns to the ordinary list, drafts included
     _, _, body = _get(app, "/plans")
     assert _plan_paths(body) == ["docs/plans/draft/draft.md", "docs/plans/live/live.md"]
-    assert re.findall(r'<li id="plan-([^"]+)"', _finished_group(body)[1]) == ["demo"]
+    assert re.findall(r'<li class="plan with-title" id="plan-([^"]+)"',
+                      _finished_group(body)[1]) == ["demo"]
 
     # zero matches on a nonempty checkout, unlike a checkout with no plan docs at all
     _, _, body = _get(app, "/plans?" + urlencode({"q": "nothing here"}))
     assert _plan_paths(body) == []
-    assert "No matching plans" in body and "0 of 3 plans" in _page_text(body)
+    assert "No matching plans" in body and '<h1>No plans match nothing here.</h1>' in body
     assert _clear_link(body)
     for path in sorted((repo / "docs/plans").rglob("*.md"), reverse=True):
         path.unlink()
     for path in ("/plans", "/plans?" + urlencode({"q": "demo"})):
         _, _, body = _get(app, path)
-        assert '<h1 class="lede">No plans yet.</h1>' in body
+        assert '<h1>No plans yet.</h1>' in body
         assert "No matching plans" not in body
         assert "docs/plans/**/*.md" in body
 
@@ -3132,7 +3126,7 @@ def test_plans_search_escapes_and_keeps_the_query(home, repo):
     status, _, body = _get(app, path)
     assert status == 200
     assert _plan_paths(body) == ["docs/plans/amp/amp.md"]
-    assert "1 of 2 plans" in _page_text(body)
+    assert f'<h1>1 plan matches {html.escape(query, quote=True)}.</h1>' in body
     assert html.escape(title, quote=True) in body
     assert query not in body
     assert f'value="{html.escape(query, quote=True)}"' in _q_input(body)
@@ -3152,8 +3146,7 @@ def test_plans_search_escapes_and_keeps_the_query(home, repo):
     # a search starts no job; only Load plans does, and it returns to the search
     assert recording.calls == [] and not (home / "web" / "jobs").exists()
     _, _, page = _get(app, path)
-    form = re.search(r'<form class="inline" method="post" action="/actions/sync">.*?</form>',
-                     page, re.S).group(0)
+    form = re.search(r'<form method="post" action="/actions/sync">.*?</form>', page, re.S).group(0)
     next_ = html.unescape(re.search(r'name="next" value="([^"]*)"', form).group(1))
     destination = urlsplit(next_)
     assert destination.path == "/plans"

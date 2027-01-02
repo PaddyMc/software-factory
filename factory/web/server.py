@@ -401,20 +401,25 @@ class App:
                 db = open_db(self.home, readonly=True)
                 try:
                     query = self._field(self._query(request_path), "q").strip()
-                    page = plans.plans_page(db, docs, self.config, self.home, self.port,
-                                            self.token, query=query).encode()
+                    page = plans.plans_page(db, docs, self.config, self.home, self.token, query,
+                                            request_path, self._notice_job(request_path)).encode()
                 finally:
                     db.close()
                 return self._response(200, "text/html; charset=utf-8", page)
             name = path[len("/plans/"):]
             matches = [doc for doc in docs if doc.name == name]
             if len(matches) != 1:
-                page = plans.plan_error(name, matches, self.config, self.home, self.port).encode()
-                return self._response(404, "text/html; charset=utf-8", page)
+                if matches:
+                    paths = ", ".join(doc.rel for doc in sorted(matches, key=lambda doc: doc.rel))
+                    message = f"{name} names more than one plan doc: {paths}"
+                else:
+                    message = f"{name} isn't a plan in this repository"
+                return self._error(404, "Page not found.", message,
+                                   back=("Back to all plans", "/plans"), request_path=request_path)
             db = open_db(self.home, readonly=True)
             try:
-                page = plans.plan_page(db, matches[0], docs, self.config, self.home, self.port,
-                                       self.token).encode()
+                page = plans.plan_page(db, matches[0], docs, self.config, self.home, self.token,
+                                       request_path, self._notice_job(request_path)).encode()
             finally:
                 db.close()
             return self._response(200, "text/html; charset=utf-8", page)

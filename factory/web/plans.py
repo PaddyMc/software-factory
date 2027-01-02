@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import yaml
 
@@ -65,55 +65,26 @@ def _url(doc: PlanDoc) -> str:
     return "/plans/" + quote(doc.name, safe="")
 
 
-def _sync_form(token: str, next_: str) -> str:
-    return views.action_form("sync", token, next_, "Load plans", "factory sync")
-
-
 def _board_rows(db, doc: PlanDoc, rows):
     return next((tasks for _, tasks in observe.plan_groups(db, rows)
                  if tasks and tasks[0]["plan"] == doc.rel), [])
 
 
-def _strip(db, rows, empty_label: str = "") -> str:
-    infos = [views.status(db, row) for row in rows]
-    _, aria = views._counts(rows, infos)
-    squares = "".join(f'<i class="{info.css}"></i>' for info in infos)
-    return (f'<span class="strip" role="img" aria-label="{views.esc(aria or empty_label)}">'
-            f'{squares}</span>')
+def _strip(db, doc: PlanDoc, rows):
+    """The file's tasks, including contracts this board has not loaded yet."""
+    by_id = {row["id"]: row for row in rows}
+    infos = [views.status(db, by_id[task.id]) if task.id in by_id else views.NOT_LOADED
+             for task in doc.tasks]
+    _, aria = views._counts(doc.tasks, infos)
+    marks = "".join(
+        f'<i class="mark {info.css}" title="{views.esc(task.id)}: {views.esc(info.word)}"></i>'
+        for task, info in zip(doc.tasks, infos))
+    merged = sum(task.id in by_id and by_id[task.id]["status"] == "merged" for task in doc.tasks)
+    html = f'<span class="strip" role="img" aria-label="{views.esc(aria)}">{marks}</span>'
+    return html, aria, merged, len(doc.tasks)
 
 
-def _page_head(db, doc: PlanDoc, rows, config) -> str:
-    counts, _ = views._counts(rows, [views.status(db, row) for row in rows])
-    spent = f"${sum(row['cost_usd'] or 0 for row in rows):.2f}"
-    facts = (
-        '<dl class="facts">'
-        f'<div><dt>tasks</dt><dd>{_strip(db, rows)}</dd></div>'
-        f'<div><dt>status</dt><dd>{views.esc(counts)}</dd></div>'
-        f'<div><dt>spent</dt><dd>{spent}</dd></div>'
-        f'<div><dt>file</dt><dd>{views.esc(doc.rel)}</dd></div></dl>'
-    )
-    crumbs = ('<ol class="crumbs"><li><a href="/">Board</a></li>'
-              '<li><a href="/plans">Plans</a></li>'
-              f'<li>{views.esc(doc.name)}</li></ol>')
-    actions = _page_actions(db, doc, rows, config)
-    return (f'<div class="page-head">{crumbs}<h1 class="lede">{views.esc(doc.title)}</h1>'
-            f'{facts}{actions}</div>')
-
-
-def _page_actions(db, doc: PlanDoc, rows, config) -> str:
-    if not rows:
-        return ""
-    from ..scheduler import startable
-
-    plan = views.board_plan(db, config, doc.name, rows)
-    run = ""
-    if any(startable(db, plan, row["id"], set()) for row in rows):
-        run = f'<a class="btn" href="/run?plan={quote(doc.name, safe="")}">Run plan</a>'
-    board = f'<a class="btn btn-quiet" href="/#plan-{quote(doc.name, safe="")}">Show on the board</a>'
-    return f'<div class="page-acts">{run}{board}</div>'
-
-
-def _drift(doc: PlanDoc, rows) -> tuple[list[str], list[str], list[str]]:
+def _drift(doc: PlanDoc, rows):
     by_id = {row["id"]: row for row in rows}
     ids = {task.id for task in doc.tasks}
     new = [task.id for task in doc.tasks if task.id not in by_id]
@@ -126,7 +97,8 @@ def _drift(doc: PlanDoc, rows) -> tuple[list[str], list[str], list[str]]:
 def _notice(doc: PlanDoc, rows, token: str) -> str:
     if doc.error is not None:
         text = "The board can't load this plan's contracts: " + str(doc.error)
-        return f'<div class="notice notice-bad" role="status"><span>{views.esc(text)}</span></div>'
+        return ('<div class="notice" role="status"><i class="mark s-failed"></i>'
+                f'<span>{views.esc(text)}</span></div>')
     new, changed, removed = _drift(doc, rows)
     if not (new or changed or removed):
         return ""
@@ -137,29 +109,24 @@ def _notice(doc: PlanDoc, rows, token: str) -> str:
         parts.append(f"{len(changed)} changed")
     if removed:
         parts.append(f"{len(removed)} removed")
-    text = ("This plan has changed since the board loaded it: " + ", ".join(parts)
-            + ". Load plans to bring the board up to date.")
-    return ('<div class="notice notice-you" role="status">'
-            f'<span>{views.esc(text)}</span>{_sync_form(token, _url(doc))}</div>')
+    text = "This plan changed after the board loaded it: " + ", ".join(parts) + "."
+    form = views.action_form("sync", token, _url(doc), "Load plans", "factory sync", form_class=None)
+    return ('<div class="notice" role="status"><i class="mark s-attn"></i>'
+            f'<span>{views.esc(text)}</span>{form}</div>')
 
 
-def _task_href(tid: str, by_id) -> str:
-    return (f"/tasks/{quote(tid, safe='')}" if tid in by_id
-            else f"#task-{quote(tid, safe='')}")
-
-
-def _link_task_id(tid: str, by_id) -> str:
-    return f'<a href="{views.esc(_task_href(tid, by_id))}">{views.esc(tid)}</a>'
-
-
-def _link_ids(text: str, by_id) -> str:
+def _readiness(db, text: str, by_id, term) -> str:
+    """Link task ids without making the board's '(status)' annotations part of the link."""
     out, at = [], 0
     for match in re.finditer(r"[a-z0-9]+(?:-[a-z0-9]+)*-t\d{2}[a-z]?", text):
         out.append(views.esc(text[at:match.start()]))
-        out.append(_link_task_id(match.group(0), by_id))
+        out.append(term(match.group(0), False) or views.esc(match.group(0)))
         at = match.end()
     out.append(views.esc(text[at:]))
-    return "".join(out)
+    linked = "".join(out)
+    if linked.startswith("waits for "):
+        linked = "Waits for " + linked[len("waits for "):]
+    return f'<span class="waits">{linked}</span>'
 
 
 def _goal(task: contracts.Task) -> str:
@@ -172,35 +139,24 @@ def _goal(task: contracts.Task) -> str:
 
 def _task_row(db, task: contracts.Task, by_id, link, term) -> str:
     row = by_id.get(task.id)
-    if row is None:
-        state = '<span class="status s-new"><i class="mark"></i>Not loaded</span>'
-        ident = f'<span class="id">{views.esc(task.id)}</span>'
-        why = ""
-        if task.depends_on:
-            why = "waits for " + ", ".join(_link_task_id(dep, by_id) for dep in task.depends_on)
-        attempts, cost = 0, None
-    else:
-        info = views.status(db, row)
-        state = views.status_html(info)
-        ident = (f'<a class="id" href="/tasks/{quote(task.id, safe="")}">'
-                 f'{views.esc(task.id)}</a>')
-        why = _link_ids(db.readiness(task.id), by_id) if info.kind == "waiting" or row["claim"] else ""
+    info = views.status(db, row) if row is not None else views.NOT_LOADED
+    ident = (f'<a href="/tasks/{quote(task.id, safe="")}">{views.esc(task.id)}</a>'
+             if row is not None and link else f'<span>{views.esc(task.id)}</span>')
+    cost = f"${row['cost_usd']:.2f}" if row is not None and row["cost_usd"] is not None else ""
+    waits = []
+    if row is None and task.depends_on:
+        dependencies = ", ".join(term(dep, False) or views.esc(dep) for dep in task.depends_on)
+        waits.append(f'<span class="waits">Waits for {dependencies}</span>')
+    elif row is not None and (row["claim"] or info.kind == "waiting"):
+        waits.append(_readiness(db, db.readiness(task.id), by_id, term))
+    if row is not None:
         url = views.safe_url(row["pr_url"])
         number = views._pr_number(url)
         if url and number:
-            pr = f'<a href="{views.esc(url)}">pull request #{number}</a>'
-            why = (why + " · " if why else "") + pr
-        attempts, cost = row["attempts"], row["cost_usd"]
-    what = f'<div class="goal">{_goal(task)}</div>'
-    if why:
-        what += f'<div class="why">{why}</div>'
-    builds = f"{attempts} build" + ("s" if attempts != 1 else "") if attempts else ""
-    cost_text = f"${cost:.2f}" if cost is not None else ""
-    end = (f'<div class="end"><span class="num quiet">{views.esc(task.risk)}</span>'
-           f'<span class="num quiet builds">{builds}</span>'
-           f'<span class="num cost">{cost_text}</span></div>')
-    return (f'<li class="row" id="task-{views.esc(task.id)}">{state}{ident}'
-            f'<div class="what">{what}</div>{end}</li>')
+            waits.append(f'<span class="waits"><a href="{views.esc(url)}">pull request #{number}</a></span>')
+    return (f'<li class="task" id="task-{views.esc(task.id)}"><i class="mark {info.css}"></i>{ident}'
+            f'<span class="soft">{views.esc(info.word)}</span><span class="num cost">{cost}</span>'
+            f'<span class="goal">{_goal(task)}</span>{"".join(waits)}</li>')
 
 
 class _Renderer:
@@ -240,12 +196,12 @@ class _Renderer:
         info = views.status(self.db, row)
         label = f"<code>{views.esc(word)}</code>" if code else views.esc(word)
         return (f'<a class="task-ref" href="/tasks/{quote(word, safe="")}">'
-                f'<i class="{info.css}"></i>{label}</a>')
+                f'<i class="mark {info.css}"></i>{label}</a>')
 
     @staticmethod
     def _code(body: str) -> str:
-        text = body.removesuffix("\n")
-        return f'<pre class="code"><code>{views.esc(text)}</code></pre>'
+        escaped = views.esc(body.removesuffix("\n"))
+        return f'<pre><code>{escaped}</code></pre>'
 
     def fence(self, lang: str, body: str):
         code = self._code(body)
@@ -263,12 +219,11 @@ class _Renderer:
             return code
         self.contract_block += 1
         self.yaml_bodies[body] -= 1
-        rows = "".join(_task_row(self.db, task, self.by_id, self.link, self.term) for task in tasks)
-        count = len(tasks)
-        summary = f"The contracts as written, {count} task" + ("s" if count != 1 else "")
-        return (f'<ul class="rows task-cards">{rows}</ul>'
-                f'<details class="fold" id="contracts-{self.contract_block}">'
-                f'<summary>{summary}</summary><pre class="code"><code>{views.esc(body)}</code></pre></details>')
+        rows = "".join(_task_row(self.db, task, self.by_id, True, self.term) for task in tasks)
+        return (f'<ul class="plans cards">{rows}</ul>'
+                f'<details class="more" id="contracts-{self.contract_block}">'
+                f'<summary>Show the contracts as written</summary><pre><code>{views.esc(body)}</code></pre>'
+                '</details>')
 
 
 def _contents(headings: list[markdown.Heading]) -> str:
@@ -285,132 +240,121 @@ def _contents(headings: list[markdown.Heading]) -> str:
     for item, children in entries:
         nested = f'<ol>{"".join(f"<li>{child}</li>" for child in children)}</ol>' if children else ""
         items.append(f"<li>{item}{nested}</li>")
-    return ('<nav class="toc" aria-labelledby="h-toc"><h2 id="h-toc">Contents</h2>'
-            f'<ol>{"".join(items)}</ol></nav>')
+    return f'<nav class="toc" aria-label="Contents"><ol>{"".join(items)}</ol></nav>'
 
 
-def plan_page(db, doc: PlanDoc, docs: list[PlanDoc], config, home, port, token: str) -> str:
-    rows = db.tasks()
-    board = _board_rows(db, doc, rows)
-    renderer = _Renderer(db, doc, docs, rows)
+def plan_page(db, doc: PlanDoc, docs: list[PlanDoc], config, home: Path, token: str,
+              request_path: str, job=None) -> str:
+    rows = _board_rows(db, doc, db.tasks())
+    strip, _, merged, total = _strip(db, doc, rows)
+    facts = []
+    if total:
+        facts.append(f'<div><dt>Tasks</dt> <dd>{strip}</dd></div>')
+        facts.append(f'<div><dt>Merged</dt> <dd>{merged} of {total}</dd></div>')
+    cost = views._plan_cost(rows)
+    if cost:
+        facts.append(f'<div><dt>Cost</dt> <dd>{cost}</dd></div>')
+    facts.append(f'<div><dt>File</dt> <dd>{views.esc(doc.rel)}</dd></div>')
+    actions = ""
+    if rows:
+        from ..scheduler import startable
+        plan = views.board_plan(db, config, doc.name, rows)
+        if any(startable(db, plan, row["id"], set()) for row in rows):
+            actions = (f'<div class="acts"><a class="btn btn-main" href="/run?plan={quote(doc.name, safe="")}" '
+                       f'title="factory run {views.esc(doc.name)}">Run plan</a></div>')
+    body = views._activity_notice(job)
+    body += (f'<div class="head"><p class="crumb"><a href="/plans">Plans</a></p>'
+             f'<h1>{views.esc(doc.title)}</h1><dl class="facts">{"".join(facts)}</dl>{actions}</div>')
+    body += _notice(doc, rows, token)
+    renderer = _Renderer(db, doc, docs, db.tasks())
     rendered = markdown.render(doc.text, fence=renderer.fence, link=renderer.link, term=renderer.term)
-    body = (_page_head(db, doc, board, config) + _notice(doc, rows, token)
-            + f'<div class="doc">{_contents(rendered.headings)}<div class="prose">{rendered.html}</div></div>')
-    return views._page(doc.name, config.name, home, port, body, current="plans")
+    body += (f'<div class="doc">{_contents(rendered.headings)}'
+             f'<div class="prose">{rendered.html}</div></div>')
+    return views._frame(db, config, home, token, request_path, doc.name, body, current="plans")
 
 
-def _awaiting_board(doc: PlanDoc) -> bool:
-    return bool(doc.tasks) or doc.error is not None
+def _search_hit(doc: PlanDoc, query: str):
+    """Metadata and defined task ids match; task prose and other plans' references do not."""
+    folded = query.casefold()
+    if any(folded in text.casefold() for text in (doc.name, doc.title, doc.rel)):
+        return doc, None
+    hit = next((task.id for task in doc.tasks if folded in task.id.casefold()), None)
+    return (doc, hit) if hit is not None else None
 
 
-def _search_form(query: str) -> str:
-    clear = '<a class="btn btn-quiet" href="/plans">Clear</a>' if query else ""
-    return (f'<form class="plan-search" method="get" action="/plans">'
-            f'<div class="field"><label for="plan-search-q">Search plans</label>'
-            f'<input id="plan-search-q" type="search" name="q" value="{views.esc(query)}" '
-            'aria-describedby="plan-search-hint" autocomplete="off">'
-            '<span class="hint" id="plan-search-hint">Name, title, path or task ID</span></div>'
-            f'<div class="plan-search-actions"><button class="btn" type="submit">Search</button>'
-            f'{clear}</div></form>')
+def _finished(doc: PlanDoc, rows) -> bool:
+    return (doc.error is None and bool(doc.tasks) and bool(rows) and not any(_drift(doc, rows))
+            and all(row["status"] in ("merged", "abandoned") for row in rows))
 
 
-def _search_hit(doc: PlanDoc, query: str) -> tuple[PlanDoc, str | None] | None:
-    """Return a document and, for an ID-only hit, its first matching task ID."""
-    metadata = any(query in field.casefold() for field in (doc.name, doc.title, doc.rel))
-    task_id = next((task.id for task in doc.tasks if query in task.id.casefold()), None)
-    if not metadata and task_id is None:
-        return None
-    return doc, None if metadata else task_id
+def _plan_note(doc: PlanDoc, rows) -> str | None:
+    if doc.error is not None:
+        return "Invalid"
+    if not rows:
+        return "Not loaded" if doc.tasks else "No tasks"
+    if any(_drift(doc, rows)):
+        return "Changed"
+    return None
 
 
-def _finished(doc: PlanDoc, board) -> bool:
-    return (doc.error is None and bool(doc.tasks) and bool(board)
-            and not any(_drift(doc, board))
-            and all(row["status"] in observe.DONE for row in board))
+def _plan_row(db, doc: PlanDoc, rows, match=None) -> str:
+    strip, _, merged, total = _strip(db, doc, rows)
+    matching = ""
+    if match is not None:
+        matching = (f'<span class="title">Matching task <a href="{_url(doc)}#task-{quote(match, safe="")}">'
+                    f'{views.esc(match)}</a></span>')
+    note = _plan_note(doc, rows)
+    count = note or f"{merged} of {total}"
+    return (f'<li class="plan with-title" id="plan-{views.esc(doc.name)}"><span>'
+            f'<a href="{_url(doc)}" title="{views.esc(doc.rel)}"><b>{views.esc(doc.name)}</b></a>'
+            f'<span class="title">{views.esc(doc.title)}</span>{matching}</span>{strip}'
+            f'<span class="num">{views.esc(count)}</span>'
+            f'<span class="num cost">{views._plan_cost(rows)}</span></li>')
 
 
-def _plan_item(db, doc: PlanDoc, board, task_id: str | None = None, folded: bool = False) -> str:
-    if board:
-        counts, _ = views._counts(board, [views.status(db, row) for row in board])
-        empty_label = ""
-    else:
-        awaiting = _awaiting_board(doc)
-        counts = "Not on the board yet" if awaiting else "No task contracts"
-        empty_label = "not on the board" if awaiting else "no task contracts"
-    match = ""
-    if task_id is not None:
-        href = f"{_url(doc)}#task-{quote(task_id, safe='')}"
-        match = (f'<span class="plan-match">Matching task '
-                 f'<a href="{views.esc(href)}">{views.esc(task_id)}</a></span>')
-    path_class = "plan-path plan-path-finished" if folded else "plan-path"
-    return (f'<li id="plan-{views.esc(doc.name)}">'
-            f'<a class="plan-name" href="{_url(doc)}">{views.esc(doc.name)}</a>'
-            f'{_strip(db, board, empty_label)}'
-            f'<span class="plan-about"><span class="plan-title">{views.esc(doc.title)}</span>'
-            f'<span class="{path_class}">{views.esc(doc.rel)}</span>{match}</span>'
-            f'<span class="plan-end"><span class="plan-counts">{views.esc(counts)}</span>'
-            f'<span class="num">{views._plan_cost(board)}</span></span></li>')
-
-
-def plans_page(db, docs: list[PlanDoc], config, home, port, token: str, query: str = "") -> str:
+def plans_page(db, docs: list[PlanDoc], config, home: Path, token: str, query: str = "",
+               request_path: str = "/plans", job=None) -> str:
     query = query.strip()
-    rows = db.tasks()
-    ordered = sorted(docs, key=lambda doc: (doc.name, doc.rel))
-    groups = observe.plan_groups(db, rows)
-    board_by_path = {tasks[0]["plan"]: tasks for _, tasks in groups if tasks}
-    working = sum(bool(board_by_path.get(doc.rel)) and any(
-        row["status"] not in ("merged", "abandoned", "on_hold")
-        for row in board_by_path[doc.rel]) for doc in ordered)
-    unloaded = sum(_awaiting_board(doc) and not board_by_path.get(doc.rel) for doc in ordered)
-    if query:
-        folded_query = query.casefold()
-        visible = [hit for doc in ordered if (hit := _search_hit(doc, folded_query)) is not None]
+    docs = sorted(docs, key=lambda doc: (doc.name, doc.rel))
+    groups = observe.plan_groups(db, db.tasks())
+    board = {rows[0]["plan"]: rows for _, rows in groups if rows}
+    searching = bool(query)
+    if searching:
+        visible = [hit for doc in docs if (hit := _search_hit(doc, query))]
         finished = []
-        lede = f"{len(visible)} of {len(ordered)} plans"
+        count = len(visible)
+        heading = ("No plans match" if count == 0 else
+                   f"{count} plan{'s' if count != 1 else ''} match{'es' if count == 1 else ''}")
+        heading += f" {views.esc(query)}."
     else:
-        if ordered:
-            lede = f"{len(ordered)} plan" + ("s" if len(ordered) != 1 else "") + f", {working} with work left."
-            if unloaded:
-                lede += f" {unloaded} " + ("isn't" if unloaded == 1 else "aren't") + " on the board yet."
-        else:
-            lede = "No plans yet."
-        visible, finished = [], []
-        for doc in ordered:
-            target = finished if _finished(doc, board_by_path.get(doc.rel, [])) else visible
-            target.append((doc, None))
-    if not ordered:
-        lede = "No plans yet."
-    items = "".join(_plan_item(db, doc, board_by_path.get(doc.rel, []), task_id)
-                    for doc, task_id in visible)
-    listing = f'<ul class="plan-list">{items}</ul>'
-    if query and not visible and ordered:
-        listing += '<p class="empty">No matching plans.</p>'
+        visible = [(doc, None) for doc in docs if not _finished(doc, board.get(doc.rel, []))]
+        finished = [(doc, None) for doc in docs if _finished(doc, board.get(doc.rel, []))]
+        count = len(visible)
+        heading = (f"{count} plan{'s' if count != 1 else ''} "
+                   f"{'is' if count == 1 else 'are'} open.")
+    if not docs:
+        heading = "No plans yet."
+    sub = ""
+    if not docs:
+        globs = ", ".join(config.plans)
+        sub = f'<p class="sub">The config&#x27;s <code>plans</code> globs are <code>{views.esc(globs)}</code>.</p>'
+    field = (f'<input type="search" name="q" value="{views.esc(query)}" '
+             'aria-label="Find a plan or a task" placeholder="Find a plan or a task">')
+    clear = '<a class="btn btn-quiet" href="/plans">Clear</a>' if searching else ""
+    form = (f'<form class="search" method="get" action="/plans" role="search">{field}'
+            f'<button class="btn">Search</button>{clear}</form>')
+    body = views._activity_notice(job)
+    body += f'<div class="head"><h1>{heading}</h1>{sub}</div>{form}'
+    if visible or (searching and docs):
+        label = "Matching plans" if searching else "Open plans"
+        rows = "".join(_plan_row(db, doc, board.get(doc.rel, []), match) for doc, match in visible)
+        empty = '<p class="sub">No matching plans.</p>' if searching and not visible else ""
+        body += f'<section class="block" aria-label="{label}"><ul class="plans">{rows}</ul>{empty}</section>'
     if finished:
-        folded = "".join(_plan_item(db, doc, board_by_path.get(doc.rel, []), folded=True)
-                         for doc, _ in finished)
-        label = "1 finished plan" if len(finished) == 1 else f"{len(finished)} finished plans"
-        listing += (f'<details class="finished plans-finished" id="finished">'
-                    f'<summary>{label}</summary><ul class="plan-list">{folded}</ul></details>')
-    empty = ""
-    if not ordered:
-        empty = ('<p class="fine">The config\'s <code>plans</code> globs are '
-                 f'<code>{views.esc(", ".join(config.plans))}</code>.</p>')
-    heading = (f'<h2 id="h-plans">Plans <span class="count">{len(ordered)}</span> '
-               f'<span class="aside mono">{views.esc(", ".join(config.plans))}</span></h2>')
-    section = (f'<section class="block" aria-labelledby="h-plans">{heading}{_search_form(query)}'
-               f'{listing}</section>')
-    body = f'<div class="page-head"><h1 class="lede">{views.esc(lede)}</h1>{empty}</div>{section}'
-    next_ = "/plans" + ("?" + urlencode({"q": query}) if query else "")
-    return views._page("Plans", config.name, home, port, body, refresh=2, current="plans",
-                       top_end=_sync_form(token, next_))
-
-
-def plan_error(name: str, matches: list[PlanDoc], config, home, port) -> str:
-    if matches:
-        paths = ", ".join(doc.rel for doc in sorted(matches, key=lambda doc: doc.rel))
-        lede = f"{name} names more than one plan doc: {paths}"
-    else:
-        lede = f"{name} isn't a plan in this repository"
-    body = (f'<div class="page-head"><h1 class="lede">{views.esc(lede)}</h1>'
-            '<p class="fine"><a href="/plans">Back to all plans</a></p></div>')
-    return views._page("Plans", config.name, home, port, body, current="plans")
+        rows = "".join(_plan_row(db, doc, board.get(doc.rel, [])) for doc, _ in finished)
+        count = len(finished)
+        body += ('<section class="block" aria-label="Finished plans"><details class="fold" id="finished">'
+                 f'<summary><b>Finished</b><span class="soft">{count} plan{"s" if count != 1 else ""}</span></summary>'
+                 f'<div><ul class="plans">{rows}</ul></div></details></section>')
+    return views._frame(db, config, home, token, request_path, "Plans", body,
+                        refresh=2, current="plans")
