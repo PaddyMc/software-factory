@@ -522,7 +522,8 @@ class App:
                                        request_path=request_path)
                 page = views.task(db, self.home, self.project, self.port, task_id, self.token,
                                   self._notice_job(request_path),
-                                  plan_links=self._plan_links(), cfg=self.config).encode()
+                                  plan_links=self._plan_links(), cfg=self.config,
+                                  request_path=request_path).encode()
             finally:
                 db.close()
             return self._response(200, "text/html; charset=utf-8", page)

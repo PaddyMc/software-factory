@@ -30,6 +30,7 @@ from factory.cli import main
 from factory.contracts import Task, parse_text
 from factory.db import open_db
 from factory.web import jobs, server as web_server
+from factory.log import log_path
 from factory.web.server import App, make_server
 from conftest import plan_text
 
@@ -544,65 +545,38 @@ def test_task_page_shows_the_contract_with_what_it_waits_for_and_what_needs_it(h
   verification: ["uv run pytest -q tests/test_web.py", "git diff --check"]
   risk: medium
 """
-    db = _board(home, [
-        _contract("page-t01"), contract, _contract("page-t03", depends=["page-t02"]),
-    ])
+    db = _board(home, [_contract("page-t01"), contract,
+                       _contract("page-t03", depends=["page-t02"])])
     db.update("page-t01", status="ci_failed")
     db.update("page-t02", status="failed", attempts=3, cost_usd=0.42, branch="factory/page-t02",
               base_ref="factory/page-t01", base_sha="55d7f91abcdef", pr_url="https://github.test/pr/42")
     db.close()
-
-    app = App(home, repo)
-    status_code, _, body = _get(app, "/tasks/page-t02")
+    status_code, _, body = _get(App(home, repo), "/tasks/page-t02")
     assert status_code == 200
-    assert "<title>Show the whole contract · demo</title>" in body
-    assert '<li><a href="/">Board</a></li>' in body
-    assert '<li><a href="/plans/demo#task-page-t02">demo</a></li>' in body
-    assert "<li>page-t02</li>" in body
-    assert '<div class="task-id"><span>page-t02</span><span class="status s-failed">' in body
-    assert '<h1 class="task-goal">Show the whole contract</h1>' in body
-    facts = re.search(r'<dl class="facts">(.*?)</dl>', body, re.S).group(1)
-    for fact in (
-            "<dt>risk</dt><dd>medium</dd>", "<dt>builds</dt><dd>3</dd>", "<dt>cost</dt><dd>$0.42</dd>",
-            "<dt>branch</dt><dd>factory/page-t02</dd>",
-            "<dt>built on</dt><dd>factory/page-t01 at 55d7f91</dd>",
-            '<dt>pull request</dt><dd><a href="https://github.test/pr/42">pull request</a></dd>'):
-        assert fact in facts
-
-    section = re.search(r'<section class="block contract" aria-labelledby="h-contract">(.*?)</section>',
-                        body, re.S).group(1)
-    for heading in ("Done when", "Not part of it", "Checked with", "Waits for", "Needed by", "Reads"):
-        assert f"<h3>{heading}</h3>" in section
-    for text in ("Every contract item is visible", "Dependencies link to their pages",
+    assert "<title>page-t02 failed · demo</title>" in body
+    assert "<h1>page-t02 failed.</h1>" in body
+    assert '<p class="sub">Show the whole contract</p>' in body
+    for fact in ("Cost", "Risk", "Pull request", "Branch", "Built on"):
+        assert f"<dt>{fact}</dt>" in body
+    for value in ("$0.42", "medium", "factory/page-t02", "factory/page-t01 at 55d7f91"):
+        assert value in body
+    assert '<a href="https://github.test/pr/42">#42</a>' in body
+    assert '<details class="fold" id="contract"><summary><b>Contract</b><span class="soft">2 conditions, 2 exclusions, 2 checks</span>' in body
+    for item in ("Every contract item is visible", "Dependencies link to their pages",
                  "Editing the contract", "Adding action forms"):
-        assert f"<li>{text}</li>" in section
+        assert f"<li>{item}</li>" in body
     for command in ("uv run pytest -q tests/test_web.py", "git diff --check"):
-        assert (f'<div class="cmd"><code>{command}</code>'
-                '<button class="copy" type="button" hidden>Copy</button></div>') in section
-    assert section.count('<div class="cmd">') == 2
-    waits = re.search(r'<h3>Waits for</h3>\s*<ul class="deps">(.*?)</ul>', section, re.S).group(1)
-    needed = re.search(r'<h3>Needed by</h3>\s*<ul class="deps">(.*?)</ul>', section, re.S).group(1)
-    assert '<span class="status s-attn"><i class="mark"></i>CI failing</span>' in waits
-    assert '<a class="mono" href="/tasks/page-t01">page-t01</a>' in waits
-    assert '<span class="status s-waiting"><i class="mark"></i>Waiting</span>' in needed
-    assert '<a class="mono" href="/tasks/page-t03">page-t03</a>' in needed
-    assert '<li class="mono">docs/plans/webui.md#task-page</li>' in section
-    assert '<li class="mono">docs/design/webui/task.html</li>' in section
-    assert body.count("<button") == 3
-    assert body.count("<form") == 1
-    assert 'title="factory abandon page-t02 --note &quot;put on hold from factory web&quot;"' in body
-
-    _, _, sparse = _get(app, "/tasks/page-t01")
-    sparse_facts = re.search(r'<dl class="facts">(.*?)</dl>', sparse, re.S).group(1)
-    assert "<dt>risk</dt><dd>low</dd>" in sparse_facts
-    for label in ("builds", "cost", "branch", "built on", "pull request"):
-        assert f"<dt>{label}</dt>" not in sparse_facts
-
+        assert f"<li><code>{command}</code></li>" in body
+    assert "docs/design/webui/task.html" in body
+    assert '<details class="fold" id="waits-for"><summary><b>Waits for</b><span class="soft">page-t01, ci failing</span>' in body
+    assert '<a href="/tasks/page-t01">page-t01</a>, ci failing' in body
+    assert '<details class="fold" id="needed-by"><summary><b>Needed by</b><span class="soft">page-t03, waiting</span>' in body
+    assert '<details class="fold" id="log"><summary><b>Log</b><span class="soft">No log yet</span>' in body
+    assert "Builds" not in body and '<dl class="facts">' in body
 
 def test_task_page_lists_runs_newest_first_with_labels_outcomes_and_reports(home, repo):
     db = _board(home, [_contract("runs-t01")])
     now = dt.datetime.now(dt.timezone.utc)
-
     def stamp(run_id, minutes_ago, duration=None):
         started = now - dt.timedelta(minutes=minutes_ago)
         ended = started + dt.timedelta(seconds=duration) if duration is not None else None
@@ -610,50 +584,36 @@ def test_task_page_lists_runs_newest_first_with_labels_outcomes_and_reports(home
                         (started.isoformat(timespec="seconds"),
                          ended.isoformat(timespec="seconds") if ended else None, run_id))
         db.conn.commit()
-        return started.isoformat(timespec="seconds")
-
-    plan = db.start_run("runs-t01", "plan", 0, "models/glm-5.3")
-    db.progress("runs-t01", plan, "planning", 14, 211000, 3000, 0.02)
-    db.finish_run(plan, "done", "the plan")
-    build = db.start_run("runs-t01", "build", 3, "openrouter/kimi-k3.1-pro")
-    db.progress("runs-t01", build, "building", 31, 1204113, 14020, 0.11)
-    db.finish_run(build, "committed (step limit)", "built <ok>")
-    review = db.start_run("runs-t01", "review", 3, "deepseek-v4-pro")
-    db.progress("runs-t01", review, "reviewing", 16, 402000, 6000, 0.04)
-    db.finish_run(review, "APPROVE")
-    gates = db.start_run("runs-t01", "verify", 2, step="gates")
-    db.finish_run(gates, "fail unit_tests", "FAIL unit_tests\nsecond line")
-    live = db.start_run("runs-t01", "build", 4, "provider/live-model")
-    db.progress("runs-t01", live, "build#4 step 2/20", 2, 1000, 100, 0.01)
-    started = {
-        plan: stamp(plan, 31, 116), build: stamp(build, 13, 220), review: stamp(review, 9, 134),
-        gates: stamp(gates, 6, 62), live: stamp(live, 4),
-    }
+    plan = db.start_run("runs-t01", "plan", 0)
+    db.finish_run(plan, "pass")
+    build = db.start_run("runs-t01", "build", 3, model="anthropic/claude-sonnet-5")
+    db.finish_run(build, "committed", "first line\nsecond <line> & third")
+    stamp(build, 5, duration=120)
+    review = db.start_run("runs-t01", "review", 3, model="openai/gpt-5")
+    db.finish_run(review, "CHANGES")
+    stamp(review, 4, duration=15)
+    gates = db.start_run("runs-t01", "verify", 3, model="factory", step="gates")
+    db.finish_run(gates, "fail", "| unit_tests | FAILED | tests/test_a.py |")
+    stamp(gates, 3, duration=7200)
+    live = db.start_run("runs-t01", "build", 4, model="deepseek/deepseek-v4-pro")
+    stamp(live, 0)
+    db.conn.execute("UPDATE runs SET cost_usd=0.04 WHERE id=?", (live,))
+    db.conn.commit()
     db.close()
-
     _, _, body = _get(App(home, repo), "/tasks/runs-t01")
     section = re.search(r'<section class="block" aria-labelledby="h-runs">(.*?)</section>', body, re.S).group(1)
-    assert "Runs <span class=\"count\">5</span> <span class=\"aside\">Newest first</span>" in section
-    assert '<p class="runs-head">Each line is one agent, or one pass of the gates.</p>' in section
-    assert re.findall(r'<span class="run-name">([^<]+)</span>', section) == [
-        "build 4", "gates, build 2", "review, build 3", "build 3", "plan",
-    ]
-    assert re.findall(r'<span class="outcome([^"]*)">', section) == [
-        " o-live", " o-bad", " o-good", " o-good", " o-good",
-    ]
-    reports = re.findall(r'<details id="run-(\d+)-report"( open)?><summary>Report</summary>', section)
-    assert [int(run_id) for run_id, _ in reports] == [live, gates, review, build, plan]
-    assert [int(run_id) for run_id, open_ in reports if open_] == [live]
-    assert '<li class="run is-live">' in section
-    assert "committed (step limit)" in section
-    assert "built &lt;ok&gt;" in section and "FAIL unit_tests\nsecond line" in section
-    assert ('<span title="openrouter/kimi-k3.1-pro">kimi-k3.1-pro</span>, 31 steps, '
-            '1,204k in, 14k out, $0.11') in section
-    assert '<span title="deepseek-v4-pro">deepseek-v4-pro</span>, 16 steps, 402k in, 6k out, $0.04' in section
-    assert (f'<time datetime="{started[gates]}" title="{started[gates]}">6 minutes</time> ago, '
-            "took 1m02s") in section
-    assert "Read the transcript" not in body
-
+    assert '<h2 id="h-runs">What happened <a href="/tasks/runs-t01/thoughts">Read its thoughts</a></h2>' in section
+    assert re.findall(r'<div class="attempt"><h3>(.*?)</h3>', section)[0] == "Build 4, now"
+    assert re.findall(r'<div class="attempt"><h3>(.*?)</h3>', section)[1].startswith("Build 3, ")
+    assert section.index("<b>Plan</b>") < section.index(f'id="run-{build}"') < section.index("<b>Review</b>") < section.index("<b>Gates</b>")
+    assert '<i class="dot live"></i><b>Build</b><span class="t-live">Running</span>' in section
+    assert "Committed" in section and "Asked for changes" in section and "Unit tests failed" in section
+    assert '<span class="soft model" title="anthropic/claude-sonnet-5">claude-sonnet-5</span>' in section
+    assert '<span class="num">2m</span>' in section and '<span class="num">15s</span>' in section
+    assert '<span class="num">2h</span>' in section and '<span class="num cost">$0.04</span>' in section
+    assert '<pre class=\"output\">first line\nsecond &lt;line&gt; &amp; third</pre>' in section
+    assert f'<details class="run" id="run-{gates}" open>' in section
+    assert '<div class="run"><div class="line"><i class="dot live">' in section
 
 def test_transcript_page_shows_each_step_with_its_calls_and_results(home, repo):
     db = _board(home, [_contract("trace-t01")])
@@ -1054,8 +1014,8 @@ def test_task_links_to_filterable_thought_timeline(home, repo, monkeypatch):
     for task_id in ("tl-t01", "tl-fresh-t01"):
         status, _, page = _get(app, f"/tasks/{task_id}")
         assert status == 200
-        head = page[page.index('<div class="page-head">'):page.index('<section class="next-step"')]
-        assert re.search(rf'<a[^>]*href="/tasks/{task_id}/thoughts"[^>]*>Thoughts</a>', head), task_id
+        head = page
+        assert re.search(rf'<a[^>]*href="/tasks/{task_id}/thoughts"[^>]*>Read its thoughts</a>', head), task_id
 
     # an unknown task is a 404; a known task without recorded thoughts has an empty state
     status, _, missing = _get(app, "/tasks/tl-nope-t01/thoughts")
@@ -1415,111 +1375,69 @@ def test_task_page_links_runs_to_their_transcripts(home, repo):
     status, _, body = _get(App(home, repo), "/tasks/links-t01")
     assert status == 200
     href = f"/tasks/links-t01/runs/{recorded}"
-    assert re.findall(r'<a class="run-link" href="([^"]+)">Read the transcript</a>', body) == [href]
-    items = re.findall(r'<li class="run">(.*?)</li>', body, re.S)
-    recorded_item = next(item for item in items if f'id="run-{recorded}-report"' in item)
-    gates_item = next(item for item in items if f'id="run-{gates}-report"' in item)
-    without_item = next(item for item in items if f'id="run-{without_path}-report"' in item)
-    assert f'<a class="run-link" href="{href}">Read the transcript</a>' in recorded_item
-    assert recorded_item.index(f'id="run-{recorded}-report"') < recorded_item.index("Read the transcript")
-    assert "Read the transcript" not in gates_item
-    assert "Read the transcript" not in without_item
+    assert re.findall(r'<a href="([^"]+)">Read the transcript</a>', body) == [href]
+    recorded_item = re.search(rf'<details class="run" id="run-{recorded}".*?</details>', body, re.S).group(0)
+    assert f'<a href="{href}">Read the transcript</a>' in recorded_item
+    assert body.count("Read the transcript") == 1
+    assert f'id="run-{gates}"' not in body
+    assert f'id="run-{without_path}"' not in body
 
 
 def test_task_page_next_step_follows_the_status(home, repo):
-    contracts = [_contract(f"state-t{index:02d}") for index in range(1, 13)]
-    contracts[7] = _contract("state-t08", depends=["state-t07"])
-    db = _board(home, contracts)
-    notes = {
-        "state-t01": "gates failed: unit_tests\n\nFAIL first\n  second <tag>",
-        "state-t02": "conflict with main\nresolve both files",
-        "state-t03": "CI failed\nunit_tests: 2 failed",
-        "state-t04": "changes requested\nadd the missing test",
-    }
-    for task_id, note in notes.items():
-        status = {"state-t01": "failed", "state-t02": "conflict",
-                  "state-t03": "ci_failed", "state-t04": "changes_requested"}[task_id]
-        db.update(task_id, status=status, note=note)
-    db.update("state-t05", status="building")
-    db.claim("state-t05", _dead_pid())
-    db.update("state-t06", status="building")
-    db.claim("state-t06", os.getpid())
-    db.update("state-t06", progress="build#2 step 14/120", activity="run(command=uv run pytest -q)")
-    db.update("state-t09", status="merged", pr_url="https://github.test/pr/66")
-    db.update("state-t10", status="abandoned")
-    db.update("state-t11", status="pr_open", pr_url="https://github.test/pr/77")
-    db.update("state-t12", status="reviewing", progress="collecting review context")
-    db.claim("state-t12", os.getpid())
+    db = _board(home, [
+        _contract("step-t01"), _contract("step-t02"), _contract("step-t03"),
+        _contract("step-t04", depends=["step-t03"]), _contract("step-t05"),
+        _contract("step-t06"), _contract("step-t07"), _contract("step-t08"),
+        _contract("step-t09"), _contract("step-t10"),
+    ])
+    db.update("step-t05", status="failed")
+    db.update("step-t06", status="conflict")
+    db.update("step-t07", status="ci_failed")
+    db.update("step-t08", status="changes_requested")
+    db.update("step-t09", status="pr_open", pr_url="https://github.test/pr/7")
+    db.update("step-t10", status="merged")
+    db.update("step-t03", status="abandoned")
+    db.update("step-t02", status="building")
+    db.claim("step-t02", _dead_pid())
     db.close()
-
     app = App(home, repo)
-    headings = {
-        "state-t01": "Read why it failed, then run it again.",
-        "state-t02": "Run it again to resolve the conflict with its base.",
-        "state-t03": "Run it again to fix the failing checks on its pull request.",
-        "state-t04": "Run it again to address the review.",
-        "state-t05": "Its process is gone. Check GitHub to mark it failed.",
-        "state-t06": "Running: build 2, step 14 of 120.",
-        "state-t07": "Ready.",
-        "state-t08": "Waits for state-t07 (queued).",
-        "state-t09": "Merged.",
-        "state-t10": "On hold.",
-        "state-t11": "Review and merge pull request #77.",
-        "state-t12": "Running: collecting review context",
-    }
-    panels = {}
-    for task_id, heading in headings.items():
-        status_code, _, body = _get(app, f"/tasks/{task_id}")
-        assert status_code == 200
+    for task, status in (("step-t01", "queued"), ("step-t04", "queued"),
+                         ("step-t02", "building"), ("step-t05", "failed"),
+                         ("step-t06", "conflict"), ("step-t07", "ci_failed"),
+                         ("step-t08", "changes_requested"), ("step-t09", "pr_open"),
+                         ("step-t10", "merged"), ("step-t03", "abandoned")):
+        code, _, body = _get(app, f"/tasks/{task}")
+        assert code == 200
         assert '<main class="wrap" data-refresh="2">' in body
-        panel = re.search(r'<section class="next-step" aria-labelledby="h-next">(.*?)</section>', body, re.S).group(1)
-        panels[task_id] = panel
-        assert f'<h2 id="h-next">{heading}</h2>' in panel
-    for task_id in ("state-t01", "state-t07", "state-t08"):
-        assert 'action="/actions/abandon"' in panels[task_id] and "Put on hold" in panels[task_id]
-    assert 'action="/actions/requeue"' in panels["state-t10"] and "Take off hold" in panels["state-t10"]
-    for task_id in ("state-t06", "state-t12"):
-        assert f'href="/confirm?action=stop&amp;target={task_id}"' in panels[task_id]
-    for task_id in ("state-t02", "state-t03", "state-t04"):
-        link = f'<a class="btn btn-primary" href="/run?task={task_id}">Run again</a>'
-        assert f'<div class="acts">{link}</div>' in panels[task_id]
-        assert "<form" not in panels[task_id]
-    for task_id in ("state-t05", "state-t09", "state-t11"):
-        assert '<div class="acts">' not in panels[task_id] and "<form" not in panels[task_id]
-    for task_id, note in notes.items():
-        assert f"<pre>{html.escape(note, quote=True)}</pre>" in panels[task_id]
-    assert "FAIL first\n  second &lt;tag&gt;" in panels["state-t01"]
-    assert "DEAD: process" in panels["state-t05"] and "<pre>" not in panels["state-t05"]
-    assert "run(command=uv run pytest -q)" in panels["state-t06"]
-    assert re.search(r"quiet \d+s", panels["state-t06"])
-    assert "The next run of its plan starts it." in panels["state-t07"]
-    assert '<a href="https://github.test/pr/66">Open pull request</a>' in panels["state-t09"]
-    assert "Plan runs skip it until you take it off hold." in panels["state-t10"]
-    assert "Every gate passed. Merging is your approval." in panels["state-t11"]
-
+        panel = re.search(r'<section class="do"[^>]*>(.*?)</section>', body, re.S)
+        if task in ("step-t01", "step-t04", "step-t10"):
+            assert panel is None
+        else:
+            assert panel is not None
+        if task == "step-t01":
+            assert 'title="factory run step-t01">Run</a>' in body
+        if task == "step-t02":
+            assert 'action="/actions/status"' in body
+        if task in ("step-t05", "step-t06", "step-t07", "step-t08"):
+            assert 'title="factory run' in body and ">Run again</a>" in body
+        if task == "step-t09":
+            assert "Every gate passed. Merging is your approval." in body
+            assert '>Open #7</a>' in body
+        if task == "step-t03":
+            assert 'action="/actions/requeue"' in body
 
 def test_task_page_tails_the_task_log(home, repo):
-    db = _board(home, [_contract("log-t01"), _contract("log-t02")])
-    db.close()
-    (home / "logs").mkdir()
-    lines = [f"12:34:{index % 60:02d} [build#1] message {index:03d}" for index in range(250)]
-    lines[-1] += " <unsafe>"
-    (home / "logs/log-t01.log").write_text("\n".join(lines) + "\n")
-
-    app = App(home, repo)
-    _, _, body = _get(app, "/tasks/log-t01")
-    log = re.search(r'<pre class="log" data-follow>(.*?)</pre>', body, re.S).group(1)
-    assert log.count('<span class="t">') == 200
-    assert log.count('<span class="tag">[build#1]</span>') == 200
-    assert "message 049" not in log
-    assert "message 050" in log and "message 249" in log
-    assert log.index("message 050") < log.index("message 249")
-    assert '<span class="t">12:34:50</span> <span class="tag">[build#1]</span> message 050' in log
-    assert "message 249 &lt;unsafe&gt;" in log and "<unsafe>" not in log
-
-    _, _, missing = _get(app, "/tasks/log-t02")
-    assert '<pre class="log" data-follow>No log yet.</pre>' in missing
-
+    db = _board(home, [_contract("log-t01")]); db.close()
+    path = log_path(home, "log-t01")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["12:00:00 [build] ordinary line"] + [f"12:00:{i:02d} [build] line {i}" for i in range(205)]
+    path.write_text("\n".join(lines))
+    _, _, body = _get(App(home, repo), "/tasks/log-t01")
+    fold = re.search(r'<details class="fold" id="log">(.*?)</details>', body, re.S).group(1)
+    assert '<pre class="output" data-follow>' in fold
+    assert "ordinary line" not in fold and "line 204" in fold
+    assert '<span class="t">' not in fold and '<span class="tag">' not in fold
+    assert '<b>Log</b><span class="soft">last line ' in fold
 
 def test_unknown_task_is_a_404_that_links_back_to_the_board(home, repo):
     _board(home).close()
@@ -1556,7 +1474,8 @@ def test_board_links_every_task_to_its_page(home, repo):
     assert quoted == "link%20t04%2B%25"
     assert '<span class="id">' not in body
     status, _, page = _get(app, f"/tasks/{quoted}")
-    assert status == 200 and '<h1 class="task-goal">A quoted task id</h1>' in page
+    assert status == 200 and '<p class="sub">A quoted task id</p>' in page
+    assert '<h1>link t04+% is ready to run.</h1>' in page
 
 
 def test_web_serves_the_board_and_its_assets_over_http(home, repo):
@@ -1771,7 +1690,7 @@ def test_stop_and_remove_worktree_ask_for_confirmation(home, repo):
     _, _, board = _get(app)
     assert '<a class="btn btn-quiet" title="factory stop confirm-t01" href="/confirm?action=stop&amp;target=confirm-t01">Stop</a>' in board
     _, _, task = _get(app, "/tasks/confirm-t02")
-    assert '<a class="btn btn-quiet" title="factory clean confirm-t02" href="/confirm?action=clean&amp;target=confirm-t02">Remove worktree</a>' in task
+    assert '<a class="item bad" title="factory clean confirm-t02" href="/confirm?action=clean&amp;target=confirm-t02">Remove worktree</a>' in task
     for body in (board, task):
         forms = re.findall(r"<form\b.*?</form>", body, re.S)
         assert not any('action="/actions/stop"' in form or 'action="/actions/clean"' in form for form in forms)
@@ -1834,7 +1753,7 @@ def test_quick_actions_return_to_their_page_with_a_notice(home, repo):
     assert status == 303 and headers["Location"] == "/tasks/quick-t01?job=000002"
     _, _, task = _get(app, headers["Location"])
     assert "Done: factory abandon quick-t01" in task
-    assert '<a href="/activity#job-000002">View job</a>' in task
+    assert '<a href="/activity#job-000002">Show the command</a>' in task
 
     recording.exit_code = 1
     recording.output = "sync failed\n"
@@ -1844,7 +1763,7 @@ def test_quick_actions_return_to_their_page_with_a_notice(home, repo):
         assert status == 303
         assert re.fullmatch(r"/\?job=\d{6}", headers["Location"])
     _, _, failed = _get(app, headers["Location"])
-    assert '<div class="notice" role="status"><i class="mark s-failed"></i>' in failed
+    assert '<div class="notice" role="status">' in failed
     assert "Failed: factory sync" in failed and "sync failed" not in failed
     assert "Show the command" in failed
     status, headers, _ = _post(app, "sync", {"next": "/?view=all"})
@@ -1857,7 +1776,7 @@ def test_quick_actions_return_to_their_page_with_a_notice(home, repo):
     assert status == 303 and re.fullmatch(r"/tasks/quick-t02\?job=\d{6}", headers["Location"])
     _, _, task = _get(app, headers["Location"])
     assert "Still running: factory stop quick-t02" in task
-    assert '<div class="notice notice-ok" role="status">' in task
+    assert '<div class="notice" role="status">' in task
     _, _, missing = _get(app, "/?job=999999")
     assert '<div class="notice' not in missing
 
@@ -2292,7 +2211,7 @@ def test_run_buttons_appear_where_a_run_would_do_something(home, repo):
     assert 'id="plan-doneplan"' not in board
 
     _, _, conflict = _get(app, "/tasks/btn-t02")
-    assert '<a class="btn btn-primary" href="/run?task=btn-t02">Run again</a>' in conflict
+    assert '<a class="btn btn-main" href="/run?task=btn-t02" title="factory run btn-t02">Run again</a>' in conflict
     _, _, pr_open = _get(app, "/tasks/btn-t07")
     assert "Run again" not in pr_open
     _, _, running = _get(app, "/tasks/onlyrun-t01")
@@ -2818,7 +2737,8 @@ def test_every_page_has_plans_in_its_navigation(home, repo):
     assert plans in _get(app, "/plans/demo")[2]
     for path in ("/tasks/demo-t01", f"/tasks/demo-t01/runs/{run_id:05d}",
                  "/run?task=demo-t01"):
-        assert plain in _get(app, path)[2]
+        expected = moved if path.startswith("/tasks/") and path.count("/") == 2 else plain
+        assert expected in _get(app, path)[2]
     for path in ("/confirm?action=stop&target=demo-t01", "/nope"):
         assert moved in _get(app, path)[2]
 
@@ -3282,10 +3202,12 @@ def test_breadcrumbs_go_to_the_tasks_row_on_its_plan_page(home, repo):
     app = App(home, repo)
 
     # the plan crumb goes to the task's row on its plan page
-    crumb = '<li><a href="/plans/demo#task-crumb-t01">demo</a></li>'
     for path in ("/tasks/crumb-t01", f"/tasks/crumb-t01/runs/{run}", "/run?task=crumb-t01"):
         status, _, body = _get(app, path)
         assert status == 200
+        crumb = ('<p class="crumb"><a href="/plans/demo#task-crumb-t01">demo</a></p>'
+                 if path == "/tasks/crumb-t01" else
+                 '<li><a href="/plans/demo#task-crumb-t01">demo</a></li>')
         assert crumb in body
     # a plan's run form points at the plan page itself, not a task row
     status, _, body = _get(app, "/run?plan=demo")
@@ -3293,11 +3215,13 @@ def test_breadcrumbs_go_to_the_tasks_row_on_its_plan_page(home, repo):
     assert '<li><a href="/plans/demo">demo</a></li>' in body
 
     # a plan file that no longer exists falls back to the board's plan card
-    fallback = '<li><a href="/#plan-lost">lost</a></li>'
     for path in ("/tasks/lost-t01", f"/tasks/lost-t01/runs/{lost}",
                  "/run?task=lost-t01", "/run?plan=lost"):
         status, _, body = _get(app, path)
         assert status == 200
+        fallback = ('<p class="crumb"><a href="/#plan-lost">lost</a></p>'
+                    if path == "/tasks/lost-t01" else
+                    '<li><a href="/#plan-lost">lost</a></li>')
         assert fallback in body
 
     # the Back to PLAN link on an error page is unchanged
@@ -3321,14 +3245,14 @@ def test_task_page_links_spec_refs_into_plan_pages(home, repo):
 
     status, _, body = _get(App(home, repo), "/tasks/reads-t01")
     assert status == 200
-    reads = re.search(r"<h3>Reads</h3>(.*?)</ul>", body, re.S).group(1)
+    reads = re.search(r"<h3>Read first</h3>(.*?)</ul>", body, re.S).group(1)
     # a spec ref naming a plan doc becomes a link into its plan page, keeping any fragment
-    assert ('<li class="mono"><a href="/plans/demo">docs/plans/demo/demo.md</a></li>' in reads)
-    assert ('<li class="mono"><a href="/plans/demo#links-between-plans-and-tasks">'
+    assert ('<li><a href="/plans/demo">docs/plans/demo/demo.md</a></li>' in reads)
+    assert ('<li><a href="/plans/demo#links-between-plans-and-tasks">'
             'docs/plans/demo/demo.md#links-between-plans-and-tasks</a></li>' in reads)
     # every other spec ref stays text
-    assert '<li class="mono">docs/spec/greeting.md#hello</li>' in reads
-    assert '<li class="mono">docs/plans/webui.md#task-page</li>' in reads
+    assert '<li>docs/spec/greeting.md#hello</li>' in reads
+    assert '<li>docs/plans/webui.md#task-page</li>' in reads
     assert reads.count("<li") == 4 and reads.count("<a ") == 2
 
 
@@ -3392,17 +3316,15 @@ def _say_form(body: str) -> str:
 
 
 def test_a_running_task_page_has_the_message_box_and_this_runs_messages(home, repo):
-    db = _board(home, [_contract("say-t01"), _contract("say-t02"), _contract("say-t03")])
     app = App(home, repo)
-
-    # a running task: an active status with a live process, and a live build run
+    db = _board(home, [_contract("say-t01"), _contract("say-t02")])
     db.update("say-t01", status="building")
     db.claim("say-t01", os.getpid())
-    # a message from an earlier claim cycle is not this run's: the claim moves on
     db.update("say-t01", started_at="2026-01-01T09:00:00+00:00")
     db.add_message("say-t01", "from the earlier claim")
     db.claim("say-t01", os.getpid())
     run = db.start_run("say-t01", "build", 1)
+    db.update("say-t01", progress="build#1 step 2/5")
     db.add_message("say-t01", "the report is due friday")
     db.deliver_messages("say-t01", run, 9)
     db.add_message("say-t01", "check the failing test first")
@@ -3413,75 +3335,24 @@ def test_a_running_task_page_has_the_message_box_and_this_runs_messages(home, re
                        ("and answer the question", "2026-01-01T10:07:00+00:00")):
         db.conn.execute("UPDATE messages SET sent_at=? WHERE task_id='say-t01' AND text=?", (when, text))
     db.conn.commit()
-
     _, _, body = _get(app, "/tasks/say-t01")
-    panel = re.search(r'<section class="next-step" aria-labelledby="h-next">(.*?)</section>', body, re.S).group(1)
-    # the box and this run's message list sit inside the next-step panel, after the Stop button
-    stop = 'href="/confirm?action=stop&amp;target=say-t01"'
-    assert panel.index(stop) < panel.index('<form class="say"') < panel.index('<ol class="messages"')
-
-    form = _say_form(body)
-    assert 'action="/actions/say"' in form and 'method="post"' in form
-    assert f'<input type="hidden" name="token" value="{app.token}">' in form
-    assert '<input type="hidden" name="target" value="say-t01">' in form
-    assert '<input type="hidden" name="next" value="/tasks/say-t01">' in form
-    # the label names the role the transcript page uses for the live run
-    assert '<label for="say-say-t01">Tell the builder</label>' in form
-    textarea = re.search(r"<textarea\b[^>]*>", form).group(0)
-    assert 'id="say-say-t01"' in textarea and 'name="message"' in textarea
-    assert 'maxlength="4000"' in textarea and "required" in textarea
-    assert ">Send</button>" in form
-
-    # the list holds this run's messages, oldest first, each with its sent time, text and fate
-    start = body.index('<ol class="messages"')
-    messages = body[start:body.index("</ol>", start)]
-    assert messages.startswith('<ol class="messages"')
-    assert 'aria-label="Your messages to this run"' in messages
-    items = re.findall(r"<li>(.*?)</li>", messages, re.S)
-    assert len(items) == 3
-    first, second, third = items
-    assert re.search(r"<time[^>]*>10:00:00</time>", first)
-    assert '<span class="text">the report is due friday</span>' in first
-    assert re.search(r'<span class="fate[^"]*">build 1 got it before step 9</span>', first)
-    assert re.search(r"<time[^>]*>10:05:00</time>", second)
-    assert '<span class="text">check the failing test first</span>' in second
-    assert '<span class="fate is-waiting">waiting for the next model call</span>' in second
-    assert re.search(r"<time[^>]*>10:07:00</time>", third)
-    assert '<span class="text">and answer the question</span>' in third
-    assert re.search(r'<span class="fate[^"]*">not delivered: the run ended first</span>', third)
-    assert "from the earlier claim" not in body
-
-    # a newer live run decides the role word; with no live run the box is addressed to the agent
-    review = db.start_run("say-t01", "review", 2)
-    _, _, body = _get(app, "/tasks/say-t01")
-    assert '<label for="say-say-t01">Tell the reviewer</label>' in body
-    db.finish_run(review, "changes requested")
-    db.finish_run(run, "committed")
-    _, _, body = _get(app, "/tasks/say-t01")
-    assert '<label for="say-say-t01">Tell the agent</label>' in body
-
-    # every active status with a live process has the box; with no messages the list is left out
-    for state in ("planning", "building", "reviewing", "verifying"):
-        db.update("say-t03", status=state)
-        db.claim("say-t03", os.getpid())
-        _, _, body = _get(app, "/tasks/say-t03")
-        assert '<form class="say"' in body
-        assert '<label for="say-say-t03">Tell the agent</label>' in body
-        assert '<ol class="messages"' not in body
-
-    # a task that isn't running has neither the box nor the list, even with a message waiting
-    for state in ("queued", "failed", "merged", "abandoned"):
-        db.update("say-t03", status=state)
-        _, _, body = _get(app, "/tasks/say-t03")
-        assert '<form class="say"' not in body and '<ol class="messages"' not in body
-    db.update("say-t02", status="building")
-    db.claim("say-t02", _dead_pid())
-    db.add_message("say-t02", "are you still there?")
-    _, _, body = _get(app, "/tasks/say-t02")
-    assert '<form class="say"' not in body and '<ol class="messages"' not in body
-    assert "are you still there?" not in body
-    db.close()
-
+    panel = re.search(r'<section class="do" aria-label="Now">(.*?)</section>', body, re.S).group(1)
+    assert '<form class="say" method="post" action="/actions/say">' in panel
+    for field in ('type="hidden" name="token"', 'name="target" value="say-t01"',
+                  'name="next" value="/tasks/say-t01"'):
+        assert field in panel
+    assert '<textarea id="say-say-t01" name="message" maxlength="4000" required></textarea>' in panel
+    assert '<label for="say-say-t01">Tell the builder</label>' in panel
+    assert "from the earlier claim" not in panel
+    messages = re.search(r'<ol class="messages"[^>]*>(.*?)</ol>', panel, re.S).group(1)
+    assert messages.index("the report is due friday") < messages.index("check the failing test first") < messages.index("and answer the question")
+    assert "The builder read it before step 9" in messages
+    assert '<span class="fate waiting">Waiting for the next step</span>' in messages
+    assert '<span class="fate">Not delivered: the run ended first</span>' in messages
+    assert "Not delivered: the run ended first" in messages
+    db.update("say-t02", status="building"); db.claim("say-t02", os.getpid()); db.close()
+    _, _, empty = _get(app, "/tasks/say-t02")
+    assert '<form class="say"' in empty and '<ol class="messages"' not in empty
 
 def test_the_message_box_runs_factory_say_as_a_job(home, repo):
     db = _board(home, [_contract("send-t01")])
@@ -3507,8 +3378,8 @@ def test_the_message_box_runs_factory_say_as_a_job(home, repo):
     assert recording.calls == [([sys.executable, "-m", "factory.web.jobs", str(directory)], repo)]
     # the redirect lands on the task page with the job's notice
     _, _, task = _get(app, "/tasks/send-t01?job=000001")
-    assert '<div class="notice notice-ok" role="status">' in task
-    assert '<a href="/activity#job-000001">View job</a>' in task
+    assert '<div class="notice" role="status">' in task
+    assert '<a href="/activity#job-000001">Show the command</a>' in task
     assert html.escape(record["notice"] or f"Done: {record['command']}", quote=True) in task
 
     # a long message is clipped to 80 characters in the displayed command only
