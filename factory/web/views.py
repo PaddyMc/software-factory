@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,7 +64,6 @@ COUNT_WORDS = {
 }
 NEEDS_ORDER = {"gone": 0, "failed": 1, "conflict": 2, "ci_failed": 3, "changes_requested": 4, "pr_open": 5}
 STEP = re.compile(r"(\S+)#(\d+) step (\d+)/(\d+)")
-LOG_LINE = re.compile(r"(\d\d:\d\d:\d\d) (\[[^]]*\])? ?(.*)")
 GOOD_OUTCOMES = {"done", "committed", "APPROVE", "pass", "verified", "opened"}
 BAD_OUTCOMES = {"error", "fail", "CHANGES", "stopped"}
 
@@ -99,35 +99,9 @@ def action_form(action: str, token: str, next_: str, label: str, title: str,
 
 def confirm_link(action: str, target: str, label: str, title: str, btn: str = "btn-danger") -> str:
     href = f"/confirm?action={quote(action, safe='')}&target={quote(target, safe='')}"
-    return (f'<a class="btn {esc(btn)}" title="{esc(title)}" href="{esc(href)}">'
+    classes = btn if btn.split(maxsplit=1)[0] == "item" else f"btn {btn}"
+    return (f'<a class="{esc(classes)}" title="{esc(title)}" href="{esc(href)}">'
             f'{esc(label)}</a>')
-
-
-def _run_again(task_id: str) -> str:
-    href = f"/run?task={quote(task_id, safe='')}"
-    return f'<a class="btn btn-primary" href="{esc(href)}">Run again</a>'
-
-
-def notice(job: jobs.Job | None) -> str:
-    if job is None:
-        return ""
-    outcome = job.outcome
-    if job.notice:
-        wording, class_ = job.notice, "notice-ok"
-    elif outcome == "done":
-        wording, class_ = f"Done: {job.command}", "notice-ok"
-    elif outcome == "running":
-        wording, class_ = f"Still running: {job.command}", "notice-ok"
-    else:
-        wording, class_ = f"Failed: {job.command}", "notice-bad"
-    output = job.output(1)
-    last_line = output[-1] if output else ""
-    return f"""<div class="notice {class_}" role="status">
-  <span>{esc(wording)}</span>
-  <span class="mono">{esc(last_line)}</span>
-  <a href="/activity#job-{esc(job.id)}">View job</a>
-</div>
-"""
 
 
 def status(db: DB, row) -> Status:
@@ -159,28 +133,6 @@ def _goal(db: DB, row) -> str:
 def _pr_number(url: str | None) -> str | None:
     match = re.search(r"(\d+)/?$", url or "")
     return match.group(1) if match else None
-
-
-def _needs_next(db: DB, row, info: Status) -> tuple[str, str]:
-    kind = info.kind
-    if kind == "gone":
-        return "Its process is gone. Check GitHub to mark it failed.", observe.detail(db, row)
-    if kind == "failed":
-        return "Read why it failed, then run it again.", observe.failing_summary(row["note"])
-    if kind == "conflict":
-        return "Run it again to resolve the conflict with its base.", observe.failing_summary(row["note"])
-    if kind == "ci_failed":
-        return ("Run it again to fix the failing checks on its pull request.",
-                observe.failing_summary(row["note"]))
-    if kind == "changes_requested":
-        return "Run it again to address the review.", observe.failing_summary(row["note"])
-    number = _pr_number(row["pr_url"])
-    if row["stacked_on"]:
-        first = (f"Review pull request #{number}; merge it after {row['stacked_on']}." if number else
-                 f"Review the pull request; merge it after {row['stacked_on']}.")
-    else:
-        first = f"Review and merge pull request #{number}." if number else "Review and merge the pull request."
-    return first, "Every gate passed. Merging is your approval."
 
 
 def _counts(rows, infos) -> tuple[str, str]:
@@ -735,122 +687,217 @@ def board(db: DB, cfg: Config, home: Path, token: str = "",
                   state=state, current="board")
 
 
-def _next_step(db: DB, row, info: Status, contract, actions: str = "",
-               record: handoff.Handoff | None = None, say: str = "") -> str:
-    kind = info.kind
-    note = ""
-    extra = ""
-    if kind in NEEDS_ORDER:
-        heading, detail = _needs_next(db, row, info)
-        explanations = {
-            "failed": ("Running it again starts a fresh build; putting it on hold keeps plan runs from picking it up."),
-            "conflict": "Running it again starts a fresh build that resolves the conflict with its base.",
-            "ci_failed": "Running it again starts a fresh build to fix the failing checks.",
-            "changes_requested": "Running it again starts a fresh build to address the review.",
-        }
-        paragraph = esc(explanations.get(kind, detail))
-        if kind in ("failed", "conflict", "ci_failed", "changes_requested"):
-            note = f"<pre>{esc(row['note'] or '')}</pre>"
-    elif kind == "running":
-        progress = row["progress"] or ""
-        match = STEP.search(progress)
-        if match:
-            label, attempt, used, limit = match.groups()
-            heading = f"Running: {label} {attempt}, step {used} of {limit}."
-        else:
-            heading = f"Running: {progress}" if progress else "Running."
-        activity = row["activity"] or ""
-        quiet = observe.human_secs(seconds_since(row["heartbeat_at"]))
-        paragraph = esc(f"{activity} · quiet {quiet}" if activity else f"quiet {quiet}")
-    elif kind == "ready":
-        heading = "Ready."
-        paragraph = "The next run of its plan starts it."
-    elif kind == "waiting":
+def _code(text: str) -> str:
+    """Escape prose, then render its backtick-delimited spans as code."""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", esc(text))
+
+
+def _state_heading(db: DB, row, info: Status, record: handoff.Handoff | None,
+                   now: dt.datetime) -> str:
+    """The task's state as the words that follow its id in the heading."""
+    if info.kind == "gone":
+        return "stopped working"
+    words = {
+        "failed": "failed",
+        "conflict": "has conflicts",
+        "ci_failed": "fails CI",
+        "changes_requested": "has a review to address",
+        "merged": "is merged",
+        "abandoned": "is on hold",
+    }
+    if info.kind in words:
+        return words[info.kind]
+    if row["status"] in ACTIVE and pid_alive(row["pid"]):
+        live = next((run for run in reversed(db.runs(row["id"]))
+                     if run["outcome"] is None), None)
+        step = (board_model._step_words(live["role"], live["step"]) if live is not None
+                else board_model._status_words(row["status"]))
+        return "is " + step[:1].lower() + step[1:]
+    if row["status"] == "queued":
+        if db.ready(row["id"]):
+            return "is ready to run"
+        claim = board_model._live_claim(row, now)
+        if claim is not None:
+            return f"is running on {claim['host']}"
+        contract = db.contract(row["id"])
         _, unmet = db.deps(contract)
-        heading = f"Waits for {', '.join(unmet)}."
-        paragraph = esc("A plan run starts it once those dependencies have merged or have open pull requests.")
-    elif kind == "merged":
-        heading = "Merged."
-        url = safe_url(row["pr_url"])
-        paragraph = (f'<a href="{esc(url)}">Open pull request</a>' if url else
-                     "Its changes are merged.")
-    elif kind == "abandoned":
-        heading = "On hold."
-        paragraph = "Plan runs skip it until you take it off hold."
-    else:
-        heading = info.word
-        paragraph = esc(observe.detail(db, row))
-    if record is not None:
-        if record.state == "you" and record.next_step:
-            heading = record.next_step
-        paragraph = esc(record.reason)
-        if record.blocks:
-            links = ", ".join(f'<a href="/tasks/{quote(task_id, safe="")}">{esc(task_id)}</a>'
-                              for task_id in record.blocks)
-            extra += f'<p class="land-blocks">Blocks {links}</p>'
+        ids = [item.split(" (", 1)[0] for item in unmet]
+        return f"is waiting for {', '.join(ids)}"
+    if info.kind == "pr_open":
+        if record is not None and record.state == "you":
+            return "needs your review" if record.code == "review" else "needs you"
+        return "is waiting to land"
+    return info.word
+
+
+def _task_menu(home: Path, row, info: Status, token: str,
+               record: handoff.Handoff | None, running: bool) -> str:
+    """The secondary actions, without dropping any action the old page offered."""
+    task_id = row["id"]
+    task_href = f"/tasks/{quote(task_id, safe='')}"
+    items = []
+    if not running and (row["status"] == "queued" or info.kind == "failed"):
+        command = f'factory abandon {task_id} --note "put on hold from factory web"'
+        items.append(_menu_action("abandon", token, task_href, "Put on hold", command,
+                                  target=task_id))
+    url = safe_url(row["pr_url"])
+    if url:
+        number = _pr_number(url)
+        label = f"Open pull request #{number}" if number else "Open pull request"
+        items.append(f'<a class="item" href="{esc(url)}">{esc(label)}</a>')
+    if (info.kind == "pr_open" and record is not None
+            and re.search(r"\bfactory run\b", record.next_step or "")):
+        items.append(_run_link(task_id, item=True))
+    if not running and (home / "worktrees" / task_id).exists():
+        items.append(confirm_link("clean", task_id, "Remove worktree",
+                                  f"factory clean {task_id}", "item bad"))
+    if not items:
+        return ""
+    return (f'<details class="menu" id="do-more"><summary aria-label="More actions">•••</summary>'
+            f'<div>{"".join(items)}</div></details>')
+
+
+def _task_panel(db: DB, home: Path, row, info: Status, token: str, runs,
+                live, record: handoff.Handoff | None, now: dt.datetime) -> str:
+    """What to do next, or the live progress and message box."""
+    task_id = row["id"]
+    task_href = f"/tasks/{quote(task_id, safe='')}"
+    running = row["status"] in ACTIVE and pid_alive(row["pid"])
+    if running:
+        current = next((run for run in reversed(runs) if run["outcome"] is None), live)
+        step = (board_model._step_words(current["role"], current["step"])
+                if current is not None else board_model._status_words(row["status"]))
+        stage = board_model.activity(row["activity"] or "") or step
+        match = STEP.fullmatch(row["progress"] or "")
+        elapsed = _relative(seconds_since(live["started_at"] if live is not None else row["started_at"]))
+        if match:
+            _, _, used, limit = match.groups()
+            detail = f"{used} of {limit} steps, {elapsed}"
+            meter = (f'<progress class="meter" value="{used}" max="{limit}" '
+                     f'aria-label="{used} of {limit} steps"></progress>')
+        else:
+            detail, meter = elapsed, ""
+        say = _say_box(db, task_id, token, runs, live)
+        return f"""<section class="do" aria-label="Now">
+  <div class="stage"><span>{esc(stage)}</span><span>{esc(detail)}</span>{meter}</div>
+  {say}
+</section>"""
+
+    # Ready, waiting and merged tasks have no next-step panel. Their actions,
+    # when they have any, sit in the heading instead.
+    if info.kind == "merged" or row["status"] == "queued":
+        return ""
+
+    next_step = {
+        "failed": "Read why it failed, then run it again. A new run starts a fresh build.",
+        "conflict": "Its pull request has conflicts with its base. Run it again to rebase and resolve the conflicts.",
+        "ci_failed": "Its pull request fails CI. Run it again to fix the failing checks.",
+        "changes_requested": "Its review asked for changes. Run it again to address the review.",
+        "abandoned": "Plan runs skip it until you take it off hold.",
+        "pr_open": "Every gate passed. Merging is your approval.",
+    }.get(info.kind)
+    if info.kind == "gone":
+        next_step = "Its process ended without a result. Check GitHub, then run it again."
+    if next_step is None:
+        next_step = observe.detail(db, row)
+
+    main = ""
+    if info.kind == "gone":
+        main = action_form("status", token, task_href, "Check GitHub", "factory status --refresh",
+                           task_id, "btn-main", form_class=None)
+    elif info.kind in ("failed", "conflict", "ci_failed", "changes_requested"):
+        url = f"/run?task={quote(task_id, safe='')}"
+        main = (f'<a class="btn btn-main" href="{url}" '
+                f'title="factory run {esc(task_id)}">Run again</a>')
+    elif info.kind == "pr_open":
         url = safe_url(row["pr_url"])
         if url:
-            extra += f'<p class="land-pr"><a href="{esc(url)}">Open pull request</a></p>'
-        note = ""
-    extra = f"    {extra}\n" if extra else ""
-    actions_html = f'<div class="acts">{actions}</div>' if actions else ""
-    return f"""<section class="next-step" aria-labelledby="h-next">
-  <div>
-    <h2 id="h-next">{esc(heading)}</h2>
-    <p>{paragraph}</p>
-{extra}  </div>
-  {actions_html}
-  {say}
+            number = _pr_number(url)
+            main = f'<a class="btn btn-main" href="{esc(url)}">Open {esc(f"#{number}" if number else "the pull request")}</a>'
+    elif info.kind == "abandoned":
+        main = action_form("requeue", token, task_href, "Take off hold", f"factory requeue {task_id}",
+                           task_id, "btn-main", form_class=None)
+
+    reason = ""
+    if record is not None:
+        if record.next_step and (record.state == "you" or info.kind == "pr_open"):
+            next_step = record.next_step
+        blocks = ""
+        if record.blocks:
+            links = ", ".join(f'<a href="/tasks/{quote(block, safe="")}">{esc(block)}</a>'
+                              for block in record.blocks)
+            blocks = f"<br>Blocks {links}"
+        reason = f"<p>{_code(record.reason)}{blocks}</p>" if record.reason or blocks else ""
+    note = ""
+    if info.kind in ("failed", "conflict", "ci_failed", "changes_requested") and row["note"]:
+        note = f'<pre class="output">{esc(row["note"])}</pre>'
+    menu = _task_menu(home, row, info, token, record, running=False)
+    actions = f'<div class="acts">{main}{menu}</div>' if main or menu else ""
+    return f"""<section class="do" aria-label="What to do">
+  <p>{_code(next_step)}</p>
+  {actions}
+  {reason}
   {note}
 </section>"""
 
 
-def _points(items, mono: bool = False, plan_links: dict[str, str] | None = None) -> str:
-    class_ = ' class="mono"' if mono else ""
+def _points(items, code: bool = False, plan_links: dict[str, str] | None = None) -> str:
     points = []
     for item in items:
-        content = esc(item)
-        if plan_links is not None:
-            path, _, fragment = item.partition("#")
-            href = plan_links.get(path)
-            if href is not None:
-                href += f"#{fragment}" if fragment else ""
-                content = f'<a href="{esc(href)}">{esc(item)}</a>'
-        points.append(f"<li{class_}>{content}</li>")
-    return f'<ul class="points">{"".join(points)}</ul>'
+        body = _code(str(item)) if code else esc(str(item))
+        if plan_links:
+            match = re.match(r"(?P<path>[^:#]+\.md)(?P<anchor>#[-\w]+)?(?P<rest>:\s*.*)?$", str(item))
+            if match and match.group("path") in plan_links:
+                href = plan_links[match.group("path")] + (match.group("anchor") or "")
+                body = (f'<a href="{esc(href)}">{esc(match.group("path") + (match.group("anchor") or ""))}</a>'
+                        + esc(match.group("rest") or ""))
+        points.append(f"<li>{body}</li>")
+    return "".join(points)
 
 
-def _dependency(db: DB, task_id: str) -> str:
+def _dependency(db: DB, task_id: str) -> tuple[str, str]:
     row = db.task(task_id)
-    if row is None:
-        return f'<li><span class="mono">{esc(task_id)}</span></li>'
-    href = quote(task_id, safe="")
-    return (f'<li>{status_html(status(db, row))}<a class="mono" href="/tasks/{href}">'
-            f'{esc(task_id)}</a></li>')
+    word = status(db, row).word.lower() if row is not None else "not in factory"
+    summary = f"{task_id}, {word}"
+    item = (f'<li><a href="/tasks/{quote(task_id, safe="")}">{esc(task_id)}</a>, '
+            f"{esc(word)}</li>")
+    return summary, item
+
+
+def _fold(id_: str, title: str, summary: str, inner: str) -> str:
+    return f"""<details class="fold" id="{esc(id_)}"><summary><b>{esc(title)}</b><span class="soft">{esc(summary)}</span></summary>
+  <div>{inner}</div>
+</details>"""
 
 
 def _contract_block(db: DB, contract, needed_by: list[str], plan_links: dict[str, str]) -> str:
-    commands = "".join(
-        f'<div class="cmd"><code>{esc(command)}</code>'
-        '<button class="copy" type="button" hidden>Copy</button></div>'
-        for command in contract.verification)
-    waits_for = "".join(_dependency(db, task_id) for task_id in contract.depends_on)
-    dependents = "".join(_dependency(db, task_id) for task_id in needed_by)
-    return f"""<section class="block contract" aria-labelledby="h-contract">
-  <h2 id="h-contract">Contract</h2>
-  <h3>Done when</h3>
-  {_points(contract.acceptance)}
-  <h3>Not part of it</h3>
-  {_points(contract.non_goals)}
-  <h3>Checked with</h3>
-  {commands}
-  <h3>Waits for</h3>
-  <ul class="deps">{waits_for}</ul>
-  <h3>Needed by</h3>
-  <ul class="deps">{dependents}</ul>
-  <h3>Reads</h3>
-  {_points(contract.spec_refs, mono=True, plan_links=plan_links)}
-</section>"""
+    """The contract and its two dependency directions as quiet folds."""
+    count = len(contract.acceptance)
+    exclusions = len(contract.non_goals)
+    checks = len(contract.verification)
+    summary = (f"{count} condition{'s' if count != 1 else ''}, "
+               f"{exclusions} exclusion{'s' if exclusions != 1 else ''}, "
+               f"{checks} check{'s' if checks != 1 else ''}")
+    inner = f'<h3>Done when</h3><ul class="points">{_points(contract.acceptance, code=True)}</ul>'
+    if contract.non_goals:
+        inner += f'<h3>Not part of this</h3><ul class="points">{_points(contract.non_goals, code=True)}</ul>'
+    if contract.verification:
+        commands = "".join(f"<li><code>{esc(command)}</code></li>" for command in contract.verification)
+        inner += f'<h3>Checked by</h3><ul class="points">{commands}</ul>'
+    if contract.spec_refs:
+        inner += f'<h3>Read first</h3><ul class="points">{_points(contract.spec_refs, plan_links=plan_links)}</ul>'
+    folds = [_fold("contract", "Contract", summary, inner)]
+
+    waits = [_dependency(db, task_id) for task_id in contract.depends_on]
+    waits_summary = ", ".join(item[0] for item in waits) if waits else "Nothing"
+    waits_inner = f'<ul class="points">{"".join(item[1] for item in waits)}</ul>'
+    folds.append(_fold("waits-for", "Waits for", waits_summary, waits_inner))
+
+    needed = [_dependency(db, task_id) for task_id in needed_by]
+    needed_summary = ", ".join(item[0] for item in needed) if needed else "No task"
+    needed_inner = f'<ul class="points">{"".join(item[1] for item in needed)}</ul>'
+    folds.append(_fold("needed-by", "Needed by", needed_summary, needed_inner))
+    return "".join(folds)
 
 
 def _relative(seconds: float | None) -> str:
@@ -867,29 +914,15 @@ def _relative(seconds: float | None) -> str:
 
 
 def _run_name(run) -> str:
+    """The transcript pages' run label (kept distinct from the task row's step name)."""
     if run["role"] == "build":
         return f"build {run['attempt']}"
     name = run["step"] or run["role"]
     return f"{name}, build {run['attempt']}" if run["attempt"] else name
 
 
-def _run_facts(run) -> str:
-    facts = []
-    if run["model"]:
-        model = str(run["model"])
-        facts.append(f'<span title="{esc(model)}">{esc(model.rsplit("/", 1)[-1])}</span>')
-    if run["steps"]:
-        facts.append(f"{run['steps']} steps")
-    if run["tokens_in"]:
-        facts.append(f"{run['tokens_in'] / 1000:,.0f}k in")
-    if run["tokens_out"]:
-        facts.append(f"{run['tokens_out'] / 1000:,.0f}k out")
-    if run["cost_usd"] is not None:
-        facts.append(_cost(run))
-    return f'<div class="run-facts">{", ".join(facts)}</div>' if facts else ""
-
-
 def _outcome_span(run) -> str:
+    """The old run/transcript pages' outcome badge."""
     ended_at = run["ended_at"]
     outcome = run["outcome"] or ("running" if not ended_at else "finished")
     first = outcome.split(maxsplit=1)[0] if outcome else ""
@@ -899,33 +932,97 @@ def _outcome_span(run) -> str:
     return f'<span class="outcome{class_}">{esc(outcome)}</span>'
 
 
-def _run_html(run, newest: bool, task_id: str) -> str:
-    ended_at = run["ended_at"]
+def _run_step_name(run) -> str:
+    names = {"plan": "Plan", "test": "Tests", "build": "Build", "review": "Review",
+             "security": "Security", "pr": "Pull request"}
+    if run["role"] == "verify":
+        return "Gates" if run["step"] == "gates" else "Verify"
+    if run["role"] in names:
+        return names[run["role"]]
+    name = str(run["step"] or run["role"]).replace("-", " ").replace("_", " ")
+    return name[:1].upper() + name[1:]
+
+
+def _run_row(run, task_id: str, open_: bool) -> str:
+    live = run["ended_at"] is None
+    raw = str(run["outcome"] or "")
+    bad = raw.split(maxsplit=1)[0] in BAD_OUTCOMES if raw else False
+    dot = "live" if live else "bad" if bad else "ok"
+    outcome = "Running" if live else board_model.outcome(run) or "Finished"
+    outcome_class = ' class="t-live"' if live else ' class="t-bad"' if bad else ""
+    model = str(run["model"] or "")
+    title = f' title="{esc(model)}"' if model else ""
     started = dt.datetime.fromisoformat(run["started_at"])
-    ended = dt.datetime.fromisoformat(ended_at) if ended_at else None
+    ended = dt.datetime.fromisoformat(run["ended_at"]) if run["ended_at"] else None
     duration = (ended - started).total_seconds() if ended else seconds_since(run["started_at"])
-    relative = _relative(seconds_since(run["started_at"]))
-    live = " is-live" if not ended_at else ""
-    open_attr = " open" if newest else ""
-    report = f'<pre class="report">{esc(run["report"])}</pre>' if run["report"] else ""
-    transcript_link = ""
+    cost = f"${run['cost_usd']:.2f}" if run["cost_usd"] is not None else ""
+    cells = (f'<i class="dot {dot}"></i><b>{esc(_run_step_name(run))}</b>'
+             f'<span{outcome_class}>{esc(outcome)}</span>'
+             f'<span class="soft model"{title}>{esc(model.rsplit("/", 1)[-1])}</span>'
+             f'<span class="num">{esc(_column_age(duration))}</span>'
+             f'<span class="num cost">{cost}</span>')
+    transcript = ""
     if run["transcript"] and Path(run["transcript"]).is_file():
         href = f"/tasks/{quote(task_id, safe='')}/runs/{run['id']}"
-        transcript_link = f'\n  <a class="run-link" href="{href}">Read the transcript</a>'
-    return f"""<li class="run{live}">
-  <div class="run-head"><span class="run-name">{esc(_run_name(run))}</span>{_outcome_span(run)}<span class="quiet"><time datetime="{esc(run['started_at'])}" title="{esc(run['started_at'])}">{esc(relative)}</time> ago, took {esc(observe.human_secs(duration))}</span></div>
-  {_run_facts(run)}
-  <details id="run-{run['id']}-report"{open_attr}><summary>Report</summary>{report}</details>{transcript_link}
-</li>"""
+        transcript = f'<div class="links"><a href="{href}">Read the transcript</a></div>'
+    report = f'<pre class="output">{esc(run["report"])}</pre>' if run["report"] else ""
+    if not transcript and not report:
+        return f'<div class="run"><div class="line">{cells}</div></div>'
+    opened = " open" if open_ else ""
+    return f"""<details class="run" id="run-{run['id']}"{opened}><summary>{cells}</summary>
+  {transcript}
+  {report}
+</details>"""
 
 
-def _runs_block(runs, task_id: str) -> str:
-    items = "".join(_run_html(run, index == 0, task_id) for index, run in enumerate(runs))
-    return f"""<section class="block" aria-labelledby="h-runs">
-  <h2 id="h-runs">Runs <span class="count">{esc(len(runs))}</span> <span class="aside">Newest first</span></h2>
-  <p class="runs-head">Each line is one agent, or one pass of the gates.</p>
-  <ol class="runs">{items}</ol>
-</section>"""
+def _opened_or_merged(run) -> bool:
+    first = str(run["outcome"] or "").split(maxsplit=1)[0:1]
+    return ((run["role"] == "pr" and first == ["opened"])
+            or (run["role"] == "land" and run["step"] == "merge")
+            or run["role"] == "merge")
+
+
+def _build_groups(runs):
+    """Group an oldest-first run list into newest-first builds."""
+    groups, group = [], []
+    last_attempt = 0
+    boundary = False
+    for run in runs:
+        attempt = int(run["attempt"] or 0)
+        has_attempt = any(int(item["attempt"] or 0) for item in group)
+        if group and (boundary or (attempt and last_attempt and attempt != last_attempt and has_attempt)):
+            groups.append(group)
+            group = []
+            boundary = False
+        group.append(run)
+        if attempt:
+            last_attempt = attempt
+        boundary = _opened_or_merged(run)
+    if group:
+        groups.append(group)
+    return list(reversed(groups))
+
+
+def _runs_block(runs, task_id: str, base_ref: str) -> str:
+    heading = (f'<h2 id="h-runs">What happened <a href="/tasks/{quote(task_id, safe="")}/thoughts">'
+               "Read its thoughts</a></h2>")
+    if not runs:
+        return (f'<section class="block" aria-labelledby="h-runs">{heading}'
+                '<p class="soft">Nothing has run yet.</p></section>')
+    newest_bad = next((run["id"] for run in reversed(runs)
+                       if str(run["outcome"] or "").split(maxsplit=1)[0:1]
+                       and str(run["outcome"] or "").split(maxsplit=1)[0] in BAD_OUTCOMES), None)
+    groups_html = []
+    for group in _build_groups(runs):
+        family = [run for run in group if run["role"] in ("plan", "test", "build")]
+        attempt = next((int(run["attempt"] or 0) for run in reversed(family) if run["attempt"]), 0)
+        label = f"Build {attempt}" if attempt else f"Moved onto a newer {base_ref}"
+        age = seconds_since(group[0]["started_at"])
+        suffix = "now" if age < 60 else f"{_relative(age)} ago"
+        rows = "".join(_run_row(run, task_id, run["id"] == newest_bad) for run in group)
+        groups_html.append(f'<div class="attempt"><h3>{esc(label)}, {esc(suffix)}</h3>{rows}</div>')
+    return (f'<section class="block" aria-labelledby="h-runs">{heading}'
+            f'{"".join(groups_html)}</section>')
 
 
 ROLE_WORDS = {"plan": "planner", "build": "builder", "review": "reviewer",
@@ -944,32 +1041,33 @@ def _clock(value) -> str:
 
 
 def _say_box(db: DB, task_id: str, token: str, runs, live) -> str:
-    role = _role_word(live) if live is not None else "agent"
+    latest = live or next((run for run in reversed(runs) if run["role"] in ROLE_WORDS), None)
+    role = _role_word(latest) if latest is not None else "agent"
     task_href = f"/tasks/{quote(task_id, safe='')}"
     by_id = {run["id"]: run for run in runs}
     items = []
     for message in db.run_messages(task_id):
         if message["dropped_at"]:
-            fate, class_ = "not delivered: the run ended first", ""
+            fate, class_ = "Not delivered: the run ended first", "fate"
         elif message["delivered_at"]:
             received = by_id.get(message["run_id"])
-            label = _run_name(received) if received is not None else "the agent"
-            fate, class_ = f"{label} got it before step {message['before_step']}", ""
+            label = _role_word(received) if received is not None else "agent"
+            fate, class_ = f"The {label} read it before step {message['before_step']}", "fate"
         else:
-            fate, class_ = "waiting for the next model call", " is-waiting"
+            fate, class_ = "Waiting for the next step", "fate waiting"
         sent_at = message["sent_at"]
-        items.append(f"""<li><time datetime="{esc(sent_at)}" title="{esc(sent_at)}">{esc(_clock(sent_at))}</time>
-  <span class="text">{esc(message['text'])}</span><span class="fate{class_}">{esc(fate)}</span></li>""")
+        items.append(f"""<li><span>{esc(_clock(sent_at))}</span>
+  <span>{esc(message['text'])}</span><span class="{class_}">{esc(fate)}</span></li>""")
     messages = (f'<ol class="messages" aria-label="Your messages to this run">{"".join(items)}</ol>'
                 if items else "")
+    stop = confirm_link("stop", task_id, "Stop", f"factory stop {task_id}", "btn-quiet")
     return f"""<form class="say" method="post" action="/actions/say">
   <input type="hidden" name="token" value="{esc(token)}">
   <input type="hidden" name="target" value="{esc(task_id)}">
   <input type="hidden" name="next" value="{esc(task_href)}">
   <label for="say-{esc(task_id)}">Tell the {esc(role)}</label>
   <textarea id="say-{esc(task_id)}" name="message" maxlength="4000" required></textarea>
-  <div class="say-end"><span class="hint">Delivered before the agent’s next model call. It still follows its task contract.</span>
-  <button class="btn btn-primary" type="submit">Send</button></div>
+  <div class="acts"><button class="btn btn-main" type="submit" title="factory say {esc(task_id)} MESSAGE">Send</button>{stop}</div>
 </form>
 {messages}"""
 
@@ -1212,97 +1310,87 @@ def transcript(db: DB, home: Path, project: str, port: int | None, task_id: str,
     return _page(f"{task_id}, {label}", project, home, port, content, refresh=refresh)
 
 
-def _log_block(home: Path, task_id: str) -> str:
+def _log_block(home: Path, task_id: str, running: bool) -> str:
+    path = log_path(home, task_id)
     try:
-        lines = log_path(home, task_id).read_text(errors="replace").splitlines()[-200:]
+        lines = path.read_text(errors="replace").splitlines()[-200:]
+        age = _relative(max(0, time.time() - path.stat().st_mtime))
+        summary = "following" if running else f"last line {age} ago"
     except FileNotFoundError:
         lines = []
-    rendered = []
-    for line in lines:
-        match = LOG_LINE.match(line)
-        if not match:
-            rendered.append(esc(line))
-            continue
-        time, tag, text = match.groups()
-        parts = [f'<span class="t">{esc(time)}</span>']
-        if tag:
-            parts.append(f'<span class="tag">{esc(tag)}</span>')
-        parts.append(esc(text))
-        rendered.append(" ".join(parts))
-    log = "\n".join(rendered) if rendered else "No log yet."
-    return f"""<section class="block" aria-labelledby="h-log">
-  <h2 id="h-log">Log <span class="aside">Last 200 lines, follows the run</span></h2>
-  <pre class="log" data-follow>{log}</pre>
-</section>"""
+        summary = "following" if running else "No log yet"
+    log = esc("\n".join(lines)) if lines else "No log yet."
+    inner = f'<pre class="output" data-follow>{log}</pre>'
+    return _fold("log", "Log", summary, inner)
 
 
 def task(db: DB, home: Path, project: str, port: int | None, task_id: str, token: str = "",
          job: jobs.Job | None = None, plan_links: dict[str, str] | None = None,
-         cfg: Config | None = None) -> str:
+         cfg: Config | None = None, request_path: str | None = None) -> str:
     plan_links = plan_links or {}
+    cfg = cfg or config.load(home)
     row = db.task(task_id)
     info = status(db, row)
     contract = db.contract(task_id)
     record = None
-    if cfg and cfg.land and row["pr_url"]:
+    if cfg.land and row["pr_url"]:
         snapshot, _ = landstate.cached(db)
         record = landstate.current(db, snapshot).get(task_id)
     task_href = f"/tasks/{quote(task_id, safe='')}"
+    request_path = request_path or task_href
+    now = dt.datetime.now(dt.timezone.utc)
+    runs = db.runs(task_id)
+    live = next((run for run in reversed(runs) if run["ended_at"] is None), None)
     running = row["status"] in ACTIVE and pid_alive(row["pid"])
-    actions = []
-    if row["status"] in ("failed", "conflict", "ci_failed", "changes_requested"):
-        actions.append(_run_again(task_id))
-    if row["status"] in ("queued", "failed") and not running:
-        command = f'factory abandon {task_id} --note "put on hold from factory web"'
-        actions.append(action_form("abandon", token, task_href, "Put on hold", command, task_id))
-    if row["status"] == "abandoned":
-        actions.append(action_form("requeue", token, task_href, "Take off hold",
-                                   f"factory requeue {task_id}", task_id))
-    if running:
-        actions.append(confirm_link("stop", task_id, "Stop", f"factory stop {task_id}"))
-    if (home / "worktrees" / task_id).exists() and not running:
-        actions.append(confirm_link("clean", task_id, "Remove worktree", f"factory clean {task_id}", "btn-quiet"))
-    plan_name = observe.plan_name(row["plan"])
-    plan_href = _plan_href(plan_links, row["plan"], task_id) or f"/#plan-{plan_name}"
-    runs = list(reversed(db.runs(task_id)))
-    live = next((run for run in runs if run["ended_at"] is None), None)
-    say = _say_box(db, task_id, token, runs, live) if running else ""
+    if not running:
+        live = None
     needed_by = [r["id"] for r in db.tasks() if task_id in db.contract(r["id"]).depends_on]
 
+    heading = _state_heading(db, row, info, record, now)
+    panel = _task_panel(db, home, row, info, token, runs, live, record, now)
+    head_actions = ""
+    if not panel:
+        main = ""
+        if info.kind == "ready":
+            href = f"/run?task={quote(task_id, safe='')}"
+            main = (f'<a class="btn btn-main" href="{href}" title="factory run {esc(task_id)}">Run</a>')
+        menu = _task_menu(home, row, info, token, record, running=False)
+        if main or menu:
+            head_actions = f'<div class="acts">{main}{menu}</div>'
+
+    plan_name = observe.plan_name(row["plan"])
+    plan_href = _plan_href(plan_links, row["plan"], task_id) or f"/#plan-{plan_name}"
     facts = []
+    cost = _cost(row)
+    if cost:
+        facts.append(("Cost", esc(cost)))
     if contract.risk:
-        facts.append(("risk", esc(contract.risk)))
-    if row["attempts"]:
-        facts.append(("builds", esc(row["attempts"])))
-    if _cost(row):
-        facts.append(("cost", esc(_cost(row))))
-    if row["branch"]:
-        facts.append(("branch", esc(row["branch"])))
-    if row["base_ref"] and row["base_sha"]:
-        facts.append(("built on", esc(f"{row['base_ref']} at {row['base_sha'][:7]}")))
+        facts.append(("Risk", esc(contract.risk)))
     url = safe_url(row["pr_url"])
     if url:
-        facts.append(("pull request", f'<a href="{esc(url)}">pull request</a>'))
+        number = _pr_number(url)
+        label = f"#{number}" if number else "Open pull request"
+        facts.append(("Pull request", f'<a href="{esc(url)}">{esc(label)}</a>'))
+    if row["branch"]:
+        facts.append(("Branch", esc(row["branch"])))
+    if row["base_ref"] and row["base_sha"]:
+        facts.append(("Built on", esc(f"{row['base_ref']} at {row['base_sha'][:7]}")))
     facts_html = "".join(f"<div><dt>{esc(label)}</dt><dd>{value}</dd></div>" for label, value in facts)
-
-    content = f"""<div class="page-head">
-  <ol class="crumbs">
-    <li><a href="/">Board</a></li>
-    <li><a href="{esc(plan_href)}">{esc(plan_name)}</a></li>
-    <li>{esc(task_id)}</li>
-  </ol>
-  <div class="task-id"><span>{esc(task_id)}</span>{status_html(info)}<a class="thoughts-link" href="/tasks/{quote(task_id, safe='')}/thoughts">Thoughts</a></div>
-  <h1 class="task-goal">{esc(contract.goal)}</h1>
+    reference = (_contract_block(db, contract, needed_by, plan_links)
+                 + _log_block(home, task_id, running))
+    content = f"""{_activity_notice(job)}
+<div class="head">
+  <p class="crumb"><a href="{esc(plan_href)}">{esc(plan_name)}</a></p>
+  <h1>{esc(f"{task_id} {heading}.")}</h1>
+  <p class="sub">{esc(contract.goal)}</p>
   <dl class="facts">{facts_html}</dl>
+  {head_actions}
 </div>
-{notice(job)}{_next_step(db, row, info, contract, "".join(actions), record=record, say=say)}
-<div class="cols">
-  {_contract_block(db, contract, needed_by, plan_links)}
-  {_runs_block(runs, task_id)}
-</div>
-{_log_block(home, task_id)}
+{panel}
+{_runs_block(runs, task_id, row["base_ref"] or "base")}
+<section class="block" aria-label="Reference">{reference}</section>
 """
-    return _page(contract.goal, project, home, port, content, refresh=2)
+    return _frame(db, cfg, home, token, request_path, f"{task_id} {heading}", content, refresh=2)
 
 
 def _thought_filter(name: str, label: str, values, selected: str, all_label: str) -> str:
