@@ -182,7 +182,8 @@ def test_the_old_parts_are_gone_and_an_empty_board_says_how_to_load_plans(home, 
     _, _, empty = _get(app)
     assert '<h1>No tasks yet.</h1>' in empty and '<title>No tasks yet · demo</title>' in empty
     main = re.search(r'<main class="wrap"[^>]*>(.*?)</main>', empty, re.S).group(1)
-    assert "Load your plans with factory sync." in main and main.count("Load plans") == 1
+    assert '<p class="soft">Load your plans with factory sync.</p>' in main
+    assert main.count("Load plans") == 1
     assert 'action="/actions/sync"' in main and 'title="factory sync"' in main
     assert f'name="token" value="{app.token}"' in main and "<section" not in main
 
@@ -198,7 +199,7 @@ def test_every_action_stays_reachable_from_the_board(home, repo):
     app = App(home, repo)
     _, _, body = _get(app)
     assert '<a class="btn" href="/run?task=failed-t01" title="factory run failed-t01">Run again</a>' in body
-    menu = re.search(r'<details class="menu" id="do-failed-t01">(.*?)</details>', body, re.S).group(1)
+    menu = re.search(r'<details class="menu" id="do-failed-t01"><summary aria-label="More actions">•••</summary><div>(.*?)</div></details>', body, re.S).group(1)
     assert 'action="/actions/abandon"' in menu and 'name="target" value="failed-t01"' in menu
     assert 'name="next" value="/"' in menu and f'name="token" value="{app.token}"' in menu
     assert "Put on hold" in menu and "Open pull request #41" in menu

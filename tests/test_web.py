@@ -261,10 +261,10 @@ def test_running_tasks_show_their_step_activity_and_quiet_time(home, repo):
 
     _, _, body = _get(App(home, repo))
     running = re.search(r'<section class="block" aria-labelledby="h-run">(.*?)</section>', body, re.S).group(1)
-    assert '<span title="run(command=uv run pytest -q)">Building</span>' in running
+    assert "<span>Building</span>" in running
     assert '<span>14 of 120 steps</span>' in running
     assert '<progress class="meter" value="14" max="120" aria-label="14 of 120 steps"></progress>' in running
-    assert "run(command=uv run pytest -q)" in running
+    assert "run(command=uv run pytest -q)" not in running
     assert ">2m</span>" in running and "$0.25" in running
     assert 'title="Build the whole feature"' in running
     assert "<span>Reviewing</span>" in running
@@ -397,7 +397,7 @@ def test_empty_board_says_how_to_load_plans(home, repo):
     assert status == 200
     assert '<h1>No tasks yet.</h1>' in body
     assert '<title>No tasks yet · demo</title>' in body
-    assert '<p class="fine">Load your plans with factory sync.</p>' in body
+    assert '<p class="soft">Load your plans with factory sync.</p>' in body
     main = re.search(r'<main class="wrap"[^>]*>(.*?)</main>', body, re.S).group(1)
     form = re.search(r'<form method="post" action="/actions/sync">(.*?)</form>', main, re.S).group(1)
     assert '<button class="btn" title="factory sync">Load plans</button>' in form

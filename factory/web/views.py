@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import datetime as dt
 import html
 import importlib.metadata
@@ -498,8 +497,7 @@ def _run_link(task_id: str, item: bool = False) -> str:
             'Run again</a>')
 
 
-def _need_row(db: DB, need: board_model.Need, token: str, now: dt.datetime) -> str:
-    del now                         # ages use the database's clock, like the rest of the web views
+def _need_row(db: DB, need: board_model.Need, token: str) -> str:
     task = db.task(need.key)
     key = need.key
     mark = NEED_MARKS.get(need.state, "s-waiting")
@@ -560,7 +558,7 @@ def _need_row(db: DB, need: board_model.Need, token: str, now: dt.datetime) -> s
     if menu:
         menu_html = (f'<details class="menu" id="do-{esc(key)}">'
                      '<summary aria-label="More actions">•••</summary>'
-                     f'{"".join(menu)}</details>')
+                     f'<div>{"".join(menu)}</div></details>')
 
     return f'''<li class="row">
   <i class="mark {mark}"></i>
@@ -583,12 +581,6 @@ def _started_seconds(started: str | None, now: dt.datetime) -> float | None:
         return max(0, (now - at.astimezone(dt.timezone.utc)).total_seconds())
     except (TypeError, ValueError):
         return None
-
-
-def _running_activity(db: DB, run: board_model.Running) -> board_model.Running:
-    row = db.task(run.id)
-    raw = str(row["activity"] or "") if row is not None else ""
-    return dataclasses.replace(run, activity=raw) if raw and not run.activity else run
 
 
 def _running_line(run: board_model.Running, now: dt.datetime) -> str:
@@ -699,17 +691,17 @@ def board(db: DB, cfg: Config, home: Path, token: str = "",
 </div>
 '''
     if empty:
-        content += ('<p class="fine">Load your plans with factory sync.</p>\n'
+        content += ('<p class="soft">Load your plans with factory sync.</p>\n'
                     + action_form("sync", token, "/", "Load plans", "factory sync", form_class=None)
                     + "\n")
         return _frame(db, cfg, home, token, "/", title, content, refresh=2,
                       state=state, current="board")
 
     if state.needs:
-        rows = "".join(_need_row(db, need, token, now) for need in state.needs)
+        rows = "".join(_need_row(db, need, token) for need in state.needs)
         content += f'<section class="block" aria-label="Needs you"><ul class="rows">{rows}</ul></section>\n'
     if state.running:
-        rows = "".join(_running_line(_running_activity(db, run), now) for run in state.running)
+        rows = "".join(_running_line(run, now) for run in state.running)
         content += f'''<section class="block" aria-labelledby="h-run">
   <h2 id="h-run">Running <span>{len(state.running)}</span></h2>
   <ul class="rows">{rows}</ul>

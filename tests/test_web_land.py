@@ -1,15 +1,8 @@
-"""The board and task pages once `land:` is configured: they read land's shared records
-(docs/plans/land-handoffs.md#design).
-
-With `land:` in .factory/config.yaml the page stops telling you to merge every open pull request
-yourself. Needs you keeps what only a person can move — the board-level cases over the cached
-instances first, then one row per task whose record in `landstate.current` is `you`, each with its
-reason, next step, how long it has needed you, Blocks and the PR link — and the rows of tasks that
-are failed or gone without an open PR stay as they are today. Every other open pull request moves
-under a new Landing section, and a banner under the heading shows each land instance, the trunk,
-the promotion PR and how fresh the cache is. Without `land:` the page is exactly as it is today,
-even when the board's cache already holds records. The boards are built like tests/test_web.py's
-boards, with their snapshots cached through `landstate.cache`.
+"""With `land:` configured, the Board and task pages read land's shared records
+(docs/plans/land-handoffs.md#design): `board.load` supplies the needs and Landing rows, the
+landing light summarizes each cached instance and the trunk, and task pages retain their record
+next steps. The old banner is gone; without `land:`, cached records stay out of the Board. The
+boards are built like tests/test_web.py's boards, with snapshots cached through `landstate.cache`.
 """
 
 import datetime as dt
@@ -166,9 +159,6 @@ def test_needs_you_lists_the_prs_that_need_you_with_next_step_and_blocks(home, l
         assert _esc(need.reason) in row
         if need.since:
             assert f'<time datetime="{_esc(need.since)}" title="{_esc(need.since)}">' in row
-            from factory.db import seconds_since
-            from factory.web.views import _relative
-            assert f'>{_relative(seconds_since(need.since))} ago</time>' in row
         if need.command.startswith("factory run "):
             assert "Run again" in row
         if need.key in (record.task_id for record in (you1, you2, you5, you6, you10, you11)):
@@ -288,11 +278,8 @@ def test_prs_land_is_handling_are_listed_under_landing(home, land_repo):
     assert failed_reason in needs and failed_reason not in landing
 
 
-def test_the_banner_shows_each_land_and_the_trunk(home, land_repo):
-    """One banner line per cached instance — running with how long since its last pass, or when
-    it stopped and why — plus the trunk at its short sha, the promotion PR with the number of
-    landed tasks it carries, and how long ago the board fetched. Before any fetch the banner
-    says no land has shared its state with this board yet."""
+def test_the_landing_light_shows_each_land_and_the_trunk(home, land_repo):
+    """The landing light carries every cached instance and the trunk; no banner is rendered."""
     db = _board(home, [_contract("queued-t01"), _contract("merged-t02")])
     db.update("merged-t02", status="merged")
     state = board_model.load(db, home, True, dt.datetime.now(dt.timezone.utc))

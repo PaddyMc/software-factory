@@ -1,26 +1,4 @@
-"""The worker's light in `factory status`, and the worker's line under `factory top` and on
-the web board (devbox-t05).
-
-`$FACTORY_HOME/worker.json`, as `factory start` writes it (factory/worker.py):
-
-    {"pid": 4242, "started_at": "2026-11-22T22:05:44+00:00", "budget": 20.0, "plans": [],
-     "state": "waiting", "detail": "3 PRs wait for a merge: #87, #89, #93",
-     "updated_at": "2026-11-22T23:10:02+00:00"}
-
-`observe.worker_line(db, home)` renders it: a live pid as
-
-    worker: pid PID since HH:MM UTC · STATE · $SPENT of $BUDGET today · DETAIL
-
-with SPENT from DB.spent_today(), a dead pid as
-
-    worker: pid PID is gone (last update HH:MM UTC); factory start starts a new one
-
-and None with no file or one it can't parse. `factory status` shows the worker as its header
-light — up with its age, stopped, or off — next to the spend, `factory top` sits the line
-under its header, and the web board shows it above the plans.
-
-
-The web board shows the worker as a header light with its detail in the title, not a line above the plans."""
+"""The worker's header lights in `factory status` and the web Board, and its line under `factory top`, are rendered from `$FACTORY_HOME/worker.json` (devbox-t05)."""
 
 import datetime as dt
 import json
