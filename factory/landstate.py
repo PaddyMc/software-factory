@@ -26,7 +26,8 @@ LAND_REFS = "refs/factory/land"
 TASK_PREFIX = f"{LAND_REFS}/tasks/"
 BOARD_PREFIX = f"{LAND_REFS}/boards/"
 COMMENT_PREFIX = "<!-- factory-land "
-LABEL = "factory: needs you"
+LABEL = "factory: needs human in loop"
+OLD_LABEL = "factory: needs you"         # its name until 2027-01-01
 PR_NUMBER = re.compile(r"/(\d+)(?:[/?#]|$)")
 CURRENT_STATUSES = frozenset({"pr_open", "conflict", "ci_failed", "changes_requested", "failed", *ACTIVE})
 
@@ -218,6 +219,11 @@ def _label_api(root: Path, *args: str, payload: dict | None = None) -> subproces
 
 def _sync_label(root: Path, number: str, needed: bool) -> None:
     labels = f"repos/{{owner}}/{{repo}}/issues/{number}/labels"
+    # A renamed label stays on its PRs. 404: no old label, the usual answer. 422: the repository has both.
+    renamed = _label_api(root, "-X", "PATCH", f"repos/{{owner}}/{{repo}}/labels/{quote(OLD_LABEL, safe='')}",
+                         payload={"new_name": LABEL})
+    if renamed.returncode and not re.search(r"HTTP (404|422)", renamed.stderr):
+        raise LandStateError(f"can't rename the {OLD_LABEL!r} label: {_error(renamed)}")
     if needed:
         created = _label_api(root, "-X", "POST", "repos/{owner}/{repo}/labels",
                              payload={"name": LABEL, "color": "ededed"})

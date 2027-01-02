@@ -499,6 +499,20 @@ if a[:1] == ["api"]:
         pr["labels"] = _label_objects(s, [n for n in (l["name"] for l in pr.get("labels", []))
                                           if n != gone])
         save(); print(json.dumps(pr["labels"])); sys.exit(0)
+    if len(parts) == 5 and parts[3] == "labels" and verb == "PATCH":
+        # a label renamed: it keeps its color, and every PR that carries it shows the new name
+        import urllib.parse
+        old, new = urllib.parse.unquote(parts[4]), fields.get("new_name") or ""
+        have = [l["name"] for l in s.get("labels", [])]
+        if old not in have or not new or new in have:
+            save()
+            print("gh: Not Found (HTTP 404)" if old not in have else "gh: Validation Failed (HTTP 422)",
+                  file=sys.stderr)
+            sys.exit(1)
+        for label in [*s["labels"], *(l for pr in s["prs"].values() for l in pr.get("labels", []))]:
+            if label["name"] == old:
+                label["name"] = new
+        save(); print(json.dumps({"name": new})); sys.exit(0)
     if len(parts) == 4 and parts[3] == "labels":
         # the repository's labels: listed, or created, with GitHub's already_exists answer for a
         # name the repository already has

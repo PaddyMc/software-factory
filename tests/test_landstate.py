@@ -3,7 +3,7 @@
 Any number of `factory land` instances — and every board's `factory status --refresh` — read
 the same truth: one record per open factory PR on `refs/factory/land/tasks/<TASK_ID>`, one per
 land instance on `refs/factory/land/boards/<BOARD_ID>`, each a commit with no parent holding
-`record.json`, plus each PR's one land comment and its `factory: needs you` label. The module
+`record.json`, plus each PR's one land comment and its `factory: needs human in loop` label. The module
 fetches every ref in one `git fetch`, writes a PR's record with a leased push (a lost lease
 refetches and re-runs the update, so two racing writers both keep their counts), force-pushes
 an instance's own record, keeps a PR's land comment and label in step with its record, and
@@ -33,7 +33,7 @@ TASK_REF = f"refs/factory/land/tasks/{TASK}"
 BOARD = "paddymc-laptop"                       # one land's board id, as claims.board_id names it
 PR = "https://github.test/pr/1"
 HEAD = "a" * 40                               # a candidate sha, as a board stores it
-LABEL = "factory: needs you"
+LABEL = "factory: needs human in loop"
 MARKER = "<!-- factory-land "                 # the land comment's hidden first line
 NOW = dt.datetime(2026, 12, 14, 12, 0, 0, tzinfo=dt.timezone.utc)
 
@@ -443,14 +443,14 @@ def test_the_land_comment_is_posted_once_and_edited_in_place(repo, fake_gh):
     assert lands[0]["body"] == handoff.comment_body(later, url)
 
     # the edit was the pinned PATCH call, on that comment's id
-    patch = [c for c in _state(fake_gh)["calls"] if "PATCH" in c]
+    patch = [c for c in _state(fake_gh)["calls"] if "PATCH" in c and "/labels/" not in " ".join(c)]
     assert len(patch) == 1 and f"issues/comments/{first_id}" in " ".join(patch[0])
 
     # an unchanged record: no comment is written
     mark = len(_state(fake_gh)["calls"])
     landstate.sync_comment(repo, url, later)
-    writes = [c for c in _state(fake_gh)["calls"][mark:]
-              if c[:1] == ["api"] and ("PATCH" in c or any(arg.startswith("body=") for arg in c))]
+    writes = [c for c in _state(fake_gh)["calls"][mark:] if "/labels/" not in " ".join(c)
+              and c[:1] == ["api"] and ("PATCH" in c or any(arg.startswith("body=") for arg in c))]
     assert not writes
     assert len(_comments(repo, url)) == 2               # still the person's comment and one land comment
 
@@ -474,7 +474,7 @@ def test_the_land_comment_is_posted_once_and_edited_in_place(repo, fake_gh):
 
 
 def test_the_label_marks_exactly_the_prs_that_need_you(repo, fake_gh):
-    """The `factory: needs you` label follows the record: on a PR that needs you, off when it
+    """The `factory: needs human in loop` label follows the record: on a PR that needs you, off when it
     stops, created in the repository on first use, and never on a PR that does not.
 
     A repository that already has the label answers a sync's creation with GitHub's
@@ -513,6 +513,27 @@ def test_the_label_marks_exactly_the_prs_that_need_you(repo, fake_gh):
     state = _state(fake_gh)
     assert _pr_labels(state, three) == [LABEL] and _repo_labels(state) == [LABEL]
     assert _pr_labels(state, one) == []                # only the PRs that need you are labelled
+
+
+def test_a_label_with_the_old_name_is_renamed(repo, fake_gh):
+    """A repository labelled before the rename: every PR keeps one label, under its new name, and a PR
+    that stopped needing a person loses it, whichever of the two land reaches first."""
+    old = {"name": "factory: needs you", "color": "ededed", "description": ""}
+    you = _handoff(state="you", code="review")
+    waits = dataclasses.replace(you, state="waits", code="waits", reason="CI is running.")
+    for first in ("you", "waits"):
+        one, two = _seed_pr(fake_gh), _seed_pr(fake_gh, "https://github.test/pr/2")
+        state = _state(fake_gh)
+        for pr in state["prs"].values():
+            pr["labels"] = [dict(old)]
+        state["labels"] = [dict(old)]
+        fake_gh.write_text(json.dumps(state))
+
+        for url, record in ((one, you), (two, waits)) if first == "you" else ((two, waits), (one, you)):
+            landstate.sync_comment(repo, url, record)
+        state = _state(fake_gh)
+        assert _repo_labels(state) == [LABEL]
+        assert _pr_labels(state, one) == [LABEL] and _pr_labels(state, two) == []
 
 
 def test_a_comment_is_edited_only_when_its_text_changes(repo, fake_gh):

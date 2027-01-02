@@ -1535,7 +1535,7 @@ def test_the_docs_describe_deploy():
 
 # Land's shared handoffs (land-handoffs-t08): what one land pass leaves for a person lives
 # on GitHub, where every land, board and page reads it — the `refs/factory/land` refs, the
-# land comment and the `factory: needs you` label, each needs-you case with its fixed next
+# land comment and the `factory: needs human in loop` label, each needs-you case with its fixed next
 # step, and the hold and fix caps several lands share. The docs describe them where a
 # user looks: the architecture's landing sections (the readiness table, `Shared land
 # state`, `Watching and promotion`) and its web page, the reference's land/status/show rows
@@ -1566,7 +1566,7 @@ def test_docs_describe_land_handoffs():
     gives Readiness a table with one row per needs-you case, naming its code and its next
     step, and says a PR stacked above one shows as blocked; a new `Shared land state`
     subsection covers the refs, their JSON, the leased writes, the land comment, the
-    `factory: needs you` label and the hold/fix caps several lands share; `Watching and
+    `factory: needs human in loop` label and the hold/fix caps several lands share; `Watching and
     promotion` covers the needs-you block, the no-longer line, the 30-minute reminder and
     the one-shot summary; and `The web page` covers Needs you, Landing and the banner. The
     reference's land, status and show rows and its troubleshooting name the shared records,
@@ -1598,7 +1598,7 @@ def test_docs_describe_land_handoffs():
         "the readiness section doesn't say PRs stacked above one that needs you show as blocked"
 
     # Shared land state: the refs, their JSON, the leased writes, the land comment and the
-    # `factory: needs you` label, and how several lands share the hold and fix caps.
+    # `factory: needs human in loop` label, and how several lands share the hold and fix caps.
     assert "\n### Shared land state\n" in landing, \
         "`Landing on the trunk` has no `### Shared land state` subsection"
     shared = _section(landing, "### Shared land state")
@@ -1610,8 +1610,8 @@ def test_docs_describe_land_handoffs():
         "the Shared land state section doesn't say the record writes are leased"
     assert re.search(r"comment", shared, re.I), \
         "the Shared land state section doesn't cover the land comment on the PR"
-    assert "factory: needs you" in shared, \
-        "the Shared land state section doesn't name the `factory: needs you` label"
+    assert "factory: needs human in loop" in shared, \
+        "the Shared land state section doesn't name the `factory: needs human in loop` label"
     assert re.search(r"cap", shared, re.I) and re.search(r"max_holds|holds", shared) \
            and re.search(r"max_fixes|fixes", shared), \
         "the Shared land state section doesn't say several lands share the hold and fix caps"
@@ -1665,8 +1665,8 @@ def test_docs_describe_land_handoffs():
         "no troubleshooting row for a stopped landing"
     assert not any(re.search(r"land on .*in `factory status`", row) for row in trouble), \
         "a troubleshooting row still describes the old land-on status line"
-    assert any("factory: needs you" in row for row in trouble), \
-        "no troubleshooting row for a PR labelled `factory: needs you`"
+    assert any("factory: needs human in loop" in row for row in trouble), \
+        "no troubleshooting row for a PR labelled `factory: needs human in loop`"
     assert any("refs/factory" in row for row in trouble), \
         "no troubleshooting row for a git host that refuses refs/factory refs"
 
@@ -1708,8 +1708,8 @@ def test_docs_describe_land_handoffs():
         "the what-land-needs answer doesn't point at `factory status`'s needs-you section"
     assert re.search(r"web|page", row, re.I), \
         "the what-land-needs answer doesn't point at the web page's Needs you"
-    assert "factory: needs you" in row, \
-        "the what-land-needs answer doesn't name the `factory: needs you` label"
+    assert "factory: needs human in loop" in row, \
+        "the what-land-needs answer doesn't name the `factory: needs human in loop` label"
 
     # the new plain output: the README, the board-reads chapter and both copies of the skill
     # describe it, and none keeps the done: or hidden lines the old listing printed
