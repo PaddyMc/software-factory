@@ -45,7 +45,7 @@ underlying behavior is specified.
 | `factory stats` | Aggregate task outcomes, attempts, costs, gate failures, reworks, merges and per-step measurements over the selected runs. | `08-spec.txt`, statistics |
 | `factory gates TASK` | Run deterministic gates against the selected ref and base without invoking agents. | `05-spec.txt`, gates; `06-spec.txt`, rework |
 | `factory requeue TASK…` | Return eligible held or failed tasks to `queued`, leaving running, PR-bearing and merged tasks alone. | Section 5.3 |
-| `factory clean TASK` | Force-remove the task worktree if present; a queued or active board row is marked `failed`. | Section 5.2 |
+| `factory clean TASK` | Force-remove the task worktree if present, refusing a running task; a queued or active board row is marked `failed`. | Section 5.2 |
 | `factory abandon TASK` | Set the task's status to `abandoned` with an optional note, creating a hold that plan runs skip. | Section 5.3 |
 | `factory check-output` | Classify a captured verification command and log; an exit-zero log that selects no tests is not a pass. | `05-spec.txt`, gates |
 
@@ -151,11 +151,16 @@ The escalation and preserved-artifact behavior is pinned by
 5.2 Clean
 
 `factory clean TASK` removes `$FACTORY_HOME/worktrees/TASK` with a forced git
-worktree removal when it exists. It does not remove the task, branch, logs,
-transcripts or run history. After removal, a `queued` or active row is marked
-`failed` with `cleaned while in progress`. Cleaning is not a graceful stop;
-operators should stop a live task first. The web exposes a narrower clean
-action only for an existing worktree whose task is not live-active.
+worktree removal when it exists, and the task's candidate worktrees with it. It
+does not remove the task, branch, logs, transcripts or run history. A `queued`
+or active row with a live pid is a running task: the command removes nothing,
+leaves the row alone, names `factory stop TASK` and returns an error. Otherwise,
+after removal, a `queued` or active row is marked `failed` with `cleaned while
+in progress`. The web offers its clean action only for an existing worktree
+whose task is not live-active.
+
+The refusal is pinned by
+`tests/test_clean.py::test_clean_leaves_a_running_task_alone`.
 
 5.3 Hold and requeue
 
