@@ -8,8 +8,9 @@ promotion pull request; Load plans and Check GitHub return to the page they were
 A light's words say its state, so it doesn't depend on colour. Stopping a task returns to that
 task's page with a notice, and stopping a plan returns to the Board. Every page moved so far
 links style.css, uses only classes it defines, and has no style attribute: the content security
-policy blocks those. The Board, task, plan, transcript, thoughts and run pages keep their current
-markup and app.css until their own tasks move them.
+policy blocks those. The Plans list, a plan page and their error pages join the moved pages here.
+The transcript, thoughts and run pages keep their current markup and app.css until their own tasks
+move them.
 """
 
 import datetime as dt
@@ -75,8 +76,9 @@ def test_style_css_is_served(home, repo):
 
 def test_every_moved_page_links_style_css_and_uses_only_classes_it_defines(home, repo):
     """Every page moved to the new frame so far: Commands you ran, both confirmations and the
-    error pages — /activity with a job's notice on it too. Each links style.css instead of
-    app.css, uses no style attribute, and every class it uses is defined in the stylesheet."""
+    error pages — /activity with a job's notice on it too. The Plans list, its search, a plan page
+    and an unknown plan are included. Each links style.css instead of app.css, uses no style
+    attribute, and every class it uses is defined in the stylesheet."""
     db = _board(home, [_contract("look-t01"), _contract("look-t02"), _contract("look-t03")])
     db.update("look-t01", status="building")
     db.claim("look-t01", os.getpid())
@@ -89,14 +91,18 @@ def test_every_moved_page_links_style_css_and_uses_only_classes_it_defines(home,
 
     responses = []
     for path, expected in (
-            ("/", 200),
+        ("/", 200),
         ("/?job=000001", 200),
         ("/activity", 200),
-            ("/confirm?action=stop&target=look-t01", 200),
-            ("/confirm?action=clean&target=look-t02", 200),
-            ("/nope", 404),
-            ("/tasks/missing-t01", 404),
-            ("/confirm?action=nonsense&target=look-t01", 404)):
+        ("/plans", 200),
+        ("/plans?q=look", 200),
+        ("/plans/demo", 200),
+        ("/plans/look-t01", 404),
+        ("/confirm?action=stop&target=look-t01", 200),
+        ("/confirm?action=clean&target=look-t02", 200),
+        ("/nope", 404),
+        ("/tasks/missing-t01", 404),
+        ("/confirm?action=nonsense&target=look-t01", 404)):
         status, _, body = _get(app, path)
         assert status == expected
         responses.append(body)
