@@ -18,7 +18,9 @@ with SPENT from DB.spent_today(), a dead pid as
 and None with no file or one it can't parse. `factory status` shows the worker as its header
 light — up with its age, stopped, or off — next to the spend, `factory top` sits the line
 under its header, and the web board shows it above the plans.
-"""
+
+
+The web board shows the worker as a header light with its detail in the title, not a line above the plans."""
 
 import datetime as dt
 import json
