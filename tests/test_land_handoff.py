@@ -3,7 +3,7 @@
 Every live pass fetches the shared land records, judges the open factory PRs of the plans it was
 given, and writes one record per PR it saw — readiness's verdict mapped onto the catalogue's
 codes (docs/plans/land-handoffs.md#design) and carried over the record it fetched — then keeps
-each PR's land comment and `factory: needs you` label in step, caches the snapshot on its board
+each PR's land comment and `factory: needs human in loop` label in step, caches the snapshot on its board
 and writes its own instance record, so every board and every other land reads the same truth.
 What a person must do reaches them the same way everywhere: a needs-you block the first time a
 PR needs them and again when the reason changes, one line when it stops, a reminder at most
@@ -293,7 +293,7 @@ def test_a_pass_on_a_red_trunk_still_shares_each_pr(handoff_land, home, fake_gh,
 
 
 def test_a_pr_that_needs_you_gets_one_comment_and_the_label(handoff_land, home, fake_gh, capsys):
-    """The land comment and the `factory: needs you` label follow the record.
+    """The land comment and the `factory: needs human in loop` label follow the record.
 
     A PR that needs a person gets one comment — the record hidden on its first line, the
     catalogue's why and do beneath the heading — and the label. A pass that changes its mind
@@ -360,7 +360,7 @@ def test_a_label_that_failed_is_tried_again(handoff_land, home, fake_gh, monkeyp
     refuse(True)
     assert main(["land", "--no-sandbox"]) == 0
     out = capsys.readouterr()
-    assert "land handoff: LandStateError: can't create the 'factory: needs you' label" in out.out + out.err
+    assert "land handoff: LandStateError: can't rename the 'factory: needs you' label" in out.out + out.err
     assert landstate.fetch(repo).tasks["demo-t01"].state == "you" and labels() == []
 
     refuse(False)

@@ -315,7 +315,7 @@
   acceptance:
     - "Two boards (two FACTORY_HOMEs, on one machine or two) run factory land --watch against this repository for at least one day"
     - "GitHub accepts the refs/factory/land pushes, and `git ls-remote origin 'refs/factory/land/*'` lists one board ref per instance and one task ref per open factory PR"
-    - "A PR that needs a person shows the same reason and next step in both lands' terminals, in factory status on both boards, in factory web, in its land comment and with the `factory: needs you` label. The label is gone within one pass after the PR stops needing a person"
+    - "A PR that needs a person shows the same reason and next step in both lands' terminals, in factory status on both boards, in factory web, in its land comment and with the `factory: needs human in loop` label. The label is gone within one pass after the PR stops needing a person"
     - "Neither board started more than land.max_fixes fixes for one PR in that time, counted from factory show on both boards"
     - "docs/sessions/ has an entry for land-handoffs-t09 recording the boards, the dates, each needs-you case seen with its PR, the counts on each board, and anything that disagreed"
   verification:

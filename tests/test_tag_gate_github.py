@@ -326,12 +326,18 @@ def test_a_pr_follows_its_branch_in_the_origin(tmp_path: Path) -> None:
 
     # and the calls land makes for its own label, which send their JSON on stdin
     gh.run("api", "-X", "POST", f"{API}/labels", "--input", "-",
-           input=json.dumps({"name": "factory: needs you", "color": "ededed"}))
+           input=json.dumps({"name": "factory: needs human in loop", "color": "ededed"}))
     gh.run("api", "-X", "POST", f"{API}/issues/{number}/labels", "--input", "-",
-           input=json.dumps({"labels": ["factory: needs you"]}))
+           input=json.dumps({"labels": ["factory: needs human in loop"]}))
     on_pr = [label["name"] for label in gh.json("api", f"{API}/issues/{number}/labels")]
-    assert on_pr == ["factory:land", "factory: needs you"]
-    gh.run("api", "-X", "DELETE", f"{API}/issues/{number}/labels/factory%3A%20needs%20you")
+    assert on_pr == ["factory:land", "factory: needs human in loop"]
+    missing = gh.run("api", "-X", "PATCH", f"{API}/labels/factory%3A%20needs%20you", "--input", "-",
+                     input=json.dumps({"new_name": "factory: needs human in loop"}), check=False)
+    assert missing.returncode and "HTTP 404" in missing.stderr      # land reads the code: nothing to rename
+    gh.run("api", "-X", "PATCH", f"{API}/labels/factory%3A%20needs%20human%20in%20loop", "--input", "-",
+           input=json.dumps({"new_name": "renamed"}))
+    assert [label["name"] for label in gh.json("api", f"{API}/issues/{number}/labels")] == ["factory:land", "renamed"]
+    gh.run("api", "-X", "DELETE", f"{API}/issues/{number}/labels/renamed")
     assert [label["name"] for label in gh.json("api", f"{API}/issues/{number}/labels")] == ["factory:land"]
 
     # every call is recorded in the state

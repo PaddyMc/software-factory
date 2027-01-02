@@ -415,7 +415,7 @@ The [compact-status plan](docs/plans/compact-status.md) builds on the shipped we
 **Done.** [Shared land state](docs/architecture.md#shared-land-state) documents the records and handoffs delivered by [docs/plans/land-handoffs.md](docs/plans/land-handoffs.md) (planned 2026-12-14, tasks `land-handoffs-t01`…`t09`):
 - Every case where land stops for a person gets a fixed reason and next step.
 - Land shares each open PR's record on GitHub, with its hold and fix counts, under `refs/factory/land/tasks/`, along with each land instance's state under `refs/factory/land/boards/`. Leased pushes keep concurrent lands from losing an update, so the caps hold across machines.
-- A PR that needs you gets one land comment, edited in place, and the `factory: needs you` label. Land prints a "needs you" block (PR, why, what to do, what it blocks) and a reminder at most every 30 minutes.
+- A PR that needs you gets one land comment, edited in place, and the `factory: needs human in loop` label. Land prints a "needs you" block (PR, why, what to do, what it blocks) and a reminder at most every 30 minutes.
 - Every board's refresh caches the records. `factory status`, `factory show` and the web page read that cache. The web page's Needs you lists only what needs you, and PRs land is handling move to a Landing section.
 
 ## 33. Status and the web page are hard to read

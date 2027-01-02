@@ -383,6 +383,20 @@ class StandIn:
         return self._reply(status)
 
     def _api_labels(self, parts: list[str], verb: str, fields: dict[str, Any]) -> tuple[int, str, str]:
+        if len(parts) == 1 and verb == "PATCH" and fields.get("new_name"):
+            old, new = parts[0], str(fields["new_name"])
+            if old not in self.state["labels"]:
+                raise ReplyError("gh: Not Found (HTTP 404)")
+            if new in self.state["labels"]:
+                raise ReplyError("gh: Validation Failed (HTTP 422)")
+            label = self.state["labels"].pop(old)
+            label["name"] = new
+            self.state["labels"][new] = label
+            for pr in self.state["prs"].values():
+                for carried in pr["labels"]:
+                    if carried["name"] == old:
+                        carried["name"] = new
+            return self._reply(label)
         if parts:
             raise UnsupportedCall()
         if verb == "GET":
