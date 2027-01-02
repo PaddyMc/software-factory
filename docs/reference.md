@@ -499,7 +499,7 @@ Use `factory init --no-skills` to skip the skills, and `factory init --force` to
 | `factory stats [--since DATE] [--until DATE] [--plan P] [--json]` | How the factory is doing over a window: outcomes, attempts, cost, gate failures, reworks, human edits and per-step measurements by flow, model and prompt version. See [Measuring the factory](#measuring-the-factory) |
 | `factory gates TASK [--ref R] [--base B] [--skip …]` | Deterministic gates only, in a throwaway worktree. The base defaults to the PR a stacked task is built on, else the default branch |
 | `factory requeue TASK…` | Put `failed` or `abandoned` tasks back to `queued` so the next plan run picks them up (refuses running, open-PR and merged tasks) |
-| `factory clean TASK` | Remove a task's worktree |
+| `factory clean TASK` | Remove a task's worktree (refuses a running task: `factory stop TASK` first) |
 | `factory abandon TASK` | Mark a task abandoned (a hold: plan runs skip it) |
 | `factory check-output --cmd C --exit N LOG` | Classify a test log (for CI) |
 

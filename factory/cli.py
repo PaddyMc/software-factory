@@ -1946,10 +1946,19 @@ def cmd_stop(a) -> int:
 
 
 def cmd_clean(a) -> int:
+    """Remove a task's worktrees. A live run is still working in them, and what it hasn't committed would be
+    lost, so a running task is left alone."""
     from .pipeline import git, remove_worktree
 
     root = repo_root()
     home = factory_home()
+    db = _db()
+    row = db.task(a.task_id)
+    unfinished = row is not None and row["status"] in ACTIVE + ("queued",)   # a new run is queued until it plans
+    if unfinished and pid_alive(row["pid"]):
+        print(f"{a.task_id}: running ({row['status']}, pid {row['pid']}); leaving its worktree "
+              f"(`factory stop {a.task_id}` stops it first)", file=sys.stderr)
+        return 1
     wt = home / "worktrees" / a.task_id
     if wt.exists():
         git(root, "worktree", "remove", "--force", str(wt))
@@ -1959,8 +1968,7 @@ def cmd_clean(a) -> int:
         if candidate.exists():
             remove_worktree(candidate, root)
             print(f"removed {candidate}")
-    db = _db()
-    if db.task(a.task_id) and db.task(a.task_id)["status"] in ACTIVE + ("queued",):
+    if unfinished:
         db.update(a.task_id, status="failed", note="cleaned while in progress")
     return 0
 
@@ -2670,7 +2678,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-sandbox", action="store_true")
     s.set_defaults(fn=cmd_gates)
 
-    s = sub.add_parser("clean", help="remove a task's worktree")
+    s = sub.add_parser("clean", help="remove a task's worktree (refuses a running task)")
     s.add_argument("task_id")
     s.set_defaults(fn=cmd_clean)
 
